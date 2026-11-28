@@ -10,6 +10,7 @@ import { MascotStage } from '../components/MascotStage'
 import { TaskProgressCard } from '../components/TaskProgressCard'
 import type { RenderMessage } from '../components/MessageView'
 import { Modal } from '../components/Modal'
+import { ModelPicker } from '../components/ModelPicker'
 import { ConversationExportForm } from '../components/ConversationExportForm'
 import { useAuth } from '../components/AuthGate'
 import { applyAgentEvent, emptyAgentStream, type AgentStreamState } from '../lib/agentStream'
@@ -1561,23 +1562,24 @@ export function ChatPage() {
                 })()}
               </div>
             ) : (
-              <div className="stack" style={{ gap: 8 }}>
-                <label className="field">
-                  <span className="field-label">模型名</span>
-                  <input
-                    className="input mono"
-                    autoFocus
-                    value={modelDraft}
-                    onChange={(event) => setModelDraft(event.target.value)}
-                    placeholder={modelOptions.default ?? '例如 sonnet / gpt-5-codex'}
-                  />
-                </label>
-                <p className="field-help">
-                  {modelOptions.gateway
+              <ModelPicker
+                label="模型名"
+                value={modelDraft}
+                onChange={setModelDraft}
+                gatewayName={modelOptions.gateway}
+                models={modelOptions.models}
+                defaultOptionLabel=""
+                typeId={active.agent_type_id}
+                supportsDiscovery={modelOptions.supports_model_discovery}
+                fallbackModels={modelOptions.suggested_models}
+                placeholder={modelOptions.default ?? '例如 sonnet / gpt-5-codex'}
+                autoFocus
+                help={
+                  modelOptions.gateway
                     ? `当前网关「${modelOptions.gateway}」没有勾选模型白名单，可直接填写模型名。`
-                    : '官方默认链路：可直接填写模型名，留空则使用内核默认模型。'}
-                </p>
-              </div>
+                    : '官方默认链路：可直接填写模型名，留空则使用内核默认模型。'
+                }
+              />
             )}
           </div>
         </Modal>

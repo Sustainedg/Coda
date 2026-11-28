@@ -97,21 +97,30 @@ def _raster_size(name: str, blob: bytes) -> tuple[int, int]:
 def test_runtime_cards_use_the_shared_logo_and_trimmed_copy():
     """内核卡片：名字前面挂官方 Logo，文案只留名称 / 公司 / 当前版本。
 
-    桌面端这份 UI 已经收进「设置 → 内核管理」（`components/KernelManager.tsx`，
-    列表卡片 + 详情弹层）；移动端仍是自己一页（卡片 + 底部弹层）。
+    桌面端列表在「设置 → 内核管理」（`components/KernelManager.tsx`），卡片只给一行摘要，
+    点进去是独立详情页（`pages/KernelDetailPage.tsx`，安装 / 账号 / 维护都在那里）；
+    移动端仍是自己一页（卡片 + 底部弹层）。
     """
-    pages = [
+    # 列表卡片与详情页都必须挂 Logo，但「按需显示更新按钮」只属于详情页 ——
+    # 列表卡片只提示「可更新 X」，真正的更新动作在详情里。
+    for path in (
         FRONTEND / "src" / "components" / "KernelManager.tsx",
+        FRONTEND / "src" / "pages" / "KernelDetailPage.tsx",
         MOBILE_SRC / "pages" / "MobileRuntimesPage.tsx",
-    ]
-    for path in pages:
+    ):
         text = path.read_text(encoding="utf-8")
         assert "KernelLogo" in text, f"{path.name} 要在内核名字前显示官方 Logo"
-        # 已经是最新版就不给更新入口；有更新时按钮写明目标版本。
-        assert "showUpdate" in text, f"{path.name} 缺「按需显示更新按钮」的判断"
-        assert "更新到 ${updateTarget}" in text, f"{path.name} 的更新按钮要写明「更新到 X」"
         for dropped in ("runtime.description", "runtime.instances", "provisioning.path"):
             assert dropped not in text, f"{path.name} 的卡片文案已精简，不该再渲染 {dropped}"
+
+    # 详情页负责「按需显示更新按钮」：有新版本才给入口，且写明目标版本。
+    for path in (
+        FRONTEND / "src" / "pages" / "KernelDetailPage.tsx",
+        MOBILE_SRC / "pages" / "MobileRuntimesPage.tsx",
+    ):
+        text = path.read_text(encoding="utf-8")
+        assert "showUpdate" in text, f"{path.name} 缺「按需显示更新按钮」的判断"
+        assert "更新到 ${updateTarget}" in text, f"{path.name} 的更新按钮要写明「更新到 X」"
 
     logo = (FRONTEND / "src" / "components" / "KernelLogo.tsx").read_text(encoding="utf-8")
     assert "maskImage" in logo, "单色 Logo 用遮罩染色，深浅两套外观才能共用一份图形"

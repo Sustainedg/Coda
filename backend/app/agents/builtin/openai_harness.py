@@ -154,6 +154,23 @@ class OpenAIHarnessBase(AgentDefinition):
         """可被子类覆盖，便于测试或自定义传输层注入 httpx 客户端。"""
         return httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=20.0))
 
+    def network_client(self, ctx: AgentContext) -> httpx.AsyncClient:
+        """按内核的网络设置创建客户端；默认模式仍走 ``create_client``。
+
+        * ``direct``：``trust_env=False``，不让环境里的代理变量偷偷生效；
+        * ``proxy``：显式指定代理地址；
+        * ``inherit``：保持既有行为（默认信任环境变量），测试替换 ``create_client`` 也走这里。
+        """
+        if ctx.network_mode == "direct":
+            return httpx.AsyncClient(
+                timeout=httpx.Timeout(600.0, connect=20.0), trust_env=False
+            )
+        if ctx.network_mode == "proxy" and ctx.network_proxy:
+            return httpx.AsyncClient(
+                timeout=httpx.Timeout(600.0, connect=20.0), proxy=ctx.network_proxy
+            )
+        return self.create_client()
+
     # -- HTTP 请求 -----------------------------------------------------------
 
     def chat_completions_url(self, ctx: AgentContext) -> str:
@@ -220,7 +237,7 @@ class OpenAIHarnessBase(AgentDefinition):
         totals: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
         url = self.chat_completions_url(ctx)
 
-        async with wrap_client(self.create_client(), extra_hosts=[url]) as client:
+        async with wrap_client(self.network_client(ctx), extra_hosts=[url]) as client:
             for step in range(max_steps + 1):
                 payload = self.request_payload(ctx, messages)
                 if step == max_steps:
@@ -412,8 +429,16 @@ class OpenAIHarnessBase(AgentDefinition):
     async def probe_api(self, ctx: AgentContext) -> tuple[bool, str]:
         url = self.chat_completions_url(ctx)
         models_url = url[: -len("/chat/completions")] + "/models"
+        # 连通性测试与正式运行用同一份内核网络设置。
+        client_kwargs: dict[str, Any] = {}
+        if ctx.network_mode == "direct":
+            client_kwargs["trust_env"] = False
+        elif ctx.network_mode == "proxy" and ctx.network_proxy:
+            client_kwargs["proxy"] = ctx.network_proxy
         try:
-            async with wrap_client(httpx.AsyncClient(timeout=15.0), extra_hosts=[models_url]) as client:
+            async with wrap_client(
+                httpx.AsyncClient(timeout=15.0, **client_kwargs), extra_hosts=[models_url]
+            ) as client:
                 response = await client.get(models_url, headers=self.http_headers(ctx))
             if response.status_code < 400:
                 return True, f"网关可达（HTTP {response.status_code}）"
@@ -442,6 +467,44 @@ def _merge_tool_call(bucket: list[dict[str, Any]], chunk: dict[str, Any]) -> Non
         slot["name"] = function["name"]
     if function.get("arguments"):
         slot["arguments"] += function["arguments"]
+
+
+#: 用户自建内核的默认徽标（沿用通用 OpenAI 兼容图标）。
+CUSTOM_KERNEL_LOGO = "/icons/kernels/openai.webp"
+
+
+def build_custom_definition(
+    *,
+    kernel_id: str,
+    name: str,
+    vendor: str,
+    description: str,
+    base_url: str,
+    models: list[str],
+    default_model: str | None,
+    gateway_id: str,
+    logo: str | None = None,
+) -> AgentDefinition:
+    """按用户配置构造一个 OpenAI 兼容内核实例（只构造，不注册）。
+
+    配置来自 ``CustomKernel`` 与随行的 ``Gateway``；框架层读出后把**纯值**传进来，
+    适配器仍然不碰数据库 / 上层模块（铁律 2）。实例由框架层登记进注册表。
+    """
+    definition = OpenAICompatibleHarness()
+    definition.id = kernel_id
+    definition.name = name
+    definition.vendor = vendor
+    definition.description = description
+    definition.default_gateway = base_url
+    definition.default_models = list(models)
+    definition.default_model = default_model or (models[0] if models else None)
+    definition.logo = logo or CUSTOM_KERNEL_LOGO
+    definition.logo_style = "image"
+    definition.selectable = True
+    definition.auto_provision = False
+    definition.custom = True
+    definition.preferred_gateway_id = gateway_id
+    return definition
 
 
 @register_agent

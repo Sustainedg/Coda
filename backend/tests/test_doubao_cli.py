@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Iterable
 
@@ -215,6 +216,9 @@ def test_auth_status_parses_login_required_and_success(tmp_path, monkeypatch):
 
     definition = get_agent("doubao-cli")
     monkeypatch.setattr(doubao_cli.shutil, "which", lambda _: "/usr/bin/doubao")
+    # 单测进程以 root 运行时会走登录助手的降权路径；这里模拟非 root，
+    # 钉住直跑 ``doubao auth status`` 的解析行为。
+    monkeypatch.setattr(doubao_cli.os, "geteuid", lambda: 1000)
 
     def fake_run(argv, **kwargs):
         assert argv[1:] == ["auth", "status"]
@@ -235,6 +239,33 @@ def test_auth_status_parses_login_required_and_success(tmp_path, monkeypatch):
     status = definition.auth_status()
     assert status.logged_in is False
     assert "登录" in (status.detail or "")
+
+
+def test_auth_status_explains_missing_shared_library(tmp_path, monkeypatch):
+    """原生程序起不来时，别把 loader 报错原样丢给界面，要给能照做的提示。"""
+    from app.agents.builtin import doubao_cli
+
+    definition = get_agent("doubao-cli")
+    monkeypatch.setattr(doubao_cli.shutil, "which", lambda _: "/usr/bin/doubao")
+    # 同上：非 root 才走直跑路径（root 下由登录助手测试覆盖降权行为）。
+    monkeypatch.setattr(doubao_cli.os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(
+        doubao_cli.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv,
+            127,
+            stdout="",
+            stderr=(
+                "/opt/doubao: error while loading shared libraries: libgcrypt.so.20: "
+                "cannot open shared object file: No such file or directory"
+            ),
+        ),
+    )
+    status = definition.auth_status()
+    assert status.logged_in is None
+    assert "libgcrypt.so.20" in (status.detail or "")
+    assert "apt install libgcrypt20" in (status.detail or "")
 
 
 @pytest.mark.asyncio
@@ -292,11 +323,12 @@ def test_skill_mount_materializes_only_assigned_skills(tmp_path):
     assert mount.skills_subdir == ".agents/skills"
     assert definition.logo == "/icons/kernels/doubao.png"
     assert definition.logo_style == "image"
-    assert definition.provisioner.to_dict()["commands"]["login"] == [
-        "doubao",
-        "login",
-        "--qr=png",
-    ]
+    # root 后端里登录走降权助手（python doubao_login.py login --qr=png）；
+    # 断言只钉「落到真实 CLI 的参数」部分，python 解释器路径因环境而异。
+    login_command = definition.provisioner.to_dict()["commands"]["login"]
+    assert login_command[0] in ("python3", sys.executable) or login_command[0].endswith("bin/python")
+    assert login_command[-2:] == ["login", "--qr=png"]
+    assert "doubao_login.py" in login_command[1]
 
 
 def test_link_macos_data_links_doubao_cli_and_mssdk(tmp_path, monkeypatch):
@@ -454,3 +486,28 @@ def test_auth_argv_on_windows_passes_one_command_string(monkeypatch):
 
     assert argv[:4] == [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c"]
     assert argv[4] == subprocess.list2cmdline([exe, "auth", "status"])
+
+
+def test_auth_status_switches_to_login_helper_when_root(monkeypatch):
+    """root 后端里探测也走登录助手：直跑会被 BDMS 拒设备注册（auth_unavailable），
+    登录态又落在降权用户的数据目录里，root 直跑永远看不到真实登录态。
+    """
+    from app.agents.builtin import doubao_cli
+
+    definition = get_agent("doubao-cli")
+    # 模拟 root 后端：助手存在 + euid=0，探测命令必须换成 python 助手路径。
+    monkeypatch.setattr(doubao_cli.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(doubao_cli.os.path, "isfile", lambda path: True)
+    monkeypatch.setattr(doubao_cli.shutil, "which", lambda _: "/usr/bin/doubao")
+
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = list(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="已登录\n", stderr="")
+
+    monkeypatch.setattr(doubao_cli.subprocess, "run", fake_run)
+    status = definition.auth_status()
+    assert "doubao_login.py" in seen["argv"][1]
+    assert seen["argv"][-2:] == ["auth", "status"]
+    assert status.logged_in is True

@@ -27,6 +27,7 @@ from .bootstrap import (
 from . import model_catalog
 from .db import SessionLocal, init_db
 from .runtime import availability as availability_service
+from .runtime import custom_kernels
 from .runtime import mcp as mcp_service
 from .runtime import skills as skill_service
 from .settings import get_settings
@@ -88,6 +89,10 @@ async def lifespan(app: FastAPI):
     model_catalog.load_from_disk()
     await init_db()
     async with SessionLocal() as session:
+        # 用户自建的内核先登记进注册表：后面的迁移 / 播种 / 技能编目都要能解析到它们。
+        loaded = await custom_kernels.load_all(session)
+        if loaded:
+            logger.info("用户自建内核装载完成：%s 个", loaded)
         # 先迁掉已下线内核的存量智能体，免得下面的播种 / 默认智能体拿到不存在的 type_id。
         # 旧 id 由适配器声明（legacy_ids），框架不硬编码具体内核。
         await migrate_legacy_runtime_ids(session, all_agents())

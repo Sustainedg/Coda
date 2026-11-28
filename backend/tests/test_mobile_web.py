@@ -882,6 +882,11 @@ def test_agents_own_the_configuration_and_runtimes_own_the_install():
 
     runtimes = (MOBILE_SRC / "pages" / "MobileRuntimesPage.tsx").read_text(encoding="utf-8")
     assert "MobileAgentSettings" not in runtimes, "运行时页不再内嵌智能体配置"
+    # 两端功能对齐：桌面端内核管理有的「添加内核 / 删除自建内核 / 内核网络设置」，
+    # 移动端也必须能用；表单与面板抽成共享组件，两端只各套自己的容器（Modal / MobileSheet）。
+    assert "AddKernelForm" in runtimes, "移动端也要能添加内核（共用 AddKernelForm）"
+    assert "deleteCustomKernel" in runtimes, "移动端也要能删除自建内核"
+    assert "KernelNetworkPanel" in runtimes, "移动端也要能配置内核网络设置（共用 KernelNetworkPanel）"
 
     edit = (MOBILE_SRC / "pages" / "MobileAgentEditPage.tsx").read_text(encoding="utf-8")
     assert "DynamicForm" in edit, "适配器选项仍由 DynamicForm 渲染（前端不硬编码字段）"

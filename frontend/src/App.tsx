@@ -20,6 +20,7 @@ import { ChatPage } from './pages/ChatPage'
 import { CollabPage } from './pages/CollabPage'
 import { AgentEditPage } from './pages/AgentEditPage'
 import { AgentsPage } from './pages/AgentsPage'
+import { KernelDetailPage } from './pages/KernelDetailPage'
 import { McpPage } from './pages/McpPage'
 import { SkillsPage } from './pages/SkillsPage'
 import { SettingsPage } from './pages/SettingsPage'
@@ -212,6 +213,9 @@ export default function App() {
               等于同一个东西有两个入口）。老地址保留重定向，书签不会失效。 */}
           <Route path="/runtimes" element={<Navigate to="/settings?tab=kernels" replace />} />
           <Route path="/usage" element={<UsagePage />} />
+          {/* 内核详情：从「设置 → 内核管理」的卡片点进来，独立成页（安装日志 / 二维码 /
+              后续的账号池与轮询策略都需要地方，弹层装不下）。 */}
+          <Route path="/settings/kernels/:runtimeId" element={<KernelDetailPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/chat" replace />} />
         </Routes>

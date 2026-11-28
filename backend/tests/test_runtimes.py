@@ -23,7 +23,7 @@ from app.agents.builtin.util import npm_cli, npm_install_argv, npm_prepare_argv
 from app.db import engine, init_db
 from app.main import app
 from app.models import SQLModel
-from app.runtime import provisioning
+from app.runtime import custom_kernels, provisioning
 
 
 class _FakeRuntime(AgentDefinition):
@@ -397,6 +397,66 @@ async def test_latest_version_reads_last_line():
 
 
 @pytest.mark.asyncio
+async def test_latest_version_uses_declared_pattern_for_human_readable_output():
+    """人类可读报告（hermes 的 ``update --check``）按声明正则取版本，而非最后一行。"""
+    definition = _FakeRuntime()
+    definition.provisioner = RuntimeProvisioner(
+        manager="test",
+        latest_argv=[
+            "sh",
+            "-c",
+            "printf '%s\\n' "
+            "'→ Update channel: stable' "
+            "'→ Selected release available: stable v0.23.5 (a428f5344f77)' "
+            "'  Run `hermes update` to install it.'",
+        ],
+        latest_regex=r"\bv(\d+\.\d+\.\d+)\b",
+    )
+    result = await provisioning.latest_version(definition)
+    assert result["latest"] == "0.23.5"
+    assert result["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_latest_version_pattern_without_match_is_reported():
+    """命令成功但输出里没有版本号：如实回报「没匹配到」，绝不退回最后一行。"""
+    definition = _FakeRuntime()
+    definition.provisioner = RuntimeProvisioner(
+        manager="test",
+        latest_argv=["sh", "-c", "echo 没有版本号"],
+        latest_regex=r"\bv(\d+\.\d+\.\d+)\b",
+    )
+    result = await provisioning.latest_version(definition)
+    assert result["latest"] is None
+    assert "没有匹配到版本号" in result["error"]
+
+
+def test_probe_version_rejects_non_version_output(monkeypatch):
+    """内核起不来时 stderr 首行是「路径 + 加载报错」，不能截断成版本号展示。"""
+    monkeypatch.setattr(
+        "app.agents.base.subprocess.run",
+        lambda *a, **k: SimpleNamespace(
+            stdout="",
+            stderr=(
+                "/opt/doubao: error while loading shared libraries: libgcrypt.so.20: "
+                "cannot open shared object file: No such file or directory\n"
+            ),
+        ),
+    )
+    assert _FakeRuntime()._probe_version("/opt/doubao") is None
+
+
+def test_probe_version_accepts_common_version_lines(monkeypatch):
+    """常见的「产品名 + 版本号」行仍要原样保留（含前缀的展示由前端裁剪）。"""
+    for output in ("doubao 2.38.4\n", "Hermes Agent v0.23.3 (2026.9.24) · stable\n", "2.1.316\n"):
+        monkeypatch.setattr(
+            "app.agents.base.subprocess.run",
+            lambda *a, **k: SimpleNamespace(stdout=output, stderr=""),
+        )
+        assert _FakeRuntime()._probe_version("/usr/bin/x") == output.strip()
+
+
+@pytest.mark.asyncio
 async def test_latest_version_reports_failure_as_data():
     definition = _FakeRuntime()
     definition.provisioner = RuntimeProvisioner(manager="test", latest_argv=["sh", "-c", "exit 7"])
@@ -666,6 +726,89 @@ async def test_check_endpoint_returns_latest(client: httpx.AsyncClient, monkeypa
     monkeypatch.setattr(runtimes_api, "get_agent", lambda _type_id: _FakeRuntime())
     payload = (await client.post("/api/runtimes/fake-runtime/check")).json()
     assert payload["supported"] is True and payload["latest"] == "9.9.9"
+
+
+@pytest.mark.asyncio
+async def test_create_custom_openai_kernel_registers_and_binds_gateway(client: httpx.AsyncClient):
+    """「添加内核」只收 OpenAI 兼容：建成后立即出现在列表，并能被智能体直接选用。"""
+    response = await client.post(
+        "/api/runtimes/custom",
+        json={
+            "name": "测试兼容内核",
+            "base_url": "https://gw.example/v1",
+            "api_key": "sk-test",
+            "selected_models": ["model-b", "model-a", "model-b"],
+            "default_model": "model-a",
+        },
+    )
+    assert response.status_code == 201, response.text
+    data = response.json()
+    kernel_id = data["id"]
+    try:
+        assert data["custom"] is True
+        assert data["runtime"] == "api"
+        assert data["preferred_gateway_id"]
+
+        items = (await client.get("/api/runtimes")).json()["items"]
+        assert any(item["id"] == kernel_id for item in items)
+
+        definition = get_agent(kernel_id)
+        assert definition.name == "测试兼容内核"
+        assert definition.custom is True
+        assert definition.default_model == "model-a"
+        assert definition.default_models == ["model-b", "model-a"]
+
+        # 在「网关」页编辑随行网关：内核实例跟着刷新（名字 / 地址 / 默认模型对齐）。
+        patched = await client.patch(
+            f"/api/gateways/{definition.preferred_gateway_id}",
+            json={
+                "name": "改名后的兼容内核",
+                "base_url": "https://gw2.example/v1",
+                "selected_models": ["model-c"],
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        refreshed = get_agent(kernel_id)
+        assert refreshed.name == "改名后的兼容内核"
+        assert refreshed.default_gateway == "https://gw2.example/v1"
+        assert refreshed.default_model == "model-c"
+
+        # 新建智能体不传网关：自动绑定内核随行创建的那个网关。
+        agent = await client.post(
+            "/api/agents",
+            json={"name": "兼容智能体", "type_id": kernel_id, "system_prompt": ""},
+        )
+        assert agent.status_code == 201, agent.text
+        agent_body = agent.json()
+        assert agent_body["gateway_id"] == definition.preferred_gateway_id
+
+        # 仍被智能体引用时拒绝删除。
+        blocked = await client.delete(f"/api/runtimes/custom/{kernel_id}")
+        assert blocked.status_code == 409
+
+        await client.delete(f"/api/agents/{agent_body['id']}")
+        removed = await client.delete(f"/api/runtimes/custom/{kernel_id}")
+        assert removed.status_code == 200
+        with pytest.raises(KeyError):
+            get_agent(kernel_id)
+    finally:
+        # 注册表是进程级全局：用例结束必须清掉，免得污染其它用例的 all_agents()。
+        custom_kernels.drop(kernel_id)
+
+
+@pytest.mark.asyncio
+async def test_create_custom_kernel_rejects_inconsistent_default(client: httpx.AsyncClient):
+    response = await client.post(
+        "/api/runtimes/custom",
+        json={
+            "name": "坏内核",
+            "base_url": "https://gw.example/v1",
+            "selected_models": ["model-a"],
+            "default_model": "不存在的模型",
+        },
+    )
+    assert response.status_code == 422
+    assert "默认模型" in response.json()["detail"]
 
 
 @pytest.mark.asyncio

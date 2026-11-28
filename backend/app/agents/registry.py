@@ -34,6 +34,22 @@ def _autoload() -> None:
         importlib.import_module(f"{builtin.__name__}.{module.name}")
 
 
+def register_instance(definition: AgentDefinition) -> None:
+    """把一个**运行期构造**的适配器实例放进注册表（用户添加的内核用）。
+
+    内置适配器走 :func:`register_agent`；用户在内核管理页添加的 OpenAI 兼容内核
+    没有对应模块，由框架层从数据库读出配置后构造实例，再用这里登记。
+    """
+    if not getattr(definition, "id", None):
+        raise ValueError("动态内核必须声明 `id`")
+    _REGISTRY[definition.id] = definition
+
+
+def unregister(agent_id: str) -> None:
+    """移除运行期登记的内核（删除自定义内核时调用）；内置内核不受影响。"""
+    _REGISTRY.pop(agent_id, None)
+
+
 def all_agents() -> list[AgentDefinition]:
     _autoload()
     return sorted(_REGISTRY.values(), key=lambda a: (a.vendor, a.name))

@@ -1,22 +1,36 @@
 /**
  * 工单看板（全屏三栏）：左边工单列表、中间流转时间线、右边静态规则。
  *
- * 工单是智能体之间**唯一**的交接物，所以这张看板要在一屏里回答三件事：
- * 有哪些工单（左上→下）、这一张上谁把什么交给了谁（中）、派发时定下的规则是什么（右）。
- * 时间线上只有动作徽章是彩色；token、耗时、工作目录指纹都压成卡片底部的小字，
- * 唯一例外是「只读节点却动了工作目录」——它翻红，并列出被点名的文件。
+ * 工单是智能体之间**唯一**的交接物，所以这张看板要在一屏里回答四件事：
+ * 有哪些工单（左上→下）、这一张走到哪了（中·状态通道）、此刻正在干什么（中·实时活动卡）、
+ * 派发时定下的规则是什么（右）。时间线上只有动作徽章是彩色；token、耗时、工作目录指纹
+ * 都压成卡片底部的小字，唯一例外是「只读节点却动了工作目录」——它翻红，并列出被点名的文件。
+ *
+ * 实时数据（SSE 的 `turn.live` / `turn.tickets`）不进 `buildBoardModel`：live 每秒变好几次，
+ * 混进模型会让三栏全量重渲，所以单独一条 useMemo 持有，只喂给 LiveCard 与左栏角标。
  *
  * 视图模型在 `lib/ticketBoard.ts`（与移动端共用），这里只管布局与交互。
  */
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { CollabGraph, CollabStep, CollabTicket, AgentProfile } from '../lib/types'
 import type { BoardFilter, BoardTicket } from '../lib/ticketBoard'
-import { buildBoardModel, filterTickets, formatTokens } from '../lib/ticketBoard'
+import {
+  buildBoardModel,
+  filterTickets,
+  formatTokens,
+  liveActivityMap,
+  mergeLiveTickets,
+  stageToneOf,
+  stageViewOf,
+} from '../lib/ticketBoard'
+import type { LiveStep } from '../lib/collabStream'
 import {
   BoardAvatar,
   BoardBriefSections,
   BoardEntryCard,
   BoardLegend,
+  BoardLiveCard,
+  BoardStageTrack,
   BoardStatePill,
   BoardTicketCard,
 } from './TicketBoardKit'
@@ -34,6 +48,10 @@ interface Props {
   runTitle?: string
   /** 从对话里的工单卡点进来时，直接选中这张工单 */
   initialTicketId?: string | null
+  /** SSE 正在流式输出的步骤：喂给实时活动卡与左栏角标（本机推进期间详情轮询是停的） */
+  live?: LiveStep[]
+  /** SSE 里最新的工单快照（`turn.tickets`）：推进期间用它盖过落库详情 */
+  liveTickets?: Record<string, CollabTicket> | null
   onClose: () => void
 }
 
@@ -43,7 +61,9 @@ const FILTERS: { key: BoardFilter; label: string }[] = [
   { key: 'done', label: '已完成' },
 ]
 
-export function TicketBoard({ tickets, steps, graph, agents, nodeLabel, runTitle, initialTicketId, onClose }: Props) {
+export function TicketBoard({
+  tickets, steps, graph, agents, nodeLabel, runTitle, initialTicketId, live = [], liveTickets = null, onClose,
+}: Props) {
   const [keyword, setKeyword] = useState('')
   const [filter, setFilter] = useState<BoardFilter>('all')
   const [selectedId, setSelectedId] = useState<string | null>(initialTicketId ?? null)
@@ -53,16 +73,20 @@ export function TicketBoard({ tickets, steps, graph, agents, nodeLabel, runTitle
     if (initialTicketId) setSelectedId(initialTicketId)
   }, [initialTicketId])
 
+  // 落库详情 + SSE 工单快照合并后才建模型：本机推进期间轮询停了，没有这步看板就是哑的。
   const model = useMemo(
-    () => buildBoardModel({ tickets, steps, graph, agents, nodeLabel }),
-    [tickets, steps, graph, agents, nodeLabel],
+    () => buildBoardModel({ tickets: mergeLiveTickets(tickets, liveTickets), steps, graph, agents, nodeLabel }),
+    [tickets, liveTickets, steps, graph, agents, nodeLabel],
   )
+  // 实时活动单独一条 memo：live 每秒在变，不能牵连三栏全量重渲。
+  const activities = useMemo(() => liveActivityMap(live, nodeLabel), [live, nodeLabel])
   const visible = useMemo(
     () => filterTickets(model.tickets, filter, keyword),
     [model.tickets, filter, keyword],
   )
   const active =
     model.tickets.find((ticket) => ticket.id === (selectedId ?? model.focusedId)) ?? model.tickets[0] ?? null
+  const activeLive = active ? activities.get(active.id) ?? null : null
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -129,6 +153,7 @@ export function TicketBoard({ tickets, steps, graph, agents, nodeLabel, runTitle
                     key={ticket.id}
                     ticket={ticket}
                     active={ticket.id === active?.id}
+                    live={activities.get(ticket.id) ?? null}
                     onSelect={() => setSelectedId(ticket.id)}
                   />
                 ))}
@@ -141,8 +166,9 @@ export function TicketBoard({ tickets, steps, graph, agents, nodeLabel, runTitle
               {active ? (
                 <>
                   <div className="board-flow-head">
-                    <div className="board-flow-title-row">
-                      <h2 className="board-flow-title">{active.title}</h2>
+                    {/* 标题独占一行（17px 加粗）：工单名是中栏的视觉重心 */}
+                    <h2 className="board-flow-title">{active.title}</h2>
+                    <div className="board-flow-state-row">
                       <BoardStatePill ticket={active} />
                       <span className="board-flow-holder">
                         <BoardAvatar
@@ -157,6 +183,10 @@ export function TicketBoard({ tickets, steps, graph, agents, nodeLabel, runTitle
                         当前处理人：{active.holderLabel}
                       </span>
                     </div>
+                    {/* 状态通道条：走到哪了一目了然（侧支 = 返工 / 上报 / 等你决定） */}
+                    <BoardStageTrack view={stageViewOf(active.state, active.round)} tone={stageToneOf(active.state)} />
+                    {/* 实时活动卡：正在跑的步骤此刻在干什么（调什么工具 / 思考 / 输出） */}
+                    {activeLive && <BoardLiveCard activity={activeLive} />}
                     <div className="board-flow-meta">
                       <span>发起人 {active.ownerLabel}</span>
                       <span>返工 {active.round} / {active.maxRounds} 轮</span>
@@ -202,7 +232,11 @@ export function TicketBoard({ tickets, steps, graph, agents, nodeLabel, runTitle
                         <span className="board-timeline-rail" aria-hidden />
                         <ol className="board-timeline-list">
                           {active.entries.map((entry) => (
-                            <BoardEntryCard key={entry.id} entry={entry} />
+                            <BoardEntryCard
+                              key={entry.id}
+                              entry={entry}
+                              onOpenTicket={setSelectedId}
+                            />
                           ))}
                         </ol>
                       </div>
@@ -242,7 +276,7 @@ export function TicketBoard({ tickets, steps, graph, agents, nodeLabel, runTitle
                   <div className="board-legend-title">动作徽章</div>
                   <BoardLegend />
                   <p className="dim small">
-                    红色高亮 = 只读节点改动了工作目录（越权审计）。token、耗时、文件指纹属于次要信息，一律压在卡片底部。
+                    红色高亮 = 只读节点改动了工作目录（越权审计）。流转卡只留标题；token、耗时、工具流水等细节在「过程」折叠里看。
                   </p>
                 </div>
               </div>

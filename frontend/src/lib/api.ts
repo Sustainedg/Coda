@@ -8,6 +8,7 @@ import type {
   CollabRunDetail, CollabTeam, CollabTeamUpdate, CollabTeamValidateIn, CollabValidation, CollabBudgetPatch, Conversation,
   ContextSettings, ContextUsage,
   ConversationDetail, ConversationListSnapshot, ConversationModelOptions, Credential, Gateway, GatewayList, GatewayProbeResult, McpRescanResult, McpServer,
+  KernelNetwork,
   McpServerDetail, McpServerPayload, Overview, ProvisionEvent, RuntimeAuth, RuntimeLatest, Skill, UpdateEvent, UpdateStatus,
   ProvisionJobInfo,
   MarketInstallInput,
@@ -263,6 +264,9 @@ export const api = {
   setTitleSettings: (body: { enabled: boolean; agent_profile_id?: string | null; model?: string | null }) =>
     request<TitleSettings>('/api/system/title', { method: 'PUT', body: JSON.stringify(body) }),
   agentTypes: () => request<{ items: AgentType[] }>('/api/agent-types').then((r) => r.items),
+  /** 「获取模型」：向内核询问当前账号可用的模型清单（只探测，不落库）。 */
+  discoverAgentModels: (typeId: string) =>
+    request<GatewayProbeResult>(`/api/agent-types/${encodeURIComponent(typeId)}/models`),
 
   // --- 网关（API 密钥的唯一来源；官方链路 + 自定义网关）-----------------------
   listGateways: () => request<GatewayList>('/api/gateways'),
@@ -326,6 +330,25 @@ export const api = {
 
   // --- 运行时（各 CLI 内核的安装 / 更新 / 卸载）-----------------------------
   listRuntimes: () => request<{ items: AgentRuntime[] }>('/api/runtimes').then((r) => r.items),
+  /** 添加一个 OpenAI 兼容内核（直连 OpenAI 兼容网关；地址 / 密钥 / 模型写进随行网关）。 */
+  createCustomKernel: (body: {
+    name: string
+    base_url: string
+    api_key?: string | null
+    selected_models: string[]
+    default_model?: string | null
+  }) => request<AgentRuntime>('/api/runtimes/custom', { method: 'POST', body: JSON.stringify(body) }),
+  /** 删除一个自建内核；仍被智能体引用时后端返回 409。 */
+  deleteCustomKernel: (typeId: string) =>
+    request<{ ok: boolean }>(`/api/runtimes/custom/${encodeURIComponent(typeId)}`, { method: 'DELETE' }),
+  /** 内核级网络设置：跟随全局 / 代理 / 直连。 */
+  getKernelNetwork: (typeId: string) =>
+    request<KernelNetwork>(`/api/runtimes/${encodeURIComponent(typeId)}/network`),
+  setKernelNetwork: (typeId: string, body: { mode: string; proxy_url?: string | null }) =>
+    request<KernelNetwork>(`/api/runtimes/${encodeURIComponent(typeId)}/network`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
   /** 强制重测一次运行时的安装状态与版本（「重新检测」按钮；后端会把结果写回缓存）。 */
   refreshRuntime: (typeId: string) =>
     request<Availability>(`/api/runtimes/${typeId}/refresh`, { method: 'POST' }),

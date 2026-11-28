@@ -24,6 +24,7 @@ from ..models import AgentProfile, Conversation, Gateway, Message
 from ..persona import compose_system_prompt
 from ..settings import get_settings
 from . import context as context_service
+from . import kernel_network
 from . import recording_gateway
 from . import task_card_mcp
 from . import task_cards as task_card_service
@@ -209,6 +210,7 @@ async def build_context(
     # 凭据：本地加密保存、运行时解密后按环境变量注入（见 app.credentials），永远不进提示词。
     if credentials is None:
         credentials = await decrypt_for_profile(session, profile.id)
+    network = await kernel_network.resolve(session, definition.id)
     return AgentContext(
         agent_id=profile.id,
         agent_name=profile.name,
@@ -217,6 +219,9 @@ async def build_context(
         api_key=api_key,
         auth_style=auth_style,
         model=model,
+        # 内核级网络设置：CLI 子进程由运行层注入代理变量，API 内核自己建客户端时读取。
+        network_mode=network.mode,
+        network_proxy=network.proxy_url,
         # 统一拼装（核心记忆 + 用户偏好 + 人格 + 凭据说明）：六处消费点只有这一份实现。
         system_prompt=compose_system_prompt(profile, credentials),
         credentials=credentials,

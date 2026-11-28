@@ -14,7 +14,8 @@ from sqlmodel import func, select
 
 from ..agents import get_agent
 from ..db import get_session
-from ..models import AgentProfile, Gateway, User
+from ..models import AgentProfile, CustomKernel, Gateway, User
+from ..runtime import custom_kernels
 from ..runtime.gateway_probe import AUTH_STYLES, PROTOCOLS, ProbeError, probe_models
 from ..schemas import (
     GatewayCreate,
@@ -29,7 +30,7 @@ from .auth import current_user, owner_id_for, require_owned
 router = APIRouter(prefix="/gateways", tags=["gateways"])
 
 
-def to_read(gateway: Gateway, used_by: int = 0) -> GatewayRead:
+def to_read(gateway: Gateway, used_by: int = 0, *, can_edit: bool = True) -> GatewayRead:
     type_name = None
     if gateway.type_id:
         try:
@@ -56,7 +57,28 @@ def to_read(gateway: Gateway, used_by: int = 0) -> GatewayRead:
         api_key_set=bool(gateway.api_key_encrypted),
         api_key_preview=mask(secret),
         used_by_profiles=used_by,
+        can_edit=can_edit,
     )
+
+
+def _kernel_gateway_ids():
+    """自建内核随行创建的网关 id（平台级资源，所有用户可选用）。"""
+    return select(CustomKernel.gateway_id).where(CustomKernel.deleted_at.is_(None))
+
+
+async def _is_kernel_gateway(session: AsyncSession, gateway_id: str) -> bool:
+    """这个网关是否属于某个仍存在的自建内核。"""
+    row = (
+        await session.execute(
+            select(CustomKernel.id)
+            .where(
+                CustomKernel.gateway_id == gateway_id,
+                CustomKernel.deleted_at.is_(None),
+            )
+            .limit(1)
+        )
+    ).first()
+    return row is not None
 
 
 async def _usage_counts(session: AsyncSession) -> dict[str, int]:
@@ -79,10 +101,18 @@ async def _active_gateway(gateway_id: str, session: AsyncSession) -> Gateway:
 
 def _owned_query(stmt, user: User):
     """列表只看自己的网关；管理员看全部。官方链路（kind=official）所有用户都能选用，
-    因此对非管理员是「自己的 + 官方的」。"""
+    因此对非管理员是「自己的 + 官方的」。
+
+    自建内核随行创建的网关也属于「平台级资源」（管理员添加，所有用户可选用），
+    否则普通成员拿到内核却看不到它绑定的网关与模型清单。
+    """
     if user.role == "admin":
         return stmt
-    return stmt.where((Gateway.owner_id == user.id) | (Gateway.kind == "official"))
+    return stmt.where(
+        (Gateway.owner_id == user.id)
+        | (Gateway.kind == "official")
+        | Gateway.id.in_(_kernel_gateway_ids())
+    )
 
 
 @router.get("")
@@ -102,7 +132,15 @@ async def list_gateways(
     ).scalars().all()
     counts = await _usage_counts(session)
     return {
-        "items": [to_read(row, counts.get(row.id, 0)).model_dump() for row in rows],
+        "items": [
+            to_read(
+                row,
+                counts.get(row.id, 0),
+                # 自建内核的网关是平台级资源：管理员可维护，成员只读选用。
+                can_edit=user.role == "admin" or row.owner_id == user.id,
+            ).model_dump()
+            for row in rows
+        ],
         "protocols": [{"value": key, "label": label} for key, label in _protocol_options()],
         "auth_styles": [{"value": key, "label": label} for key, label in _auth_options()],
     }
@@ -160,11 +198,15 @@ async def get_gateway(
     user: Annotated[User, Depends(current_user)] = None,
 ) -> dict:
     gateway = await _active_gateway(gateway_id, session)
-    # 官方链路对所有人可读（列表里也能看到）；自定义网关按归属隔离。
-    if gateway.kind != "official":
+    # 官方链路与自建内核的网关都是平台级资源，对所有人可读；其它自定义网关按归属隔离。
+    if gateway.kind != "official" and not await _is_kernel_gateway(session, gateway.id):
         require_owned(gateway, user)
     counts = await _usage_counts(session)
-    return to_read(gateway, counts.get(gateway.id, 0)).model_dump()
+    return to_read(
+        gateway,
+        counts.get(gateway.id, 0),
+        can_edit=user.role == "admin" or gateway.owner_id == user.id,
+    ).model_dump()
 
 
 @router.patch("/{gateway_id}")
@@ -176,7 +218,19 @@ async def update_gateway(
 ) -> dict:
     gateway = await _active_gateway(gateway_id, session)
     require_owned(gateway, user)
+    kernel_bound = (
+        await session.execute(
+            select(CustomKernel.id).where(
+                CustomKernel.gateway_id == gateway_id,
+                CustomKernel.deleted_at.is_(None),
+            )
+        )
+    ).first() is not None
     data = payload.model_dump(exclude_unset=True)
+    if kernel_bound and data.get("protocol") not in (None, "openai"):
+        raise HTTPException(
+            status_code=422, detail="这个网关属于 OpenAI 兼容内核，协议只能是 openai"
+        )
     if "api_key" in data:
         secret = data.pop("api_key")
         gateway.api_key_encrypted = encrypt(secret) if secret else None
@@ -198,6 +252,9 @@ async def update_gateway(
     session.add(gateway)
     await session.commit()
     await session.refresh(gateway)
+    if kernel_bound:
+        # 地址 / 密钥 / 模型白名单改了：注册表里的内核实例跟着刷新，无需重启。
+        await custom_kernels.sync_by_gateway(session, gateway.id)
     counts = await _usage_counts(session)
     return to_read(gateway, counts.get(gateway.id, 0)).model_dump()
 
@@ -213,6 +270,19 @@ async def delete_gateway(
     require_owned(gateway, user)
     if gateway.kind == "official":
         raise HTTPException(status_code=409, detail="官方链路由内核提供，不能删除")
+    kernel_name = (
+        await session.execute(
+            select(CustomKernel.name).where(
+                CustomKernel.gateway_id == gateway_id,
+                CustomKernel.deleted_at.is_(None),
+            )
+        )
+    ).scalars().first()
+    if kernel_name:
+        raise HTTPException(
+            status_code=409,
+            detail=f"这个网关属于内核「{kernel_name}」，请到「内核管理」里删除该内核",
+        )
     in_use = (
         await session.execute(
             select(AgentProfile.name).where(

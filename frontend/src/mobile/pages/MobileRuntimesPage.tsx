@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import { api } from '../../lib/api'
+import { AddKernelForm } from '../../components/AddKernelForm'
 import { useAuth } from '../../components/AuthGate'
+import { RefreshIcon } from '../../components/Icons'
+import { KernelLogo } from '../../components/KernelLogo'
+import { KernelNetworkPanel } from '../../components/KernelNetworkPanel'
+import { LoginInput } from '../../components/LoginInput'
+import { api } from '../../lib/api'
+import { HIDDEN_RUNTIME_IDS } from '../../lib/runtimeUi'
+import { parseVersion, updateTargetOf } from '../../lib/runtimeVersion'
 import type {
   AgentRuntime,
   ProvisionEvent,
@@ -9,10 +16,6 @@ import type {
   RuntimeAuth,
   RuntimeLatest,
 } from '../../lib/types'
-import { RefreshIcon } from '../../components/Icons'
-import { KernelLogo } from '../../components/KernelLogo'
-import { LoginInput } from '../../components/LoginInput'
-import { updateTargetOf, versionCore } from '../../lib/runtimeVersion'
 import { MobileSheet } from '../components/MobileSheet'
 import { MobileTopBar } from '../components/MobileTopBar'
 import { describeError, relativeTime } from '../util'
@@ -23,13 +26,6 @@ const ACTION_LABELS: Record<RuntimeAction, string> = {
   uninstall: '卸载',
   login: '登录',
 }
-
-/**
- * 这两个「内核」没有可管理的实体，不该出现在内核管理列表里（与桌面端 KernelManager 同一规则）：
- * - `custom-cli`：用户自备可执行文件，装没装、在哪平台无从探测；
- * - `openai-harness`：进程内 API 内核，不存在本机安装这一说。
- */
-const HIDDEN_RUNTIME_IDS = new Set(['custom-cli', 'openai-harness'])
 
 interface LogLine {
   text: string
@@ -71,6 +67,10 @@ export function MobileRuntimesPage() {
   /** 账号型内核的登录状态（按内核 id 缓存） */
   const [auth, setAuth] = useState<Record<string, RuntimeAuth | null>>({})
   const [authLoading, setAuthLoading] = useState<Record<string, boolean>>({})
+  /** 「添加内核」弹层（表单与桌面端共用 `components/AddKernelForm.tsx`）。 */
+  const [adding, setAdding] = useState(false)
+  /** 正在看网络设置的内核 id（每个内核一张弹层，与桌面详情页同一份面板）。 */
+  const [networkId, setNetworkId] = useState<string | null>(null)
 
   const logRef = useRef<HTMLPreElement>(null)
 
@@ -137,6 +137,22 @@ export function MobileRuntimesPage() {
     try {
       const status = await api.activateRuntimeAccount(runtime.id, accountId)
       setAuth((prev) => ({ ...prev, [runtime.id]: status }))
+    } catch (e) {
+      setError(describeError(e))
+    }
+  }
+
+  /** 删除一个用户自建的内核（内置内核没有删除入口）；仍被智能体引用时后端 409。 */
+  const removeKernel = async (runtime: AgentRuntime) => {
+    if (
+      !confirm(
+        `确认删除内核「${runtime.name}」？\n它随内核创建的网关也会一并删除；仍被智能体引用时会被拒绝。`,
+      )
+    )
+      return
+    try {
+      await api.deleteCustomKernel(runtime.id)
+      await reload()
     } catch (e) {
       setError(describeError(e))
     }
@@ -335,9 +351,16 @@ export function MobileRuntimesPage() {
         title="内核管理"
         subtitle="内核安装状态与版本"
         actions={
-          <button className="m-icon-btn" onClick={() => void reload()} aria-label="刷新">
-            ↻
-          </button>
+          <div className="row" style={{ gap: 4 }}>
+            {isAdmin && (
+              <button className="m-icon-btn" onClick={() => setAdding(true)} aria-label="添加内核">
+                ＋
+              </button>
+            )}
+            <button className="m-icon-btn" onClick={() => void reload()} aria-label="刷新">
+              ↻
+            </button>
+          </div>
         }
       />
       <div className="m-page-body">
@@ -349,18 +372,17 @@ export function MobileRuntimesPage() {
             {runtimes.map((runtime) => {
               const provisioning = runtime.provisioning
               const managed = provisioning.supported
-              const remote = latest[runtime.id]?.latest ?? null
               const canCheck = isAdmin && Boolean(provisioning.commands?.latest?.length)
-              const current = provisioning.version ? versionCore(provisioning.version) : null
-              // 查到比本机**更高**的远端版本才提示「更新到 X」；没查到更新（还没查完 /
-              // 查询失败 / 已是最新）就默认按「已是最新」显示，不让状态一直空着。
+              const current = parseVersion(provisioning.version)
+              // 只有**确认有更新**时才显示更新按钮；能查远端版本的内核在查询完成前不显示，
+              // 免得先闪一个「更新」再消失。不支持查询的内核保留普通「更新」入口。
               const updateTarget = updateTargetOf(provisioning.version, latest[runtime.id])
               const showUpdate =
                 isAdmin &&
                 managed &&
                 provisioning.installed &&
                 Boolean(provisioning.commands?.update?.length) &&
-                (updateTarget !== null || !canCheck || !remote)
+                (updateTarget !== null || !canCheck)
               const busy = provisionJobs[runtime.id]?.status === 'running'
               const loginSupported = Boolean(provisioning.commands?.login?.length)
               // 没有登录命令、但实现了登录态探测的内核：只展示状态，不给登录按钮。
@@ -481,6 +503,15 @@ export function MobileRuntimesPage() {
                         卸载
                       </button>
                     ) : null}
+                    {/* 网络设置对所有人可见（面板内部按管理员禁用编辑），与桌面详情页一致。 */}
+                    <button className="btn sm" onClick={() => setNetworkId(runtime.id)} disabled={busy}>
+                      网络
+                    </button>
+                    {isAdmin && runtime.custom && (
+                      <button className="btn sm danger" onClick={() => void removeKernel(runtime)} disabled={busy}>
+                        删除内核
+                      </button>
+                    )}
                     {runtime.docs_url && (
                       <a className="btn sm ghost" href={runtime.docs_url} target="_blank" rel="noreferrer">
                         文档 ↗
@@ -493,6 +524,28 @@ export function MobileRuntimesPage() {
           </div>
         </div>
       </div>
+
+      {adding && (
+        <MobileSheet title="添加内核" onClose={() => setAdding(false)} full>
+          <AddKernelForm
+            onSaved={async () => {
+              setAdding(false)
+              await reload()
+            }}
+            footer={({ saving, submit }) => (
+              <button className="btn primary block" onClick={submit} disabled={saving}>
+                {saving ? '保存中…' : '添加内核'}
+              </button>
+            )}
+          />
+        </MobileSheet>
+      )}
+
+      {networkId && (
+        <MobileSheet title="网络设置" onClose={() => setNetworkId(null)}>
+          <KernelNetworkPanel typeId={networkId} />
+        </MobileSheet>
+      )}
 
       {job && showLog && (
         <MobileSheet
@@ -579,7 +632,11 @@ function kernelSummary(runtime: AgentRuntime, current: string | null): string {
   if (!provisioning.supported) {
     return `${runtime.vendor} · ${runtime.runtime === 'api' ? '进程内运行' : '自备可执行文件'}`
   }
-  return provisioning.installed && current ? `${runtime.vendor} · 当前版本 ${current}` : `${runtime.vendor} · 未安装`
+  if (!provisioning.installed) return `${runtime.vendor} · 未安装`
+  // 进程内 API 内核没有「安装版本」这回事：直接说明它是直连网关。
+  if (runtime.runtime === 'api') return `${runtime.vendor} · 直连网关`
+  // 装了但版本探测不出来（例如原生程序缺运行库）：别把「版本未知」误报成「未安装」。
+  return current ? `${runtime.vendor} · 当前版本 ${current}` : `${runtime.vendor} · 已安装`
 }
 
 /** 「检测于 …」：安装状态由后端缓存 + 定时检测，不是每次打开页面实时探的。 */

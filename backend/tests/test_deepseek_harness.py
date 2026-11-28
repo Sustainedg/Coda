@@ -240,3 +240,29 @@ def test_descriptor_exposes_selectable(tmp_path):
     data = get_agent("custom-cli").descriptor()
     assert data["selectable"] is False
     assert get_agent("deepseek-harness").descriptor()["selectable"] is True
+
+
+def test_node_requirement_note_only_shows_when_node_is_too_old(monkeypatch):
+    """环境已达标就别常驻「需要 Node.js 24.9」的警告。"""
+    from app.agents.base import Availability
+    from app.agents.builtin import deepseek_harness
+
+    definition = get_agent("deepseek-harness")
+    availability = Availability(True, version="1.0.0", detail="/usr/bin/dsh")
+
+    # 达标（恰好 24.9 也算达标）：提示收掉。
+    monkeypatch.setattr(deepseek_harness, "_node_version", lambda: (24, 9))
+    assert definition.provisioning(availability)["note"] is None
+
+    monkeypatch.setattr(deepseek_harness, "_node_version", lambda: (25, 1))
+    assert definition.provisioning(availability)["note"] is None
+
+    # 版本不够：保留提醒。
+    monkeypatch.setattr(deepseek_harness, "_node_version", lambda: (22, 14))
+    note = definition.provisioning(availability)["note"]
+    assert note and "24.9" in note
+
+    # 探测不到 Node：保守保留提醒（此时 dsh 本来也起不来）。
+    monkeypatch.setattr(deepseek_harness, "_node_version", lambda: None)
+    note = definition.provisioning(availability)["note"]
+    assert note and "24.9" in note

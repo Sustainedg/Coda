@@ -42,6 +42,7 @@ import { AgentAvatar } from '../../components/AgentAvatar'
 import { MascotStage } from '../../components/MascotStage'
 import { Composer } from '../../components/Composer'
 import { ContextMeter } from '../../components/ContextMeter'
+import { ModelPicker } from '../../components/ModelPicker'
 import { MobileMenuButton, useMobileMenu } from '../components/MobileMenuButton'
 import { MobileSheet } from '../components/MobileSheet'
 import { ConversationExportForm } from '../../components/ConversationExportForm'
@@ -1514,20 +1515,23 @@ export function MobileChatPage() {
               })()}
             </div>
           ) : (
-            <div className="field">
-              <label className="field-label">模型名</label>
-              <input
-                className="input mono"
-                value={modelDraft}
-                onChange={(event) => setModelDraft(event.target.value)}
-                placeholder={modelOptions.default ?? '例如 sonnet / gpt-5-codex'}
-              />
-              <span className="field-help">
-                {modelOptions.gateway
+            <ModelPicker
+              label="模型名"
+              value={modelDraft}
+              onChange={setModelDraft}
+              gatewayName={modelOptions.gateway}
+              models={modelOptions.models}
+              defaultOptionLabel=""
+              typeId={active.agent_type_id}
+              supportsDiscovery={modelOptions.supports_model_discovery}
+              fallbackModels={modelOptions.suggested_models}
+              placeholder={modelOptions.default ?? '例如 sonnet / gpt-5-codex'}
+              help={
+                modelOptions.gateway
                   ? `当前网关「${modelOptions.gateway}」没有勾选模型白名单，可直接填写模型名。`
-                  : '官方默认链路：可直接填写模型名，留空则使用内核默认模型。'}
-              </span>
-            </div>
+                  : '官方默认链路：可直接填写模型名，留空则使用内核默认模型。'
+              }
+            />
           )}
         </MobileSheet>
       )}

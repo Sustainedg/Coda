@@ -562,3 +562,56 @@ async def test_backfill_covers_im_connections(client):
     finally:
         if not had_marker and marker.exists():
             marker.unlink()
+
+
+async def test_kernel_gateway_is_readable_but_read_only_for_members(client):
+    """自建内核的网关是平台级资源：成员能列 / 能读（供智能体选用），但不能改删。
+
+    列表能看到共享行、详情接口却 404，是 AGENTS.md §10 明确禁止的；而界面给成员
+    显示「编辑 / 删除」只会拿到 404。这里把「可读 + can_edit=False」钉死。
+    """
+    from app.runtime import custom_kernels
+
+    root = await _register(client, "root")  # 首任注册者 = 管理员
+    alice = await _register(client, "alice")
+    created = await client.post(
+        "/api/runtimes/custom",
+        json={
+            "name": "平台兼容内核",
+            "base_url": "https://gw.example/v1",
+            "selected_models": ["m1"],
+        },
+        headers=_auth(root["access_token"]),
+    )
+    assert created.status_code == 201, created.text
+    kernel_id = created.json()["id"]
+    gateway_id = created.json()["preferred_gateway_id"]
+    try:
+        listed = (await client.get("/api/gateways", headers=_auth(alice["access_token"]))).json()
+        row = next(item for item in listed["items"] if item["id"] == gateway_id)
+        assert row["can_edit"] is False
+
+        detail = await client.get(
+            f"/api/gateways/{gateway_id}", headers=_auth(alice["access_token"])
+        )
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["can_edit"] is False
+
+        patched = await client.patch(
+            f"/api/gateways/{gateway_id}",
+            json={"name": "成员改名"},
+            headers=_auth(alice["access_token"]),
+        )
+        assert patched.status_code == 404, "成员不能改自建内核的网关"
+        deleted = await client.delete(
+            f"/api/gateways/{gateway_id}", headers=_auth(alice["access_token"])
+        )
+        assert deleted.status_code == 404, "成员不能删自建内核的网关"
+
+        # 管理员自己看到的是可编辑。
+        admin_list = (await client.get("/api/gateways", headers=_auth(root["access_token"]))).json()
+        admin_row = next(item for item in admin_list["items"] if item["id"] == gateway_id)
+        assert admin_row["can_edit"] is True
+    finally:
+        # 注册表是进程级全局：用例结束必须清掉，免得污染其它用例的 all_agents()。
+        custom_kernels.drop(kernel_id)

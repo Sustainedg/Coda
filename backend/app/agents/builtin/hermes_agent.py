@@ -129,6 +129,9 @@ class HermesAgent(AgentDefinition):
         #: 查询远端最新版本（不安装，只检查）。需网络访问 GitHub；
         #: 若服务器无法直连，可在设置页配置代理。
         latest_argv=["hermes", "update", "--check"],
+        #: ``--check`` 打印的是人类可读报告，最后一行是「Run `hermes update` to install it.」，
+        #: 不能按「最后一行就是版本号」解析。版本号在 ``stable v0.23.5 (hash)`` 这类标签里。
+        latest_regex=r"\bv(\d+\.\d+\.\d+)\b",
         homepage="https://github.com/NousResearch/hermes-agent",
     )
     api_key_env = "OPENROUTER_API_KEY"

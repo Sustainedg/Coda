@@ -175,8 +175,11 @@ class AgentDefinition(ABC):
 「运行时」= 某个 CLI 适配器依赖的**本机可执行文件**（界面上这一栏叫「内核管理」——
 「运行时」是代码里的说法，`runtime/` / `provisioner` / `/api/runtimes` 这些标识符都没改）。
 「设置 → 内核管理」的列表卡片只留
-**官方 Logo + 内核名 + 所属公司 + 当前版本 + 状态**，**点卡片进详情**（安装 / 更新 / 卸载 /
-检查更新与安装日志都在详情里）：
+**官方 Logo + 内核名 + 所属公司 + 当前版本 + 状态**，**点卡片进独立详情页**
+（`pages/KernelDetailPage.tsx`，路由 `/settings/kernels/:runtimeId`）。详情按
+**概览 → 账号 → 维护 → 任务日志**分段：安装 / 更新 / 卸载、检查更新、安装日志与
+多账号切换都在这一页；后续账号池与自动轮询策略也落在「账号」这一段（可深链、刷新可恢复，
+弹层装不下这些内容）：
 
 - **Logo 由适配器声明**（`AgentDefinition.logo` 指向 `/icons/kernels/*`）。默认
   `logo_style="mask"`：前端用 `components/KernelLogo.tsx` 把单色 SVG 当遮罩染成当前文字色，
@@ -194,7 +197,7 @@ class AgentDefinition(ABC):
   复测用 `node scripts/measure_kernel_icons.mjs <地址> 10`（要本机有 chromium）；
   完整的验证记录见 `docs/说明/kernel-icon-perf.md`。
 - **账号型内核可以登录**：适配器声明 `RuntimeProvisioner.login_argv` 与
-  `AgentDefinition.auth_status()`，详情弹层据此显示「已登录 / 未登录」和「登录」按钮。
+  `AgentDefinition.auth_status()`，内核详情页据此显示「已登录 / 未登录」和「登录」按钮。
   登录命令按通用约定输出 `QR_IMAGE=<图片路径>`，框架读出图片（校验 PNG/JPEG/WebP 与大小）
   后以 `provision.qr` 事件推给前端；登录结束后重新调一次 `auth_status()` 收尾。
   需要把浏览器里的授权码贴回来的 OAuth 内核（如 Antigravity CLI）再输出一行
@@ -207,16 +210,33 @@ class AgentDefinition(ABC):
   例如 CodeBuddy 的 `codebuddy_login.py`），框架不因此认识具体内核。
 - **多账号**：适配器在 `auth_status()` 返回 `accounts`（`RuntimeAccount` 列表），并覆盖
   `activate_account()` / `remove_account()`，框架就提供 `POST /runtimes/{id}/accounts/{账号}/activate`
-  与 `DELETE /runtimes/{id}/accounts/{账号}`；详情弹层据此渲染「切换 / 删除」。
+  与 `DELETE /runtimes/{id}/accounts/{账号}`；内核详情页据此渲染「切换 / 删除」。
   槽位怎么存（文件快照 / 独立 HOME / 内核自己的多账号）是适配器的知识，框架只做接口。
   智能体可以按 `AgentProfile.account_id` 指定用哪个槽位：只在「官方默认」链路生效（自定义网关
   自带地址与密钥，不看内核登录态），对话 / 协作 / 重跑等运行启动前由运行层切换一次；切换失败
   只告警、不阻断运行。自动起标题**不切号**：指定了非当前登录账号时直接跳过这次标题生成
   （后台任务不该动整台机器的登录态）。这是机器级设置，只有管理员能指定（普通成员编辑时原样
   带回不算修改）。
-- **已经是最新版就不给「更新」按钮**：界面先查一次最新版本，只有确实更高才显示
-  「更新到 <版本>」；查不到（该适配器没声明 `latest_argv`、查询失败或还没查）时保留普通
-  「更新」，免得用户失去升级手段。
+- **只有确认有更新才给「更新」按钮**：界面先查一次最新版本，只有远端确实更高才显示
+  「更新到 <版本>」；查询中、已是最新、查询失败都不显示，免得每次进来先闪一个「更新」
+  再消失。没有声明 `latest_argv` 的内核无法判断版本，仍保留普通「更新」入口，
+  否则等于没有升级手段。
+- **内核级网络设置**（`kernel_network_settings`）：内核详情页的「网络」段可以按内核选择
+  `inherit`（跟随全局代理）/ `proxy`（使用代理，可覆盖地址）/ `direct`（直连，清除代理变量）。
+  设置同时作用于该内核的安装 / 更新 / 查询版本命令（`runtime/provisioning._provision_env`）
+  与智能体运行出口（CLI 子进程由 `runtime/runner.py` 注入，进程内 API 内核由适配器建客户端时读取
+  `AgentContext.network_mode/network_proxy`）。语义：`inherit` = 安装命令沿用全局代理、运行不额外
+  干预；`proxy` = 两者都用给定代理（留空回落全局）；`direct` = 两者都清除代理变量。
+  出口过滤 `CODA_EGRESS_MODE` 始终优先：`block` / `allowlist` 模式下 `direct` 不会去掉 blackhole 代理。
+- **用户可添加 OpenAI 兼容内核**（直连 OpenAI 兼容网关）：`POST /api/runtimes/custom`
+  同时创建一行 `CustomKernel` 与随行的自定义 `Gateway`（地址 / 密钥 / 模型白名单都在网关表，
+  密钥仍只经 `app.security`）。启动时 `runtime/custom_kernels.load_all()` 把它们构造成
+  `OpenAICompatibleHarness` 实例并登记进注册表，之后 `all_agents()` / `get_agent()` 与内置
+  内核完全同构；新建智能体没选网关时自动绑定内核的 `preferred_gateway_id`。
+  「添加内核」当前只开放这一种类型，内置内核仍只能通过新增适配器模块接入（铁律 1）。
+- **两端功能对齐**：添加内核的表单（`components/AddKernelForm.tsx`）与内核级网络设置面板
+  （`components/KernelNetworkPanel.tsx`）都是**一处实现、两端共用**——桌面端套 `Modal` /
+  详情页，移动端套 `MobileSheet`；移动端内核页同样有「添加内核 / 删除自建内核 / 网络」入口。
 
 和技能一样，**「用哪个包管理器、包名叫什么、装到哪儿」是适配器的知识**：适配器声明
 `provisioner = RuntimeProvisioner(manager=…, package=…, install_argv=…, update_argv=…,

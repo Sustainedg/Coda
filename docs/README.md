@@ -65,10 +65,12 @@
 | [`conversation-members.md`](计划任务/conversation-members.md) | 对话成员（多用户共聊 + 成员智能体）方案，待开工 |
 | [`desktop-remote-device.md`](计划任务/desktop-remote-device.md) | 桌面端免登录 + 连接远程设备方案，待开工 |
 | [`skills-versioning-plan.md`](计划任务/skills-versioning-plan.md) | 技能版本管理方案，待开工 |
+| [`openai-harness-mcp-skills-plan.md`](计划任务/openai-harness-mcp-skills-plan.md) | 进程内 OpenAI 兼容内核接入 MCP 与技能方案，尚未开工 |
 | [`qwen-code-cli.md`](计划任务/qwen-code-cli.md) | Qwen Code CLI 接入方案，适配器尚未落地 |
 | [`minimax-code-cli-plan.md`](计划任务/minimax-code-cli-plan.md) | MiniMax Code CLI 接入方案，适配器尚未落地 |
 | [`统一内容存储设计方案.md`](计划任务/统一内容存储设计方案.md) | 内容库（按 owner 隔离 + 内容寻址）方案，待产品拍板「项目」边界 |
 | [`统一凭据池与轮询层方案.md`](计划任务/统一凭据池与轮询层方案.md) | 内核级账号池 + 网关级密钥池、选号策略、健康冷却与跨内核接入方案，待开工 |
+| [`weixin-ilink-im-plan.md`](计划任务/weixin-ilink-im-plan.md) | 微信个人号 iLink Bot 接入 IM 域：扫码登录、长轮询收发、媒体与会话过期处理，待开工 |
 
 ---
 

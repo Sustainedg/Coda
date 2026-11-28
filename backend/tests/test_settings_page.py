@@ -126,6 +126,30 @@ def test_kernel_management_is_not_nested_behind_another_entry():
 
 
 @needs_frontend
+def test_kernel_card_opens_a_dedicated_detail_page():
+    """内核卡片点进独立详情页（不是弹层）：信息 / 账号 / 维护都放在页面里。
+
+    账号池与多账号轮询会继续长在这一页，所以地址必须可深链、刷新可恢复。
+    """
+    app = (FRONTEND / "src" / "App.tsx").read_text(encoding="utf-8")
+    assert 'path="/settings/kernels/:runtimeId"' in app, "内核详情要有可深链的独立路由"
+    assert "<KernelDetailPage />" in app, "路由要渲染 KernelDetailPage"
+
+    manager = (FRONTEND / "src" / "components" / "KernelManager.tsx").read_text(encoding="utf-8")
+    assert "/settings/kernels/${encodeURIComponent(runtime.id)}" in manager, "点卡片应跳到该内核的详情页"
+    assert "openId" not in manager, "详情不再是弹层，列表组件不该再维护 openId"
+    # 「添加内核」仍用弹层（局部表单），但**内核详情**不能再有弹层：详情已经独立成页。
+    for marker in ("<KernelDetail", "function KernelDetail("):
+        assert marker not in manager, "内核详情已改为独立页面，列表不该再渲染详情弹层"
+
+    page = FRONTEND / "src" / "pages" / "KernelDetailPage.tsx"
+    assert page.is_file(), "缺少内核详情页 KernelDetailPage.tsx"
+    source = page.read_text(encoding="utf-8")
+    for marker in ("账号", "维护", "任务日志", "onSwitchAccount"):
+        assert marker in source, f"内核详情页少了「{marker}」相关内容"
+
+
+@needs_frontend
 def test_version_history_and_system_info_live_in_the_about_tab():
     """版本记录与系统信息是只读信息，收在「关于」里，不再和设置项混在同一页。"""
     page = SETTINGS.read_text(encoding="utf-8")

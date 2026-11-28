@@ -1073,6 +1073,8 @@ export function CollabRunsPanel({ runId, teams, agents, onOpenRun }: Props) {
           nodeLabel={(key) => labelOf(key)}
           runTitle={detail.title}
           initialTicketId={boardTicketId}
+          live={turn?.live ?? []}
+          liveTickets={turn?.tickets ?? null}
           onClose={() => {
             setBoardOpen(false)
             setBoardTicketId(null)

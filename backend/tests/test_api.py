@@ -16,7 +16,7 @@ from sqlalchemy import update
 from app import __version__
 from app.db import SessionLocal, engine, init_db
 from app.main import app
-from app.models import AgentProfile, Conversation, Message, SQLModel
+from app.models import AgentProfile, Conversation, Gateway, Message, SQLModel
 from app.runtime.manager import registry
 from app.runtime.service import prepare_run, start_run
 from app.schemas import SendMessage
@@ -217,6 +217,8 @@ async def test_agent_types_expose_config_schema_and_availability(client: httpx.A
     assert any(f["key"] == "permission_mode" for f in claude["config_fields"])
     assert claude["capabilities"]["sessions"] is True
     assert "system_defaults" in claude
+    assert claude["supports_model_discovery"] is False
+    assert by_id["codebuddy-cli"]["supports_model_discovery"] is True
     assert by_id["openai-harness"]["runtime"] == "api"
 
 
@@ -236,6 +238,36 @@ async def test_agent_types_never_leak_plaintext_secret(client: httpx.AsyncClient
     # 凭据只能以掩码形式出现在接口响应里（AGENTS.md 铁律 6）。
     assert "sk-very-secret-token" not in json.dumps(types)
     assert claude["system_defaults"]["api_key_preview"].endswith("oken")
+
+
+async def test_agent_type_models_discover_from_kernel(client: httpx.AsyncClient, monkeypatch):
+    """「获取模型」把内核钩子的结果原样返回，不落库。"""
+    from app.agents import get_agent
+
+    definition = get_agent("codebuddy-cli")
+    monkeypatch.setattr(
+        type(definition), "discover_models", lambda self: ["glm-5.4", "kimi-k3.1-pro"]
+    )
+
+    response = await client.get("/api/agent-types/codebuddy-cli/models")
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": True,
+        "message": "获取到 2 个模型",
+        "models": ["glm-5.4", "kimi-k3.1-pro"],
+    }
+
+
+async def test_agent_type_models_reports_unsupported_and_unknown(client: httpx.AsyncClient):
+    unsupported = await client.get("/api/agent-types/claude-code/models")
+    assert unsupported.status_code == 200
+    body = unsupported.json()
+    assert body["ok"] is False
+    assert "不支持自动获取模型" in body["message"]
+    assert body["models"] == []
+
+    missing = await client.get("/api/agent-types/no-such-kernel/models")
+    assert missing.status_code == 404
 
 
 async def test_streaming_conversation_persists_a_full_turn(client: httpx.AsyncClient):
@@ -530,6 +562,45 @@ async def test_conversation_can_override_the_model(client: httpx.AsyncClient):
         f"/api/conversations/{conversation['id']}", json={"model": None}
     )
     assert cleared.json()["model"] is None
+
+
+async def test_official_gateway_row_is_treated_as_official_default(
+    client: httpx.AsyncClient,
+):
+    """存量数据里 gateway_id 指向 official 行时，等同于「官方默认」。
+
+    官方链路运行时不注入路由（`runtime/gateway.py:bind_gateway`），所以它的
+    `selected_models` 不能反过来把对话的模型清单锁死成播种时那一个。
+    """
+    agent = await make_agent(client)
+    conversation = (await client.post("/api/conversations", json={"agent_profile_id": agent["id"]})).json()
+
+    async with SessionLocal() as session:
+        gateway = Gateway(
+            name="某内核 官方",
+            kind="official",
+            protocol="openai",
+            auth_style="bearer",
+            base_url="https://api.example/v1",
+            selected_models=["legacy-only"],
+        )
+        session.add(gateway)
+        await session.commit()
+        await session.refresh(gateway)
+        profile = await session.get(AgentProfile, agent["id"])
+        profile.gateway_id = gateway.id
+        session.add(profile)
+        await session.commit()
+
+    options = (await client.get(f"/api/conversations/{conversation['id']}/models")).json()
+    assert options["gateway"] is None
+    assert options["models"] == []
+
+    # 官方默认链路允许直接填模型名，不按 official 行的旧白名单拦截。
+    patched = await client.patch(
+        f"/api/conversations/{conversation['id']}", json={"model": "any-model"}
+    )
+    assert patched.status_code == 200
 
 
 async def test_multi_turn_uses_the_remembered_session(client: httpx.AsyncClient):

@@ -25,6 +25,7 @@ from ..models import AgentProfile, Gateway, new_id
 from ..persona import compose_system_prompt
 from ..runtime.credentials import decrypt_for_profile
 from ..runtime.gateway import bind_gateway
+from ..runtime.kernel_network import resolve as resolve_network
 from ..runtime.manager import ActiveRun
 from ..runtime.mcp import prepare_mcp_home
 from ..runtime.runner import stream_run
@@ -313,6 +314,7 @@ async def _build_context(
         text = f"[system]\n{system_prompt}\n\n{prompt}"
         system_prompt = None
 
+    network = await resolve_network(session, definition.id)
     ctx = AgentContext(
         agent_id=profile.id,
         agent_name=profile.name,
@@ -321,6 +323,8 @@ async def _build_context(
         api_key=resolved.api_key,
         auth_style=resolved.auth_style,
         model=resolved.model,
+        network_mode=network.mode,
+        network_proxy=network.proxy_url,
         system_prompt=system_prompt,
         credentials=resolved.credentials,
         workspace_dir=resolved.cwd,

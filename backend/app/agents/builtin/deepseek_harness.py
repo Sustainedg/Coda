@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -70,6 +72,30 @@ _BINARY = "dsh"
 
 #: dsh 的 MCP 服务器名只接受 ``[A-Za-z0-9_-]{1,32}``。
 _SERVER_NAME_ALLOWED = re.compile(r"[^A-Za-z0-9_-]+")
+
+#: dsh 要求的 Node 主次版本下限（``package.json`` 的 ``engines``）。
+_NODE_MIN = (24, 9)
+
+
+@lru_cache(maxsize=1)
+def _node_version() -> tuple[int, int] | None:
+    """本机 Node 的主次版本号；探测不到返回 ``None``（调用方保守展示提醒）。
+
+    ``node --version`` 是毫秒级且只跑一次（``lru_cache``），不会像内核
+    ``--version`` 那样冷启动两秒；Node 不会在服务进程内被换掉，缓存到重启足够。
+    """
+    try:
+        out = subprocess.run(
+            ["node", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.match(r"v?(\d+)\.(\d+)", (out.stdout or out.stderr).strip())
+    return (int(match.group(1)), int(match.group(2))) if match else None
 
 
 def dsh_home() -> Path:
@@ -192,6 +218,19 @@ class DeepSeekHarnessAgent(AgentDefinition):
         ),
         ConfigField("env", "环境变量", FieldType.KEYVALUE, advanced=True),
     )
+
+    # -- 内核管理备注 --------------------------------------------------------
+
+    def provisioning_note(self) -> str | None:
+        """Node 版本达标时不再常驻「需要 Node.js 24.9」的警告。
+
+        探测不到 Node（或输出不认识）时保守展示 —— 这种环境下 dsh 本来也起不来，
+        提醒仍然有用；只有确认版本达标才把提示收掉。
+        """
+        version = _node_version()
+        if version is not None and version >= _NODE_MIN:
+            return None
+        return self.provisioner.note if self.provisioner is not None else None
 
     # -- 技能 ---------------------------------------------------------------
 

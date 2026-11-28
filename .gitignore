@@ -43,6 +43,9 @@ npm-debug.log*
 /prd.md
 /docs/office-live-v2-tasks.md
 
+# 内核登录二维码（测试 / 本机调试时由 doubao 等内核落盘）：短期凭据，绝不进仓库
+/.qr/
+
 # 本机临时脚本 / 补丁工作区（只服务于某次调试，不随仓库分发）
 /.venv-fix.sh
 /.git-tmp/

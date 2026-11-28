@@ -390,7 +390,13 @@ async def update_conversation(
                 if profile is not None and profile.gateway_id
                 else None
             )
-            if gateway is not None and model not in (gateway.selected_models or []):
+            # 只有自定义网关才守白名单；官方链路（含存量数据里指向 official 行的
+            # gateway_id）平台不接管路由，模型名由内核自己认。
+            if (
+                gateway is not None
+                and gateway.kind == "custom"
+                and model not in (gateway.selected_models or [])
+            ):
                 raise HTTPException(status_code=422, detail="模型不在该网关的白名单里")
         conversation.model = model or None
     if scope_changed and registry.active_for(conversation_id):
@@ -566,17 +572,31 @@ async def conversation_models(
         if profile is not None and profile.gateway_id
         else None
     )
+    # 官方链路与「没选网关」同义（见 runtime/gateway.py:bind_gateway）：存量数据里
+    # gateway_id 可能指向 official 行，这里必须当作官方默认，不能拿它的单模型白名单
+    # 把界面锁死。
+    if gateway is not None and gateway.kind != "custom":
+        gateway = None
     default_model = profile.model if profile is not None else None
-    if not default_model and profile is not None:
+    definition = None
+    if profile is not None:
         try:
-            default_model = get_agent(profile.type_id).resolve_model(None)
+            definition = get_agent(profile.type_id)
         except KeyError:
-            default_model = None
+            definition = None
+    if not default_model and definition is not None:
+        default_model = definition.resolve_model(None)
     return {
         "current": conversation.model,
         "default": default_model,
         "gateway": gateway.name if gateway is not None else None,
         "models": list(gateway.selected_models) if gateway is not None else [],
+        # 官方默认链路下：不支持自动发现时，至少把内核声明的预置模型给界面当候选。
+        "suggested_models": list(definition.default_models) if definition is not None else [],
+        # 官方默认链路下前端据此决定要不要显示「获取模型」按钮；自定义网关走白名单。
+        "supports_model_discovery": bool(
+            definition is not None and definition.supports_model_discovery()
+        ),
     }
 
 

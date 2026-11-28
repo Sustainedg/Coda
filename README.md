@@ -395,7 +395,8 @@ docs/
                               usage-gateway.md · 任务进度卡.md · 轨迹调试视图.md
                               上下文窗口与自动压缩.md · 内核接入说明
   说明/                       desktop.md · context-usage.md · kernel-icon-perf.md
-  计划任务/                   未完成的方案（对话成员、技能版本管理、Qwen 接入、协作设计）
+  计划任务/                   未完成的方案（对话成员、技能版本管理、Qwen 接入、协作设计、微信 iLink 接入、
+                              OpenAI 兼容内核接入 MCP 与技能）
 ```
 
 </details>

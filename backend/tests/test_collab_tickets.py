@@ -909,3 +909,46 @@ def test_chat_advance_shares_body_with_chat_update_and_survives_bad_json():
     empty, warning = parse_chat_advance("```chat_advance\n{}\n```")
     assert empty is None
     assert warning and "chat_advance" in warning
+
+
+# --- split 派发的摘要要点名子工单 --------------------------------------------
+
+
+def test_split_order_gist_names_each_child_ticket():
+    """split 拆多张时，摘要必须写清「拆了几张、谁拿哪件活」——不能只写 `split → 目标`。
+
+    这句话是看板时间线与下游 prompt 历史里「母工单拆了什么」的唯一信息源
+    （`engine._order_gist` 派生，见引擎里 step.gist 的赋值处）。
+    """
+    from app.collab.engine import _order_gist
+    from app.collab.schemas import DeliveryMode
+    from app.collab.tickets import TicketDraft, WorkOrder
+
+    order = WorkOrder(
+        action=TicketAction.DELEGATE,
+        mode=DeliveryMode.SPLIT,
+        assignee="se",
+        tickets=[
+            TicketDraft(title="实现支付接口", assignee="se"),
+            TicketDraft(title="写支付单测", assignee="qa"),
+        ],
+    )
+    gist = _order_gist(order)
+    assert "拆出 2 张子工单" in gist
+    assert "「实现支付接口」→ se" in gist
+    assert "「写支付单测」→ qa" in gist
+
+
+def test_handoff_order_gist_keeps_single_target_format():
+    """handoff 转交沿用「handoff → 目标：标题」的旧格式，行为不变。"""
+    from app.collab.engine import _order_gist
+    from app.collab.schemas import DeliveryMode
+    from app.collab.tickets import TicketDraft, WorkOrder
+
+    order = WorkOrder(
+        action=TicketAction.DELEGATE,
+        mode=DeliveryMode.HANDOFF,
+        assignee="se",
+        ticket=TicketDraft(title="重构支付模块"),
+    )
+    assert _order_gist(order) == "handoff → se：重构支付模块"

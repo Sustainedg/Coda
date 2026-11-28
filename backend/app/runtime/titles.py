@@ -30,6 +30,7 @@ from ..agents import AgentContext, AgentDefinition, get_agent
 from ..db import SessionLocal
 from ..models import AgentProfile, Conversation, Gateway, PlatformSetting
 from ..settings import get_settings
+from . import kernel_network
 from .credentials import decrypt_for_profile
 from .gateway import bind_gateway
 from .manager import ActiveRun
@@ -320,6 +321,7 @@ async def _build_context(
     if model:
         options.setdefault("model", model)
     credentials = await decrypt_for_profile(session, profile.id)
+    network = await kernel_network.resolve(session, definition.id)
     scratch = _scratch_dir()
     ctx = AgentContext(
         agent_id=profile.id,
@@ -329,6 +331,8 @@ async def _build_context(
         api_key=binding.api_key,
         auth_style=binding.auth_style,
         model=model,
+        network_mode=network.mode,
+        network_proxy=network.proxy_url,
         # 不要人格：只需要一句标题，别让智能体的人格把这次调用带偏。
         system_prompt=None,
         credentials=credentials,

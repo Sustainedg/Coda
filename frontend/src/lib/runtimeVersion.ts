@@ -7,9 +7,19 @@ import type { RuntimeLatest } from './types'
  * 卡片不能等着它才给结论 —— 没有「查到更新」就默认按已是最新显示。
  */
 
-/** 从版本字符串里抽出可比较的核心版本号（`2.1.316 (Claude Code)` → `2.1.316`）。 */
+/**
+ * 从版本字符串里抽出可比较的核心版本号（`2.1.316 (Claude Code)` → `2.1.316`）。
+ * 抽不出来（路径、报错、提示语）时返回 `null` —— 调用方据此显示「—」，
+ * 绝不把一段非版本号的文本当成版本展示。
+ */
+export function parseVersion(value: string | null | undefined): string | null {
+  if (!value) return null
+  return value.match(/\d+\.\d+(?:\.\d+)?/)?.[0] ?? null
+}
+
+/** 版本核心号；保留旧行为：抽不出来时返回去掉空白的原串（仅供比较兜底）。 */
 export function versionCore(value: string): string {
-  return value.match(/\d+\.\d+(?:\.\d+)?/)?.[0] ?? value.trim()
+  return parseVersion(value) ?? value.trim()
 }
 
 /** 把核心版本号拆成数字段（`2.185.0` → `[2, 185, 0]`）；不是纯数字版本时返回 null。 */
@@ -43,7 +53,11 @@ export function updateTargetOf(
   latest?: RuntimeLatest | null,
 ): string | null {
   if (!currentVersion || !latest?.latest) return null
-  const current = versionCore(currentVersion)
-  const remote = versionCore(latest.latest)
+  // 两端都必须是真正的版本号：远端可能是人类可读报告（例如 hermes 末尾那句
+  // “Run `hermes update` to install it.”），本机旧缓存里也可能残留路径 / 报错。
+  // 任一端解析不出来就不提示更新，否则「可更新到 …」后面会是一整句话。
+  const current = parseVersion(currentVersion)
+  const remote = parseVersion(latest.latest)
+  if (!current || !remote) return null
   return isNewerVersion(remote, current) ? remote : null
 }

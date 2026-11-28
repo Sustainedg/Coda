@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 import subprocess
 from abc import ABC, abstractmethod
@@ -19,6 +20,15 @@ from typing import Any, AsyncIterator, ClassVar, Iterable, Protocol, Sequence
 from .events import AgentEvent, EventType
 from .mcp import McpMount, McpServerSpec
 from .skills import SkillMount, SkillRoot, SkillSpec
+
+
+#: ``内核 --version`` 输出的「版本号行」形态：最多几个前缀词之后跟 ``v1.2.3``。
+#:
+#: 例：``doubao 2.38.4``、``Hermes Agent v0.23.3 (2026.9.24)``、``node v22.1.0``。
+#: 版本探测**必须**用它把关：内核起不来时（例如缺共享库）动态链接器会把
+#: ``<可执行文件路径>: error while loading shared libraries: …`` 打到 stderr，
+#: 首行碰巧是路径，直接截断当版本展示就会变成一串路径（见 ``_probe_version``）。
+_VERSION_OUTPUT_RE = re.compile(r"^(?:\S+\s+){0,4}v?\d+\.\d+(?:\.\d+)*")
 
 
 class FieldType(str, Enum):
@@ -221,6 +231,13 @@ class RuntimeProvisioner:
     update_argv: list[str] = field(default_factory=list)
     uninstall_argv: list[str] = field(default_factory=list)
     latest_argv: list[str] = field(default_factory=list)
+    #: 解析「查询最新版本」输出的正则（最后一个非空捕获组即版本号）。
+    #:
+    #: 留空时沿用「最后一行非空输出就是版本号」——那是 ``npm view <pkg> version``
+    #: 这类只打印裸版本号的命令的形态。输出人类可读报告的内核（如 hermes 的
+    #: ``update --check``，末尾还有一句安装提示）**必须**声明它，否则提示语会被
+    #: 当成版本号显示在「可更新到 …」里。
+    latest_regex: str | None = None
     #: 账号型内核的登录命令（例如 ``doubao login --qr=png``）。它不改变安装状态，
     #: 只把登录态写进内核自己的配置目录；登录命令输出 ``QR_IMAGE=<图片路径>`` 时，
     #: 框架会把图片读出来转成 data URL 推给界面（见 ``runtime/provisioning.py``）。
@@ -288,6 +305,12 @@ class AgentContext:
     options: dict[str, Any] = field(default_factory=dict)
     gateway_url: str | None = None
     api_key: str | None = None
+    #: 内核级网络设置（框架按内核 id 解析，见 ``runtime/kernel_network.py``）：
+    #: ``inherit``（跟随全局）/ ``proxy``（走代理）/ ``direct``（直连）。
+    #: 适配器只在需要自己创建 HTTP 客户端时读取它；CLI 子进程的环境变量由运行层统一处理。
+    network_mode: str = "inherit"
+    #: ``proxy`` 模式下实际生效的代理地址；其余模式为 None。
+    network_proxy: str | None = None
     #: ``True`` = 网关地址指向记录网关，但平台**不注入密钥**：内核要用自己的登录态
     #: （官方 OAuth）直通。适配器据此决定「不写密钥、但仍把 base_url 指向代理」。
     gateway_passthrough: bool = False
@@ -377,6 +400,12 @@ class AgentDefinition(ABC):
     #: ``False`` 只影响新建选择：存量智能体仍可正常编辑、运行，
     #: 内核管理与运行时页也照旧展示（它们是「逃生舱」型模板，不再作为推荐入口）。
     selectable: ClassVar[bool] = True
+    #: 是否是用户在内核管理页自己添加的内核（不是仓库里的适配器模块）。
+    #: 界面据此显示「删除内核」；框架不依据它做运行行为分支。
+    custom: ClassVar[bool] = False
+    #: 该内核自带的网关 id：创建智能体时若没选网关，框架自动绑定它。
+    #: 只有「地址 + 密钥一起配置」的自定义内核需要（内置内核保持 None）。
+    preferred_gateway_id: ClassVar[str | None] = None
 
     # -- 元数据与自省 --------------------------------------------------------
 
@@ -403,11 +432,17 @@ class AgentDefinition(ABC):
             "protocol": self.protocol,
             "default_auth_style": self.default_auth_style,
             "default_models": list(self.default_models),
+            #: 是否实现了 `discover_models()`（前端据此决定要不要显示「获取模型」按钮）。
+            "supports_model_discovery": self.supports_model_discovery(),
             "docs_url": self.docs_url,
             "logo": self.logo,
             "logo_style": self.logo_style,
             "executable": self.executable,
             "selectable": self.selectable,
+            #: 用户自建内核（内核管理页可删）；内置适配器恒为 False。
+            "custom": self.custom,
+            #: 新建智能体时默认绑定的网关（自定义内核把「地址 + 密钥」绑在一起）。
+            "preferred_gateway_id": self.preferred_gateway_id,
             #: 是否支持「登录多个账号、按智能体指定用哪个」（多账号槽位）。
             #: 为 True 时智能体设定页会在「官方默认」链路下多出一个账号下拉框。
             "supports_accounts": self.supports_accounts(),
@@ -436,7 +471,19 @@ class AgentDefinition(ABC):
         }
         if self.provisioner is not None:
             data.update(self.provisioner.to_dict())
+        # 备注可能是「条件提醒」（例如 Node 版本要求）：适配器可以覆盖
+        # `provisioning_note()`，在环境达标时返回 None，别在界面上常驻一条没用的警告。
+        data["note"] = self.provisioning_note()
         return data
+
+    def provisioning_note(self) -> str | None:
+        """「内核管理」里展示的提醒；默认取 ``provisioner.note``。
+
+        前提条件型的提醒（如「需要 Node.js ≥ 24.9」）应该覆盖本方法，
+        在检测到环境已达标时返回 ``None``。实现只允许做轻量、带缓存的判断，
+        **不要**在这里跑内核本身（请求路径不能等子进程）。
+        """
+        return self.provisioner.note if self.provisioner is not None else None
 
     def auth_status(self) -> AuthStatus | None:
         """账号型内核的登录状态；``None`` 表示该内核不需要登录（默认）。
@@ -488,11 +535,19 @@ class AgentDefinition(ABC):
         return Availability(True, version=self._probe_version(path), detail=path)
 
     def _probe_version(self, path: str) -> str | None:
+        """跑一次 ``--version`` 取版本号；输出不像版本号时返回 ``None``。
+
+        「不像版本号」不只是脏数据：内核因缺运行库 / 权限问题起不来时，
+        子进程会在 stderr 打出 ``<路径>: error while loading shared libraries: …``。
+        这种首行如果被当成版本截断展示，界面上就会出现「当前版本 = 一串路径」。
+        宁可显示「—」，也不要展示一个假的版本号。
+        """
         try:
             out = subprocess.run(
                 [path, "--version"], capture_output=True, text=True, timeout=8, check=False
             )
-            return (out.stdout or out.stderr).strip().splitlines()[0][:80] or None
+            first = (out.stdout or out.stderr).strip().splitlines()[0].strip()[:80]
+            return first if _VERSION_OUTPUT_RE.match(first) else None
         except Exception:  # noqa: BLE001 - 可用性探测绝不能向调用方抛异常
             return None
 
@@ -506,6 +561,23 @@ class AgentDefinition(ABC):
         默认返回空字典。
         """
         return {}
+
+    def supports_model_discovery(self) -> bool:
+        """是否实现了向内核查询模型清单的钩子。
+
+        前端用描述符里的 ``supports_model_discovery`` 决定要不要显示「获取模型」；
+        返回 ``False`` 时不展示按钮，用户只能手填模型名。
+        """
+        return type(self).discover_models is not AgentDefinition.discover_models
+
+    def discover_models(self) -> list[str] | None:
+        """向内核询问当前账号可用的模型清单。
+
+        默认 ``None`` = 该内核不支持自动发现。实现方可能会起子进程或联网，
+        因此**只允许**由用户显式触发的「获取模型」调用，禁止塞进列表 / 详情这类
+        普通请求路径；调用方必须放到线程里执行，别阻塞事件循环。
+        """
+        return None
 
     def resolve_gateway(self, gateway_url: str | None) -> str | None:
         """把等于内置默认值的网关视为「未自定义」，回落到本机真实配置。"""

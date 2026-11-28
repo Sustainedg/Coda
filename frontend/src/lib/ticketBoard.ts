@@ -10,6 +10,7 @@
  */
 import { ACTIONS, ticketStateMeta } from './collabDraft'
 import { stepHasOutput, stepStatusHint } from './collabProgress'
+import { type LiveStep } from './collabStream'
 import { summarizeUsage } from './usage'
 import type {
   CollabDuty,
@@ -19,6 +20,7 @@ import type {
   CollabTicketAction,
   CollabWorkspaceScope,
   AgentProfile,
+  MessagePart,
 } from './types'
 
 /* ------------------------------------------------------------------ *
@@ -120,6 +122,23 @@ export interface BoardEntry extends BoardFace {
   error: string
   /** 返工第几轮（工单当前轮次，用于卡片角标） */
   round: number
+  /**
+   * 这一步 split 拆出的子工单（点卡片跳到对应子工单看明细）。
+   * 只在「这一步把当前工单拆成了子工单」时有值：子工单的 `parent_ticket_id`
+   * 指向当前工单、且创建时间紧跟着这一步（同一轮派发在秒级内完成）。
+   */
+  splitChildren: BoardSplitChild[]
+}
+
+/** split 步骤挂的子工单缩略卡：标题 + 持有者 + 状态，点击跳转到它。 */
+export interface BoardSplitChild {
+  id: string
+  title: string
+  holderLabel: string
+  holderFace: BoardFace
+  state: string
+  stateLabel: string
+  statePill: string
 }
 
 export interface BoardBriefSection {
@@ -338,6 +357,43 @@ interface StepContext {
   dutyOf: (key: string) => string
   scopeOf: (key: string) => CollabWorkspaceScope | null
   round: number
+  /** 当前工单的直接子工单（按创建时间排好）：split 步骤从中挑出「这一步拆出的」挂到卡片上 */
+  childrenOf: CollabTicket[]
+}
+
+/**
+ * 判断一张子工单是不是「这一步 split 拆出来的」。
+ *
+ * 引擎在步骤落库的同一个事务里创建子工单，两者的时间戳几乎相同；窗口放宽到
+ * 10 秒足以覆盖波次并行的抖动。一行 split 也不会误吸别人的子工单：非 split
+ * 步骤的 `action` 不是 `delegate`，根本不会走到这里。
+ */
+const SPLIT_PAIR_WINDOW_MS = 10_000
+
+function splitChildrenOf(step: CollabStep, children: CollabTicket[], context: StepContext): BoardSplitChild[] {
+  if (step.action !== 'delegate' || children.length === 0) return []
+  const finishedAt = step.finished_at ? new Date(step.finished_at).getTime() : NaN
+  const startedAt = step.started_at ? new Date(step.started_at).getTime() : NaN
+  if (Number.isNaN(finishedAt) && Number.isNaN(startedAt)) return []
+  const anchor = Number.isNaN(finishedAt) ? startedAt : finishedAt
+  const paired = children.filter((child) => {
+    const created = new Date(child.created_at).getTime()
+    if (Number.isNaN(created) || Number.isNaN(anchor)) return false
+    return created >= anchor - SPLIT_PAIR_WINDOW_MS && created <= anchor + SPLIT_PAIR_WINDOW_MS
+  })
+  return paired.map((child) => {
+    const state = boardStateMeta(child.state)
+    const holderKey = child.holder_key
+    return {
+      id: child.id,
+      title: child.title,
+      holderLabel: holderKey === 'user' ? '你' : context.nodeLabel(holderKey) || holderKey,
+      holderFace: holderKey === 'user' ? { avatar: '🙋' } : context.faceOf(holderKey),
+      state: child.state,
+      stateLabel: state.label,
+      statePill: state.pill,
+    }
+  })
 }
 
 function entryFromStep(step: CollabStep, context: StepContext): BoardEntry {
@@ -387,6 +443,7 @@ function entryFromStep(step: CollabStep, context: StepContext): BoardEntry {
     artifacts: toolNamesOf(step),
     error: step.error ?? '',
     round: context.round,
+    splitChildren: splitChildrenOf(step, context.childrenOf, context),
   }
 }
 
@@ -441,8 +498,14 @@ export function buildBoardModel({ tickets, steps, graph, agents, nodeLabel }: Bu
     const own = steps
       .filter((step) => step.ticket_id === ticket.id)
       .sort((left, right) => left.sequence - right.sequence)
+    // 直接子工单（按创建时间升序）：split 步骤把「这一步拆出的」挂成可点击卡片
+    const childrenOf = tickets
+      .filter((child) => child.parent_ticket_id === ticket.id)
+      .sort((left, right) =>
+        left.created_at < right.created_at ? -1 : left.created_at > right.created_at ? 1 : 0,
+      )
     const context: StepContext = {
-      nodeLabel, faceOf, dutyOf, scopeOf, round: ticket.round,
+      nodeLabel, faceOf, dutyOf, scopeOf, round: ticket.round, childrenOf,
     }
     const entries = own.map((step) => entryFromStep(step, context))
     const state = boardStateMeta(ticket.state)
@@ -523,4 +586,265 @@ export function filterTickets(tickets: BoardTicket[], filter: BoardFilter, keywo
       ticket.stateLabel.toLowerCase().includes(needle)
     )
   })
+}
+
+/* ------------------------------------------------------------------ *
+ * 状态通道：把工单状态画成一条「走到哪了」的水平通道
+ * ------------------------------------------------------------------ */
+
+/**
+ * 工单生命周期的主通道（从左到右推进）。
+ *
+ * 后端 `TicketState` 有 9 个取值（`collab/schemas.py`），全铺开会有 9 个圆点，扫一眼
+ * 根本分不清谁是谁。这里把「必经的主干」抽成 5 站，其余 4 个状态挂成「侧支」
+ * （返工 / 上报 / 等你决定 / 被否决画进终点站）画在通道上方，不打乱主轴的推进感。
+ */
+export interface BoardStage {
+  /** 状态取值（与后端 `TicketState` 对齐；`ended` 是终态的并集位） */
+  state: string
+  label: string
+}
+
+/** 主通道的 5 站；「已完成」与「被否决」共用最后一格（都到头了，只是颜色不同）。 */
+export const BOARD_STAGES: BoardStage[] = [
+  { state: 'open', label: '待领取' },
+  { state: 'working', label: '处理中' },
+  { state: 'waiting_children', label: '等子工单' },
+  { state: 'review', label: '待审查' },
+  { state: 'ended', label: '完成' },
+]
+
+/**
+ * 通道上某一站的三种身份：走过（实心）、正在（呼吸）、未到（空心）。
+ * `ended` 单列出来让终点格能按终态换色（done 全绿 / rejected 灰红）。
+ */
+export type BoardStageMark = 'past' | 'current' | 'pending' | 'ended'
+
+export interface BoardStageSide {
+  /** 侧支种类：返工 / 上报 / 等你决定；同帧最多展示一条，优先级见 `stageViewOf` */
+  kind: 'rework' | 'escalated' | 'blocked'
+  label: string
+}
+
+export interface BoardStageView {
+  /** 通道每一站：位置 + 身份（past / current / pending / ended） */
+  marks: { stage: BoardStage; mark: BoardStageMark }[]
+  /** 当前走到第几站（0 起）；被否决的工单也停在终点站 */
+  currentIndex: number
+  /** 侧支：rework 回指处理中、escalated / blocked 提示需要人看一眼 */
+  side: BoardStageSide | null
+}
+
+/** 状态 → 主通道下标；`done` / `rejected` 落在终点站。 */
+const STAGE_INDEX: Record<string, number> = {
+  open: 0,
+  working: 1,
+  waiting_children: 2,
+  review: 3,
+  done: 4,
+  rejected: 4,
+}
+
+/**
+ * 把工单状态折成通道视图。
+ *
+ * 主轴永远 5 站：走过的实心、当前的呼吸、未到的空心；终态按 `done`（全绿）与
+ * `rejected`（灰红）区分染色。侧支只挂一条——`blocked`（等你决定）最需要人介入，
+ * 压过 `escalated`（已上报），再压过 `rework`（返工中，常态动作）。
+ */
+export function stageViewOf(state: string, round: number): BoardStageView {
+  const index = STAGE_INDEX[state] ?? 1
+  const ended = state === 'done' || state === 'rejected'
+  const marks: { stage: BoardStage; mark: BoardStageMark }[] = BOARD_STAGES.map((stage, i) => ({
+    stage,
+    mark: ended && i === 4
+      ? 'ended'
+      : i < index
+        ? 'past'
+        : i === index
+          ? 'current'
+          : 'pending',
+  }))
+
+  let side: BoardStageSide | null = null
+  if (state === 'blocked') side = { kind: 'blocked', label: '等你决定' }
+  else if (state === 'escalated') side = { kind: 'escalated', label: '已上报' }
+  else if (state === 'rework') side = { kind: 'rework', label: round > 1 ? `第 ${round} 轮返工` : '返工中' }
+
+  return { marks, currentIndex: index, side }
+}
+
+/** 通道当前站的颜色档（沿用 `.pill` 的配色词汇，不新造色板）。 */
+export function stageToneOf(state: string): string {
+  if (state === 'done') return 'ok'
+  if (state === 'rejected') return 'err'
+  if (state === 'rework' || state === 'escalated' || state === 'blocked') return 'warn'
+  if (state === 'review') return 'ok'
+  return 'brand'
+}
+
+/**
+ * 工单的粗略进度：口径与岗位进度（`collabProgress.ts:agentProgressPercent`）一致——
+ * 后端没有真实百分比，只给进度条一个「有依据的说法」：状态底数 + 已完成步数微调，
+ * 封顶 96% 不装完。终态（完成 / 被否决）直接 100%，不参与封顶。
+ */
+export function ticketProgressPercent(ticket: BoardTicket): number {
+  if (ticket.state === 'done' || ticket.state === 'rejected') return 100
+  const base: Record<string, number> = {
+    open: 6,
+    working: 45,
+    waiting_children: 60,
+    review: 85,
+    rework: 55,
+    escalated: 55,
+    blocked: 55,
+  }
+  return Math.min(96, (base[ticket.state] ?? 40) + ticket.stats.steps * 2)
+}
+
+/* ------------------------------------------------------------------ *
+ * 实时活动：正在跑的步骤「此刻在干什么」
+ * ------------------------------------------------------------------ */
+
+/**
+ * 实时活动视图（看板 LiveCard / 左栏卡片角标共用）。
+ *
+ * 数据源是 SSE 的 `turn.live`：`collab.step.event` 把 `tool.call` / `tool.result` /
+ * `thinking` / `message.delta` 原样透传，`LiveStep.agent.parts` 就是真实的执行时间线
+ * ——看板不需要新事件（铁律 5），只需要消费既有管道。
+ * 移动端看板页没有 SSE 时退回落库步骤里的 `streaming` 状态推导。
+ */
+export interface BoardLiveActivity {
+  /** 正在跑的步骤 id（与时间线 entry.id 对齐，结束后自然消失） */
+  stepId: string
+  nodeKey: string
+  agentLabel: string
+  /** 「此刻在干什么」的动词短语：正在调用 X / 正在思考 / 正在输出 */
+  doing: string
+  /** 动作归类：tool = 调工具、thinking = 思考、writing = 写正文、idle = 还没动静 */
+  kind: 'tool' | 'thinking' | 'writing' | 'idle'
+  /** 工具调用时最有信息量的参数摘要（file_path / command / pattern…，截断） */
+  detail: string
+  /** 到目前为止调过几次工具（含进行中的这次） */
+  toolCount: number
+  /** 到目前为止有几段思考 */
+  thinkingCount: number
+}
+
+/**
+ * 从 parts 时间线摘出「最有信息量」的一小段参数值。
+ *
+ * 不解析整个 JSON——只挑常见字段（file_path / command / pattern / url / query），
+ * 第一个命中的取值截 60 字。找不到就空串，LiveCard 显示纯工具名。
+ */
+function summarizeToolInput(input: Record<string, unknown> | undefined): string {
+  if (!input) return ''
+  const prefer = ['file_path', 'path', 'command', 'pattern', 'url', 'query', 'name']
+  for (const key of prefer) {
+    const value = input[key]
+    if (typeof value === 'string' && value.trim()) {
+      const oneLine = value.replace(/\s+/g, ' ').trim()
+      return oneLine.length > 60 ? `${oneLine.slice(0, 60)}…` : oneLine
+    }
+  }
+  return ''
+}
+
+/** parts 尾部片段决定「此刻在干什么」：工具未配对 = 调用中，其余按尾部类型分派。 */
+function activityFromParts(parts: MessagePart[]): Pick<BoardLiveActivity, 'doing' | 'kind' | 'detail'> {
+  // 从尾往前找最后一个 tool_call：它后面没跟同 id 的 tool_result，就是「正在调用」。
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const part = parts[i]
+    if (part.kind === 'tool_call') {
+      const answered = parts.some((p) => p.kind === 'tool_result' && p.id === part.id)
+      if (!answered) {
+        return { doing: `正在调用 ${part.name ?? '工具'}`, kind: 'tool', detail: summarizeToolInput(part.input) }
+      }
+      break // 最后一个 tool_call 已配对：往下按尾部类型判定
+    }
+    if (part.kind === 'tool_result') break
+  }
+  const last = parts[parts.length - 1]
+  if (last?.kind === 'thinking') return { doing: '正在思考', kind: 'thinking', detail: '' }
+  if (last?.kind === 'text') {
+    const tail = (last.text ?? '').replace(/\s+/g, ' ').trim()
+    return {
+      doing: '正在输出',
+      kind: 'writing',
+      detail: tail ? (tail.length > 60 ? `…${tail.slice(-60)}` : tail) : '',
+    }
+  }
+  if (last?.kind === 'tool_result') return { doing: '工具返回，准备下一步', kind: 'tool', detail: '' }
+  return { doing: '正在准备', kind: 'idle', detail: '' }
+}
+
+/**
+ * 桌面端入口：把 `turn.live`（SSE 正在流式输出的步骤）折成「工单 id → 实时活动」。
+ *
+ * live 每秒可能变好几次，所以它**不进** `buildBoardModel`（那会让三栏 useMemo 高频
+ * 全量重建），由调用方单独持有、只喂给 LiveCard 与左栏角标。
+ */
+export function liveActivityMap(
+  live: LiveStep[],
+  nodeLabel: (key: string) => string,
+): Map<string, BoardLiveActivity> {
+  const map = new Map<string, BoardLiveActivity>()
+  for (const step of live) {
+    if (!step.ticketId) continue
+    map.set(step.ticketId, {
+      stepId: step.stepId,
+      nodeKey: step.nodeKey,
+      agentLabel: nodeLabel(step.nodeKey) || step.agentName || step.nodeKey,
+      ...activityFromParts(step.agent.parts),
+      toolCount: step.agent.parts.filter((part) => part.kind === 'tool_call').length,
+      thinkingCount: step.agent.parts.filter((part) => part.kind === 'thinking').length,
+    })
+  }
+  return map
+}
+
+/**
+ * 移动端看板页兜底：没有 SSE 订阅时，用落库步骤里 `status === 'streaming'` 的行推导。
+ *
+ * 口径与 `activityFromParts` 同源（同一份判定逻辑），只是数据源从实时 parts 换成
+ * 落库步骤的片段——两边看到「正在调用 Read」的说法不会漂移。
+ */
+export function liveActivityFromSteps(
+  steps: CollabStep[],
+  nodeLabel: (key: string) => string,
+): Map<string, BoardLiveActivity> {
+  const map = new Map<string, BoardLiveActivity>()
+  for (const step of steps) {
+    if (step.status !== 'streaming' || !step.ticket_id) continue
+    // 一张工单只留最新一行 streaming（并行波次里同一工单不该有两个执行者）
+    if (map.has(step.ticket_id)) continue
+    map.set(step.ticket_id, {
+      stepId: step.id,
+      nodeKey: step.role_key,
+      agentLabel: nodeLabel(step.role_key) || step.profile_name || step.role_key,
+      ...activityFromParts(step.parts),
+      toolCount: step.tool_names?.length ?? step.parts.filter((part) => part.kind === 'tool_call').length,
+      thinkingCount: step.parts.filter((part) => part.kind === 'thinking').length,
+    })
+  }
+  return map
+}
+
+/**
+ * 桌面端 SSE 期间的工单快照合并：同 id 以 SSE 里的最新工单为准。
+ *
+ * 本机推进期间详情轮询被暂停（`CollabRunsPanel` 的 `enabled: !busy`），看板只吃落库
+ * 数据就会「哑巴」；SSE 的 `collab.ticket.updated` 事件实时维护着 `turn.tickets`，
+ * 用它把看板喂饱。落库里多出来的工单（另一台设备新建）照常保留。
+ */
+export function mergeLiveTickets(
+  detailTickets: CollabTicket[],
+  liveTickets: Record<string, CollabTicket> | null | undefined,
+): CollabTicket[] {
+  if (!liveTickets) return detailTickets
+  const merged = detailTickets.map((ticket) => liveTickets[ticket.id] ?? ticket)
+  // SSE 本轮新建、尚未落库进详情的工单也要出现（否则左栏少一张卡）。
+  const known = new Set(detailTickets.map((ticket) => ticket.id))
+  const extras = Object.values(liveTickets).filter((ticket) => !known.has(ticket.id))
+  return [...merged, ...extras]
 }

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -61,6 +62,11 @@ _USER_SKILL_ROOTS = (".agents/skills", "Doubao/skills")
 
 #: 工作区级技能根：内核会额外扫描这些目录，提示用户它们不在分配范围内。
 _WORKSPACE_SKILL_ROOTS = (".doubao", ".agents", ".claude", ".codex", ".gemini", ".trae", ".workbuddy")
+
+
+#: 登录降权助手：root 后端里跑 ``doubao login`` 会因 BDMS 安全 SDK 拒绝 root
+#: 而报「设备注册服务返回了无效结果」，助手统一切到非 root 用户执行。
+_LOGIN_HELPER = Path(__file__).resolve().with_name("doubao_login.py")
 
 
 def _probe_env() -> dict[str, str]:
@@ -248,7 +254,8 @@ class DoubaoCliAgent(AgentDefinition):
         latest_argv=npm_cli("view", _PACKAGE, "version"),
         prepare_argv=npm_prepare_argv(_PACKAGE),
         #: 账号登录：二维码图片由框架读成 data URL 推给界面（见 provisioning.py）。
-        login_argv=[_BINARY, "login", "--qr=png"],
+        #: root 后端里直跑会被 BDMS 拒设备注册，助手自动降权到非 root 用户。
+        login_argv=[sys.executable or "python3", str(_LOGIN_HELPER), "login", "--qr=png"],
         homepage="https://www.doubao.com/work/docs/zh-cn/doubao-cli",
         note=(
             "仅支持 Windows x64 / macOS ARM64 / Linux x64；"
@@ -329,13 +336,23 @@ class DoubaoCliAgent(AgentDefinition):
 
         ``--verify`` 会联网验证，慢且受代理影响，这里不用。任何异常都折算成
         ``logged_in=None`` + 中文原因，绝不向接口层抛。
+
+        root 后端里登录态落在降权用户（``doubao``）的数据目录，且 root 直跑
+        会因 BDMS 拒设备注册而报 ``auth_unavailable``：root 下探测也走登录
+        助手（与 ``login_argv`` 同一降权路径），保证看到的就是扫码后的那份
+        登录态。
         """
-        exe = shutil.which(self.executable or _BINARY)
-        if not exe:
-            return AuthStatus(required=True, logged_in=None, detail="尚未安装豆包 CLI")
+        if os.name == "posix" and os.geteuid() == 0 and _LOGIN_HELPER.is_file():
+            exe = sys.executable or "python3"
+            probe_argv = [exe, str(_LOGIN_HELPER), "auth", "status"]
+        else:
+            exe = shutil.which(self.executable or _BINARY)
+            if not exe:
+                return AuthStatus(required=True, logged_in=None, detail="尚未安装豆包 CLI")
+            probe_argv = _auth_argv(exe)
         try:
             proc = subprocess.run(
-                _auth_argv(exe),
+                probe_argv,
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -357,6 +374,21 @@ class DoubaoCliAgent(AgentDefinition):
                 required=True,
                 logged_in=None,
                 detail=_first_line(output) or "登录状态暂不可用（设备注册失败）",
+            )
+        if "error while loading shared libraries" in lowered:
+            # 原生程序根本没起来（最常见是缺 libgcrypt）。原样展示 loader 报错
+            # 只会得到一串路径，这里换成能照着做的提示。
+            missing = re.search(r"error while loading shared libraries:\s*([^:\s]+)", output)
+            library = missing.group(1) if missing else "运行库"
+            hint = (
+                "Debian/Ubuntu 可执行 `sudo apt install libgcrypt20`"
+                if library.startswith("libgcrypt")
+                else "请安装对应运行库"
+            )
+            return AuthStatus(
+                required=True,
+                logged_in=None,
+                detail=f"豆包原生程序无法启动：缺少运行库 {library}。{hint}，安装后重试",
             )
         if proc.returncode == 0:
             account = None

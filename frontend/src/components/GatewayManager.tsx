@@ -6,8 +6,9 @@ import type { Gateway, GatewayList } from '../lib/types'
 /**
  * 自定义网关管理（设置页）。
  *
- * 这里只列出用户自建的自定义网关：网关是 API 密钥的唯一来源，新增一个必须先「获取模型」成功
+ * 这里列出可用的自定义网关：网关是 API 密钥的唯一来源，新增一个必须先「获取模型」成功
  * （或在手动旁路里录入），并至少勾选一个模型，服务端也把它作为保存的不变量。
+ * 自建内核随行创建的网关也会出现（平台级资源，成员只读选用，`can_edit=false`）；
  * 内核的官方链路不在这里出现 —— 智能体配置里选「官方默认」就等于平台不接管路由、沿用内核自带配置。
  */
 export function GatewayManager() {
@@ -79,7 +80,7 @@ export function GatewayManager() {
                   <div className="card-sub mono-sm">{gateway.base_url}</div>
                 </div>
                 <span className="pill" style={{ marginLeft: 'auto' }}>
-                  自定义
+                  {gateway.can_edit === false ? '内核内置' : '自定义'}
                 </span>
               </div>
               <div className="chips">
@@ -98,12 +99,19 @@ export function GatewayManager() {
                 <dd>{gateway.selected_models.join('、') || '—'}</dd>
               </dl>
               <div className="card-actions" style={{ marginLeft: 0 }}>
-                <button className="btn sm" onClick={() => setEditing(gateway)}>
-                  编辑
-                </button>
-                <button className="btn sm danger" onClick={() => void remove(gateway)}>
-                  删除
-                </button>
+                {gateway.can_edit === false ? (
+                  // 自建内核的网关归管理员维护：成员只读选用，别给点了必然 404 的按钮。
+                  <span className="dim small">由管理员在「内核管理」里维护</span>
+                ) : (
+                  <>
+                    <button className="btn sm" onClick={() => setEditing(gateway)}>
+                      编辑
+                    </button>
+                    <button className="btn sm danger" onClick={() => void remove(gateway)}>
+                      删除
+                    </button>
+                  </>
+                )}
               </div>
             </article>
           ))}

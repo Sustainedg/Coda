@@ -7,23 +7,37 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func
+from sqlalchemy import delete, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from ..agents import AgentDefinition, all_agents, get_agent
 from ..agents.base import Availability
 from ..db import get_session
-from ..models import AgentProfile, User
+from ..models import (
+    AgentProfile,
+    CustomKernel,
+    Gateway,
+    KernelNetworkSetting,
+    RuntimeStatus,
+    User,
+)
 from ..runtime import availability as availability_service
-from ..runtime import provisioning
-from ..schemas import RuntimeAction, RuntimeLoginInput
+from ..runtime import custom_kernels, kernel_network, provisioning
+from ..schemas import (
+    CustomKernelCreate,
+    KernelNetworkSettings,
+    RuntimeAction,
+    RuntimeLoginInput,
+)
+from ..security import encrypt
 from ..transport.sse import sse_stream
-from .auth import current_user, require_admin
+from .auth import current_user, owner_id_for, require_admin
 
 #: 整个路由器都要求登录：运行时是平台级操作，任何登录用户都可查看 / 安装。
 router = APIRouter(prefix="/runtimes", tags=["runtimes"], dependencies=[Depends(current_user)])
@@ -41,6 +55,12 @@ def _describe(definition: AgentDefinition, agents: int, availability: Availabili
         "logo": definition.logo,
         "logo_style": definition.logo_style,
         "executable": definition.executable,
+        #: 用户自建内核：详情页据此显示「删除内核」。
+        "custom": definition.custom,
+        #: 新建智能体时默认绑定的网关（自建内核把地址 + 密钥绑在一起）。
+        "preferred_gateway_id": definition.preferred_gateway_id,
+        #: 自建内核的网关地址（详情页展示；内置内核不暴露，免得混淆）。
+        "base_url": definition.default_gateway if definition.custom else None,
         #: 有多少个未删除的智能体在用这个内核（卸载前提示影响面）
         "agents": agents,
         #: 是否实现了登录态探测。与 `provisioning.commands.login` 分开：有些内核
@@ -68,6 +88,168 @@ async def list_runtimes(session: AsyncSession = Depends(get_session)) -> dict:
             for definition in definitions
         ]
     }
+
+
+@router.post("/custom", status_code=201, dependencies=[Depends(require_admin)])
+async def create_custom_kernel(
+    payload: CustomKernelCreate,
+    session: AsyncSession = Depends(get_session),
+    user: Annotated[User, Depends(current_user)] = None,
+) -> dict:
+    """添加一个 OpenAI 兼容内核（直连 OpenAI 兼容网关）。
+
+    这是「添加内核」当前唯一开放的类型：内核本身没有可执行文件，
+    地址 / 密钥 / 模型白名单落在随行创建的自定义网关里（密钥只进网关表）。
+    """
+    name = payload.name.strip()
+    base_url = payload.base_url.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="请填写内核名称")
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=422, detail="网关地址必须以 http:// 或 https:// 开头")
+    models = list(dict.fromkeys(item.strip() for item in payload.selected_models if item.strip()))
+    if not models:
+        raise HTTPException(status_code=422, detail="至少配置一个模型")
+    default_model = (payload.default_model or models[0]).strip()
+    if default_model not in models:
+        raise HTTPException(status_code=422, detail="默认模型必须在已配置的模型清单里")
+
+    owner_id = owner_id_for(user)
+    gateway = Gateway(
+        name=name,
+        kind="custom",
+        type_id=None,
+        #: 「添加内核」只开放 OpenAI 兼容：协议与鉴权方式固定，不给选择。
+        protocol="openai",
+        auth_style="bearer",
+        base_url=base_url,
+        api_key_encrypted=encrypt(payload.api_key) if payload.api_key else None,
+        selected_models=models,
+        model_catalog=models,
+        owner_id=owner_id,
+    )
+    session.add(gateway)
+    await session.flush()
+    kernel = CustomKernel(
+        name=name,
+        gateway_id=gateway.id,
+        default_model=default_model,
+        owner_id=owner_id,
+    )
+    session.add(kernel)
+    await session.commit()
+    await session.refresh(kernel)
+
+    definition = await custom_kernels.sync_one(session, kernel.id)
+    if definition is None:  # pragma: no cover - 刚写入的行不可能立刻失效
+        raise HTTPException(status_code=500, detail="内核登记失败")
+    statuses = await availability_service.for_types([kernel.id])
+    return _describe(definition, 0, statuses[kernel.id])
+
+
+@router.delete("/custom/{kernel_id}", dependencies=[Depends(require_admin)])
+async def delete_custom_kernel(
+    kernel_id: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """删除一个自建内核；仍被智能体引用时拒绝（先改掉引用）。"""
+    kernel = await session.get(CustomKernel, kernel_id)
+    if kernel is None or kernel.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="内核不存在")
+    in_use = (
+        await session.execute(
+            select(func.count(AgentProfile.id)).where(
+                AgentProfile.type_id == kernel_id,
+                AgentProfile.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one()
+    if in_use:
+        raise HTTPException(
+            status_code=409,
+            detail=f"还有 {in_use} 个智能体在使用这个内核，请先改掉它们的「内核」再删除",
+        )
+    gateway_in_use = (
+        await session.execute(
+            select(func.count(AgentProfile.id)).where(
+                AgentProfile.gateway_id == kernel.gateway_id,
+                AgentProfile.deleted_at.is_(None),
+            )
+        )
+    ).scalar_one()
+    if gateway_in_use:
+        raise HTTPException(
+            status_code=409,
+            detail=f"还有 {gateway_in_use} 个智能体绑定着这个内核的网关，请先解除绑定再删除",
+        )
+    now = datetime.now(timezone.utc)
+    kernel.deleted_at = now
+    gateway = await session.get(Gateway, kernel.gateway_id)
+    if gateway is not None:
+        gateway.deleted_at = now
+        gateway.updated_at = now
+        session.add(gateway)
+    session.add(kernel)
+    await session.execute(delete(RuntimeStatus).where(RuntimeStatus.type_id == kernel_id))
+    # 内核没了，它的网络设置也没有意义；留着只会成为孤儿行。
+    await session.execute(
+        delete(KernelNetworkSetting).where(KernelNetworkSetting.type_id == kernel_id)
+    )
+    await session.commit()
+    custom_kernels.drop(kernel_id)
+    return {"ok": True}
+
+
+@router.get("/{type_id}/network")
+async def get_kernel_network(
+    type_id: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """读取一个内核的网络设置（跟随全局 / 代理 / 直连）。"""
+    try:
+        get_agent(type_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    config = await kernel_network.resolve(session, type_id)
+    return config.to_dict()
+
+
+@router.put("/{type_id}/network", dependencies=[Depends(require_admin)])
+async def set_kernel_network(
+    type_id: str,
+    payload: KernelNetworkSettings,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """保存内核网络设置（管理员）。只影响该内核的安装命令与运行出口。"""
+    try:
+        get_agent(type_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    if payload.mode not in kernel_network.MODES:
+        raise HTTPException(status_code=422, detail="网络模式只能是 inherit / proxy / direct")
+    proxy = (payload.proxy_url or "").strip() or None
+    if proxy and not proxy.startswith(
+        ("http://", "https://", "socks5://", "socks5h://", "socks4://")
+    ):
+        raise HTTPException(
+            status_code=422, detail="代理地址必须以 http:// / https:// / socks5:// 开头"
+        )
+    if payload.mode == "proxy" and not proxy:
+        global_proxy = await kernel_network.global_proxy_url(session)
+        if not global_proxy:
+            raise HTTPException(
+                status_code=422,
+                detail="使用代理模式时请填写代理地址，或先在「设置 → 网络」配置全局代理",
+            )
+    row = await session.get(KernelNetworkSetting, type_id)
+    if row is None:
+        row = KernelNetworkSetting(type_id=type_id)
+        session.add(row)
+    row.mode = payload.mode
+    row.proxy_url = proxy
+    row.updated_at = datetime.now(timezone.utc)
+    await session.commit()
+    return (await kernel_network.resolve(session, type_id)).to_dict()
 
 
 @router.post("/{type_id}/refresh", dependencies=[Depends(require_admin)])

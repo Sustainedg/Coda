@@ -59,6 +59,8 @@ class GatewayRead(BaseModel):
     api_key_preview: str | None = None
     #: 有多少个未删除的智能体在用这个网关
     used_by_profiles: int = 0
+    #: 当前用户能否编辑 / 删除。自建内核随行创建的网关是平台级资源：成员可选用、只读。
+    can_edit: bool = True
 
 
 class GatewayProbeRequest(BaseModel):
@@ -286,6 +288,29 @@ class RuntimeAction(BaseModel):
     """
 
     confirm: bool = False
+
+
+class CustomKernelCreate(BaseModel):
+    """在内核管理页添加一个 OpenAI 兼容内核（直连 OpenAI 兼容网关）。
+
+    只接受 OpenAI 协议 / Bearer 鉴权：这是「添加内核」唯一开放的类型，
+    其他字段（地址 / 密钥 / 模型）与自定义网关完全同源。
+    """
+
+    name: str = Field(min_length=1, max_length=120)
+    base_url: str = Field(min_length=1, max_length=500)
+    api_key: str | None = None
+    #: 至少一个模型；第一个（或显式 default_model）作为内核默认模型
+    selected_models: list[str] = Field(min_length=1)
+    default_model: str | None = Field(default=None, max_length=160)
+
+
+class KernelNetworkSettings(BaseModel):
+    """内核级网络设置：``inherit`` / ``proxy`` / ``direct``。"""
+
+    mode: str = "inherit"
+    #: 仅 proxy 模式使用；留空表示使用全局代理
+    proxy_url: str | None = Field(default=None, max_length=500)
 
 
 class RuntimeLoginInput(BaseModel):

@@ -104,6 +104,12 @@ export interface AgentRuntime {
   /** Logo 渲染方式：mask = 单色 SVG 遮罩染色；image = 真彩色位图按原色显示 */
   logo_style?: 'mask' | 'image' | null
   executable?: string | null
+  /** 是否是用户在内核管理页添加的内核（可删除） */
+  custom?: boolean
+  /** 该内核自带的网关：创建智能体时默认绑定它 */
+  preferred_gateway_id?: string | null
+  /** 自建内核的网关地址（内置内核为空） */
+  base_url?: string | null
   /** 有多少个智能体在用这个运行时 */
   agents: number
   /**
@@ -113,6 +119,15 @@ export interface AgentRuntime {
    */
   auth_supported?: boolean
   provisioning: RuntimeProvisioning
+}
+
+/** 内核级网络设置：跟随全局 / 使用代理 / 直连。 */
+export interface KernelNetwork {
+  mode: 'inherit' | 'proxy' | 'direct'
+  /** proxy 模式下实际生效的代理地址（留空时回落到全局代理） */
+  proxy_url?: string | null
+  /** 全局代理地址（设置 → 网络），用于界面回显 */
+  global_proxy_url?: string | null
 }
 
 /** 「检查更新」的结果。 */
@@ -183,10 +198,16 @@ export interface AgentType {
   default_auth_style?: string | null
   /** 该内核官方链路的预置模型（网关「必须成功才能保存」时的兜底清单） */
   default_models?: string[]
+  /** 是否支持向内核查询当前账号的模型清单（`GET /api/agent-types/{id}/models`） */
+  supports_model_discovery?: boolean
   docs_url?: string | null
   executable?: string | null
   /** 是否出现在「新建智能体」的内核下拉里；false 的模板只保留给存量智能体 */
   selectable?: boolean
+  /** 是否是用户在内核管理页添加的内核（可删除） */
+  custom?: boolean
+  /** 该内核自带的网关：创建智能体时默认绑定它（地址与密钥绑在一起） */
+  preferred_gateway_id?: string | null
   /** 是否支持多账号切换（官方链路上可按智能体指定用哪个登录账号） */
   supports_accounts?: boolean
   /** 运行时的安装 / 更新方式（`/api/agent-types` 也带上，与「运行时」页同源） */
@@ -222,6 +243,8 @@ export interface Gateway {
   api_key_preview?: string | null
   /** 有多少个未删除的智能体在用这个网关 */
   used_by_profiles: number
+  /** 当前用户能否编辑 / 删除；自建内核随行创建的网关对成员只读 */
+  can_edit?: boolean
 }
 
 /** 「获取模型」的探测结果（不落库）。 */
@@ -704,6 +727,10 @@ export interface ConversationModelOptions {
   gateway?: string | null
   /** 网关白名单里的模型；官方默认时为空，前端允许直接填写模型名 */
   models: string[]
+  /** 官方默认链路下内核声明的预置模型（不支持自动发现时当候选） */
+  suggested_models?: string[]
+  /** 官方默认链路下是否支持向内核获取模型清单（自定义网关不需要） */
+  supports_model_discovery?: boolean
 }
 
 /* ---------- 轨迹调试视图（`GET /api/conversations/{id}/trace`，只读）---------- */

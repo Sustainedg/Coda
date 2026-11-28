@@ -24,6 +24,7 @@ from typing import Any, AsyncIterator, Literal
 from ..agents.base import AgentDefinition, RuntimeProvisioner
 from ..settings import get_settings
 from . import availability as availability_service
+from . import kernel_network
 from .processes import kill_tree_async
 from .runner import _StreamLines, _redact, _spawn_argv
 
@@ -153,8 +154,8 @@ def _command_env() -> dict[str, str]:
     return env
 
 
-async def _provision_env() -> dict[str, str]:
-    """安装 / 更新 / 卸载 / 查询版本的运行环境：基础环境 + PATH 补齐 + 代理。"""
+async def _provision_env(type_id: str | None = None) -> dict[str, str]:
+    """安装 / 更新 / 卸载 / 查询版本的运行环境：基础环境 + PATH 补齐 + 内核网络设置。"""
     env = _command_env()
     #: 用户安装脚本常把可执行文件放到 ~/.local/bin，服务进程的 PATH 可能不含该目录，
     #: 这里补上，让安装后的内核命令（hermes update --check 等）能被找到。
@@ -165,22 +166,21 @@ async def _provision_env() -> dict[str, str]:
         if local_bin not in path:
             # 分隔符必须走 os.pathsep：Windows 上是分号，写死冒号会把整条 PATH 粘成一条。
             env["PATH"] = f"{local_bin}{os.pathsep}{path}" if path else local_bin
-    #: 从数据库读取代理设置，注入到子进程环境变量里，
-    #: 让安装 / 更新 / 查询版本等命令能通过代理访问 GitHub / npm registry 等。
-    try:
-        from ..api.system import get_proxy_url
-
-        proxy = await get_proxy_url()
-    except Exception:
-        proxy = None
-    if proxy:
-        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-                     "http_proxy", "https_proxy", "all_proxy"):
-            env[key] = proxy
-        #: git 单独认 http.proxy 配置，环境变量不够；通过 GIT_CONFIG_* 注入。
-        env["GIT_CONFIG_COUNT"] = "1"
-        env["GIT_CONFIG_KEY_0"] = "http.proxy"
-        env["GIT_CONFIG_VALUE_0"] = proxy
+    #: 内核级网络设置（跟随全局 / 代理 / 直连）：安装在同一个内核上重复发生，
+    #: 所以代理选择与运行保持一致，而不是只认全局设置。
+    if type_id:
+        try:
+            network = await kernel_network.resolve_for_type(type_id)
+        except Exception:  # noqa: BLE001 - 网络设置读不到不能阻断安装
+            network = None
+        if network is not None:
+            if network.mode == "direct":
+                kernel_network.clear_proxy_env(env)
+            elif network.mode == "proxy":
+                if network.proxy_url:
+                    kernel_network.set_proxy_env(env, network.proxy_url)
+            elif network.global_proxy_url:
+                kernel_network.set_proxy_env(env, network.global_proxy_url)
     return env
 
 
@@ -416,7 +416,7 @@ async def stream_provision(
         )
         return
 
-    env = await _provision_env()
+    env = await _provision_env(definition.id)
     display = _display(_redact(argv, env))
     yield _event(
         "started",
@@ -564,6 +564,23 @@ async def stream_provision(
     )
 
 
+def _parse_latest_output(text: str, pattern: str | None) -> str | None:
+    """从「查询最新版本」的输出里取出远端版本号。
+
+    声明了 ``latest_regex`` 的内核按正则取（最后一个非空捕获组）；没声明时
+    沿用「最后一行非空输出就是版本号」——这是 ``npm view <pkg> version`` 的形态。
+    两者都取不到就返回 ``None``，由调用方如实回报「没查到」。
+    """
+    if pattern:
+        match = re.search(pattern, text, re.MULTILINE)
+        if not match:
+            return None
+        groups = [group for group in match.groups() if group]
+        value = groups[-1] if groups else match.group(0)
+        return value.strip() or None
+    return next((line.strip() for line in reversed(text.splitlines()) if line.strip()), None)
+
+
 async def latest_version(definition: AgentDefinition) -> dict[str, Any]:
     """运行「查询最新版本」命令，返回远端可用的最新版本号。
 
@@ -574,7 +591,7 @@ async def latest_version(definition: AgentDefinition) -> dict[str, Any]:
         return {"supported": False, "latest": None, "command": None, "error": "该运行时不支持查询最新版本"}
 
     argv = provisioner.latest_argv
-    env = await _provision_env()
+    env = await _provision_env(definition.id)
     command = _display(_redact(argv, env))
     try:
         process = await asyncio.create_subprocess_exec(
@@ -606,13 +623,19 @@ async def latest_version(definition: AgentDefinition) -> dict[str, Any]:
         return {"supported": True, "latest": None, "command": command, "error": "查询超时"}
 
     text = (out or b"").decode("utf-8", "replace").strip()
-    latest = next((line.strip() for line in reversed(text.splitlines()) if line.strip()), None)
+    latest = _parse_latest_output(text, provisioner.latest_regex)
     ok = process.returncode == 0 and latest is not None
+    if process.returncode == 0 and latest is None and provisioner.latest_regex:
+        # 命令跑成功了但输出里没有版本号：把「没匹配到」如实回报，别再退化成
+        # 「最后一行就是版本」——那正是把安装提示当版本号的来源。
+        error = f"查询输出里没有匹配到版本号（{provisioner.latest_regex}）：{text[-400:]}"
+    else:
+        error = None if ok else (text[-400:] or f"查询命令退出码 {process.returncode}")
     return {
         "supported": True,
         "latest": latest if ok else None,
         "command": command,
-        "error": None if ok else (text[-400:] or f"查询命令退出码 {process.returncode}"),
+        "error": error,
     }
 
 

@@ -158,6 +158,9 @@ POST /api/conversations/{id}/messages
 
 可选钩子（默认不实现即关闭，与 `resume_supported(ctx)` 同类）：
 
+- `discover_models()`：向内核查询当前账号可用的模型清单（`list[str] | None`）。
+  默认 `None` = 不支持；支持的适配器（如 CodeBuddy）由 `GET /api/agent-types/{id}/models`
+  显式触发，可能起子进程，**禁止**放进列表 / 详情这类普通请求路径。
 - `auth_status()`：账号型内核的登录态探测，返回 `AuthStatus`；只做配置层判断，不联网校验有效性。
 - `AuthStatus.accounts` / `RuntimeAccount`：把保存过的登录列成平台侧「账号槽位」（昵称 / 企业 /
   是否当前）。适配器覆盖 `activate_account()` / `remove_account()` 实现切换与删除，
@@ -426,7 +429,8 @@ class AcmeHarness(OpenAIHarnessBase):
   `TicketBoardKit` / `Composer` / `ContextMeter` / `Icons` / `McpPicker` / `McpServerForm` /
   `McpAssignPanel` /
   `AuthGate` / `LoginScreen` / `AccountPanel` / `UserAdminPanel` / `TeamAvatarStack` /
-  `ConversationExportForm` / `LoginInput` / `TaskProgressCard`
+  `ConversationExportForm` / `LoginInput` / `TaskProgressCard` / `ModelPicker` /
+  `AddKernelForm` / `KernelNetworkPanel`
   等纯展示组件，以及 `lib/agentStream` 里的事件归约。共享组件的样式必须两端样式表各写一份
   （`account-*` / `auth-*` 就是例子）。
 - 移动端原语沿用既有类名（`btn` / `pill` / `banner` / `field` / `input` / `card` / `grid` /

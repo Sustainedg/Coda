@@ -8,6 +8,7 @@ import {
 } from '../../components/CredentialEditor'
 import { DynamicForm } from '../../components/DynamicForm'
 import { MemoryFields } from '../../components/MemoryFields'
+import { ModelPicker } from '../../components/ModelPicker'
 import { AgentAccountField } from '../../components/AgentAccountField'
 import { AgentAvatar } from '../../components/AgentAvatar'
 import { AVATAR_PRESET_GROUPS, avatarPresetUrl, randomAvatarPreset } from '../../lib/agentAvatar'
@@ -207,7 +208,8 @@ function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => v
     if (typeId !== selected.id) setTypeId(selected.id)
     setOptions(Object.fromEntries(selected.config_fields.map((field) => [field.key, field.default])))
     setName((prev) => prev || selected.name)
-    setGatewayId('')
+    // 自建内核自带网关（地址 + 密钥绑在一起）：默认帮用户选上。
+    setGatewayId(selected.preferred_gateway_id ?? '')
     setAccountId('')
     setModel('')
   }, [selected, typeId])
@@ -263,7 +265,7 @@ function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => v
             if (next) {
               setTypeId(next.id)
               setOptions(Object.fromEntries(next.config_fields.map((f) => [f.key, f.default])))
-              setGatewayId('')
+              setGatewayId(next.preferred_gateway_id ?? '')
               setAccountId('')
               setModel('')
               setName((prev) => prev || next.name)
@@ -336,26 +338,23 @@ function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => v
         />
       )}
 
-      <div className="field">
-        <label className="field-label">模型</label>
-        {gateway && modelChoices.length > 0 ? (
-          <select className="select" value={model} onChange={(event) => setModel(event.target.value)}>
-            <option value="">默认（{selected?.default_model ?? '内核默认'}）</option>
-            {modelChoices.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-          </select>
-        ) : (
-          <input
-            className="input mono"
-            value={model}
-            onChange={(event) => setModel(event.target.value)}
-            placeholder={selected?.default_model ?? '例如 sonnet / gpt-5-codex'}
-          />
-        )}
-      </div>
+      <ModelPicker
+        label="模型"
+        value={model}
+        onChange={setModel}
+        gatewayName={gateway?.name ?? null}
+        models={modelChoices}
+        defaultOptionLabel={`默认（${selected?.default_model ?? '内核默认'}）`}
+        typeId={selected?.id ?? null}
+        supportsDiscovery={selected?.supports_model_discovery}
+        fallbackModels={selected?.default_models}
+        placeholder={selected?.default_model ?? '例如 sonnet / gpt-5-codex'}
+        help={
+          gateway
+            ? '只允许选择该网关白名单里的模型。'
+            : '官方默认时可直接填写模型名，留空则用内核默认。'
+        }
+      />
 
       <div className="field">
         <label className="field-label">系统提示词</label>
@@ -475,7 +474,8 @@ function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () 
       optionCache[next.id] ??
         Object.fromEntries(next.config_fields.map((field) => [field.key, field.default])),
     )
-    setGatewayId('')
+    // 自建内核自带网关（地址 + 密钥绑在一起）：默认帮用户选上。
+    setGatewayId(next.preferred_gateway_id ?? '')
     setAccountId('')
     setModel('')
   }
@@ -659,27 +659,23 @@ function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () 
         />
       )}
 
-      <div className="field">
-        <label className="field-label">模型</label>
-        {gateway && modelChoices.length > 0 ? (
-          <select className="select" value={model} onChange={(event) => setModel(event.target.value)}>
-            <option value="">默认（{selected?.default_model ?? '内核默认'}）</option>
-            {modelChoices.map((item) => (
-              <option key={item} value={item}>
-                {item}
-              </option>
-            ))}
-            {model && !modelChoices.includes(model) && <option value={model}>{model}（不在白名单）</option>}
-          </select>
-        ) : (
-          <input
-            className="input mono"
-            value={model}
-            onChange={(event) => setModel(event.target.value)}
-            placeholder={selected?.default_model ?? '例如 sonnet / gpt-5-codex'}
-          />
-        )}
-      </div>
+      <ModelPicker
+        label="模型"
+        value={model}
+        onChange={setModel}
+        gatewayName={gateway?.name ?? null}
+        models={modelChoices}
+        defaultOptionLabel={`默认（${selected?.default_model ?? '内核默认'}）`}
+        typeId={selected?.id ?? null}
+        supportsDiscovery={selected?.supports_model_discovery}
+        fallbackModels={selected?.default_models}
+        placeholder={selected?.default_model ?? '例如 sonnet / gpt-5-codex'}
+        help={
+          gateway
+            ? '只允许选择该网关白名单里的模型。'
+            : '官方默认时可直接填写模型名，留空则用内核默认。'
+        }
+      />
 
       <div className="field">
         <label className="field-label">系统提示词</label>

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
+import app.agents.builtin.codebuddy_cli as codebuddy_cli
 from app.agents import AgentContext, get_agent, known_ids
 from app.agents.base import AgentRun
 from app.agents.mcp import McpServerSpec
@@ -63,6 +65,43 @@ def test_codebuddy_preallows_only_internal_task_card_tool():
     # 没挂内部 server 时不额外塞白名单
     plain = definition.build_invocation(ctx())
     assert "--allowedTools" not in plain.argv
+
+
+def test_codebuddy_discover_models_parses_current_supported_line(monkeypatch):
+    """模型清单来自 ``--help`` 的 ``Currently supported:``，去重且保留顺序。"""
+    definition = get_agent("codebuddy-cli")
+    monkeypatch.setattr(codebuddy_cli.shutil, "which", lambda name: "/usr/bin/codebuddy")
+    monkeypatch.setattr(
+        codebuddy_cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            stdout=(
+                "  --model <model>  Model for the current session. "
+                "Currently supported: (glm-5.4, kimi-k3.1-pro, glm-5.4)\n"
+            )
+        ),
+    )
+    assert definition.discover_models() == ["glm-5.4", "kimi-k3.1-pro"]
+
+
+def test_codebuddy_discover_models_returns_none_when_unavailable(monkeypatch):
+    """没有可执行文件 / 帮助里没有清单时返回 ``None``，界面继续允许手填。"""
+    definition = get_agent("codebuddy-cli")
+    monkeypatch.setattr(codebuddy_cli.shutil, "which", lambda name: None)
+    assert definition.discover_models() is None
+
+    monkeypatch.setattr(codebuddy_cli.shutil, "which", lambda name: "/usr/bin/codebuddy")
+    monkeypatch.setattr(
+        codebuddy_cli.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="--help 输出里没有模型清单"),
+    )
+    assert definition.discover_models() is None
+
+
+def test_only_discoverable_kernels_advertise_model_discovery():
+    assert get_agent("codebuddy-cli").supports_model_discovery() is True
+    assert get_agent("claude-code").supports_model_discovery() is False
 
 
 def _task_event(kind: str, block: dict) -> dict:

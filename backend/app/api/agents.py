@@ -29,6 +29,7 @@ from ..models import (
     AgentSkill,
     Conversation,
     Credential,
+    CustomKernel,
     Gateway,
     McpServer,
     Skill,
@@ -37,6 +38,7 @@ from ..models import (
 from ..persona import MAX_MEMORY_CHARS
 from ..runtime import availability as availability_service
 from ..runtime import credentials as credential_service
+from ..runtime import kernel_network
 from ..runtime import mcp as mcp_service
 from ..runtime import skills as skill_service
 from ..runtime.gateway import bind_gateway
@@ -275,7 +277,21 @@ async def _require_gateway(
     if gateway is None or gateway.deleted_at is not None:
         raise HTTPException(status_code=422, detail="指定的网关不存在")
     if user.role != "admin" and gateway.kind != "official" and gateway.owner_id != user.id:
-        raise HTTPException(status_code=422, detail="指定的网关不存在")
+        # 自建内核的网关是平台级资源：管理员添加的内核，所有用户都能直接选用，
+        # 否则普通成员拿不到对应的密钥，内核等于不可用。
+        kernel_gateway = (
+            await session.execute(
+                select(CustomKernel.id)
+                .where(
+                    CustomKernel.gateway_id == gateway.id,
+                    CustomKernel.deleted_at.is_(None),
+                    CustomKernel.enabled == True,  # noqa: E712 - SQLModel bool 比较
+                )
+                .limit(1)
+            )
+        ).first()
+        if kernel_gateway is None:
+            raise HTTPException(status_code=422, detail="指定的网关不存在")
     return gateway
 
 
@@ -331,7 +347,10 @@ async def create_agent(
         definition = get_definition(payload.type_id)
     except KeyError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
-    gateway = await _require_gateway(payload.gateway_id, session, user)
+    # 自建内核把「网关地址 + 密钥」绑在自己身上：没显式选网关时默认用它，
+    # 否则这类内核会拿到空密钥（官方默认链路不注入凭据）。
+    gateway_id = payload.gateway_id or definition.preferred_gateway_id
+    gateway = await _require_gateway(gateway_id, session, user)
     # 账号槽位只对「官方默认」链路有意义：自定义网关自带地址与密钥，不看内核登录态。
     account_id = (
         None
@@ -355,7 +374,7 @@ async def create_agent(
         system_prompt=payload.system_prompt or "",
         user_preferences=payload.user_preferences or "",
         core_memory=payload.core_memory or "",
-        gateway_id=payload.gateway_id,
+        gateway_id=gateway_id,
         account_id=account_id,
         model=payload.model,
         options=definition.coerce_options(payload.options or {}),
@@ -405,11 +424,16 @@ async def update_agent(
     require_owned(profile, user)
     data = payload.model_dump(exclude_unset=True)
     type_changed = bool(data.get("type_id")) and data["type_id"] != profile.type_id
-    if data.get("type_id"):
-        try:
-            get_definition(data["type_id"])
-        except KeyError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from None
+    try:
+        definition = get_definition(data.get("type_id") or profile.type_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    # 自建内核把「网关地址 + 密钥」绑在自己身上：没显式选网关时默认用它
+    # （前端保存时通常会把空值写成 null，这里等价于「用内核自带的网关」）。
+    if definition.preferred_gateway_id and (
+        "gateway_id" not in data or data.get("gateway_id") is None
+    ):
+        data["gateway_id"] = definition.preferred_gateway_id
     # 最终生效的网关：请求里换了就用新的，没换就沿用当前绑定的那个。
     gateway = (
         await _require_gateway(data["gateway_id"], session, user)
@@ -781,6 +805,7 @@ async def test_agent(
         },
     ]
     binding = bind_gateway(definition, gateway)
+    network = await kernel_network.resolve(session, definition.id)
     ctx = AgentContext(
         agent_id=profile.id,
         agent_name=profile.name,
@@ -789,6 +814,8 @@ async def test_agent(
         api_key=binding.api_key,
         auth_style=binding.auth_style,
         model=profile.model or definition.default_model,
+        network_mode=network.mode,
+        network_proxy=network.proxy_url,
         system_prompt=None,
         prompt="ping",
     )

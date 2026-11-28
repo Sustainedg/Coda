@@ -5,6 +5,7 @@
 * :class:`Gateway`      —— 网关：一个 OpenAI / Anthropic / Gemini 兼容的端点。
   分「自定义网关」与「官方链路」两类，**是 API 密钥的唯一来源**。
 * :class:`Credential`   —— 凭据：工具/服务要用的第三方密钥（全局一份，可被多个智能体引用）。
+* :class:`CustomKernel` —— 用户添加的 OpenAI 兼容内核（直连 OpenAI 兼容网关）。
 * :class:`AgentProfile` —— 智能体：人格 + 内核 + 网关 + 默认模型。
   用户配置与使用的最小单位（原「角色 + 智能体实例」合并而来）。
 * :class:`Conversation` —— 对话，绑定某个智能体并记住内核侧的会话 ID。
@@ -12,6 +13,7 @@
 * :class:`AgentSkill`   —— 智能体与技能的分配关系（智能体能用的技能只能来自这里）。
 * :class:`McpServer`    —— 统一编目的 MCP 服务器（平台新建的「通用」服务器 + 从各内核配置扫出来的）。
 * :class:`AgentMcpServer` —— 智能体与 MCP 服务器的分配关系（智能体能挂的 MCP 只能来自这里）。
+* :class:`KernelNetworkSetting` —— 内核级网络设置（跟随全局 / 代理 / 直连）。
 * :class:`RuntimeStatus` —— 各运行时的可用性检测结果（框架层缓存，不是领域实体）。
 """
 from __future__ import annotations
@@ -229,6 +231,40 @@ class Gateway(SQLModel, table=True):
     deleted_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
     #: 所属用户 id；老库由 bootstrap 回填给首任管理员。官方网关（kind=official）也归属到
     #: 创建它的那次播种的用户，但所有用户都能选用官方链路（见 api/gateways 的过滤）。
+    owner_id: str | None = Field(default=None, sa_column=Column(String(64), index=True))
+
+
+class CustomKernel(SQLModel, table=True):
+    """用户在「内核管理」里添加的 OpenAI 兼容内核（直连 OpenAI 兼容网关）。
+
+    这类内核没有可执行文件、也不由平台安装：它就是
+    :class:`~app.agents.builtin.openai_harness.OpenAICompatibleHarness` 的一个命名实例，
+    地址 / 密钥 / 模型白名单全部复用 :class:`Gateway`（**密钥仍然只存在网关表**）。
+    行本身只保存「内核身份」与默认模型；``gateway_id`` 指向随内核一起创建的自定义网关。
+    """
+
+    __tablename__ = "custom_kernels"
+
+    id: str = Field(
+        default_factory=lambda: f"ck-{new_id()[:12]}", primary_key=True
+    )
+    name: str = Field(sa_column=Column(String(120), nullable=False))
+    #: 展示用厂商名（默认「自定义」），与内置内核的 ``vendor`` 同一语义。
+    vendor: str = Field(default="自定义", sa_column=Column(String(120), nullable=False))
+    description: str = Field(default="", sa_column=Column(Text, nullable=False))
+    #: 随内核创建的自定义网关（地址 / 密钥 / 模型白名单都在那边）。
+    gateway_id: str = Field(
+        sa_column=Column(String(64), ForeignKey("gateways.id", ondelete="RESTRICT"), index=True)
+    )
+    #: 默认模型；必须属于网关的 ``selected_models``（创建时校验）。
+    default_model: str | None = Field(default=None, sa_column=Column(String(160)))
+    #: 作用同 ``AgentDefinition.logo``；默认用 OpenAI 兼容模板的徽标。
+    logo: str | None = Field(default=None, sa_column=Column(String(200)))
+    enabled: bool = Field(default=True)
+    created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+    updated_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+    #: 软删除：历史智能体 / 对话仍能解析到它。
+    deleted_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
     owner_id: str | None = Field(default=None, sa_column=Column(String(64), index=True))
 
 
@@ -786,6 +822,24 @@ class TraceEvent(SQLModel, table=True):
     #: payload 序列化后的 UTF-8 字节数（截断前），用于单会话体积裁剪
     bytes: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
     created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime, index=True))
+
+
+class KernelNetworkSetting(SQLModel, table=True):
+    """内核级网络设置：跟随全局 / 使用代理 / 直连。
+
+    与全局代理（``PlatformSetting.proxy_url``）分开：有些内核需要走代理下载 /
+    访问上游，有些模型网关只允许内网直连。设置对**该内核的安装 / 更新 / 查询版本**
+    与**运行时子进程 / API 客户端**同时生效（见 ``runtime/kernel_network.py``）。
+    """
+
+    __tablename__ = "kernel_network_settings"
+
+    type_id: str = Field(sa_column=Column(String(64), primary_key=True))
+    #: inherit（跟随全局）/ proxy（使用代理）/ direct（直连，不用代理）
+    mode: str = Field(default="inherit", sa_column=Column(String(16), nullable=False))
+    #: 仅 proxy 模式使用；空 = 回落到全局代理地址
+    proxy_url: str | None = Field(default=None, sa_column=Column(String(500)))
+    updated_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
 
 
 class RuntimeStatus(SQLModel, table=True):

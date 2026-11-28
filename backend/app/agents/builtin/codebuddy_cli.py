@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Iterable
@@ -111,6 +112,11 @@ _MODELS_FILE = "models.json"
 
 #: 内核自己的用户级配置文件，按顺序合并（后者覆盖前者）。
 _SYSTEM_SETTINGS_FILES = ("settings.json", "settings.local.json")
+
+#: ``codebuddy --help`` 把「当前账号可用的模型」追加在 ``--model`` 参数说明末尾，
+#: 形如 ``Currently supported: (glm-5.4, kimi-k3.1-pro)``。这是内核自己维护的清单，
+#: 会随账号 / 站点 / 版本变化，平台只解析、不硬编码（见 :meth:`discover_models`）。
+_SUPPORTED_MODELS_RE = re.compile(r"Currently supported:\s*\(([^)]*)\)")
 
 #: 本机的凭据缓存文件（插件选项 / MCP OAuth 等）。**账号登录**的 session 不在
 #: ``CODEBUDDY_CONFIG_DIR`` 里，而是写进下面 :func:`auth_store_dir` 指向的共享数据目录
@@ -464,6 +470,41 @@ class CodeBuddyCliAgent(AgentDefinition):
             or (str(settings["model"]) if settings.get("model") else None)
         )
         return {"model": model} if model else {}
+
+    def discover_models(self) -> list[str] | None:
+        """从 ``codebuddy --help`` 读取当前账号可用的模型清单。
+
+        CodeBuddy 的模型来自它自己的账号 / 站点配置（``default-model`` 只是 Auto 的
+        别名），平台无法用静态清单覆盖。内核会把清单写进 ``--model`` 的帮助文本，
+        这里只解析、不推断；换账号或切站点后重新获取即可。
+
+        这是显式刷新才走的路径：会起一子进程（实测约 3 秒），调用方必须放到线程里，
+        不要塞进列表 / 详情这种普通请求。取不到时返回 ``None``，由界面提示手填。
+        """
+        binary = self.executable or "codebuddy"
+        if shutil.which(binary) is None:
+            return None
+        # 模型清单属于「本机账号 / 站点」，不是某次运行隔离出来的配置目录：
+        # 子进程必须读真实 HOME，别被运行层的 CODEBUDDY_CONFIG_DIR 带偏。
+        env = os.environ.copy()
+        env.pop("CODEBUDDY_CONFIG_DIR", None)
+        try:
+            proc = subprocess.run(
+                [binary, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+                env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        match = _SUPPORTED_MODELS_RE.search(proc.stdout or "")
+        if match is None:
+            return None
+        models = [item.strip() for item in match.group(1).split(",") if item.strip()]
+        # 帮助文本里偶有重复（同一模型的分支别名），保留首次出现的顺序。
+        return list(dict.fromkeys(models)) or None
 
     # -- 登录状态 ------------------------------------------------------------
 

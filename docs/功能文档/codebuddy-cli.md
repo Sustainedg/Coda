@@ -285,12 +285,17 @@ def mcp_mount(self, ctx):         # McpMount(home_name="codebuddy-home",
 - 声明了 `skills=True` / `mcp=True` 就**必须**实现对应 mount（`test_architecture.py` 会拦）；
 - `KERNEL_SKILL_MARKERS` 这类「内核路径知识只许出现在适配器里」的守卫同样适用。
 
-### 3.6 probe / system_defaults / auth_status
+### 3.6 probe / system_defaults / discover_models / auth_status
 
 - `probe()`：默认的「可执行文件 + 密钥」检查够用；可加一步
   `codebuddy --version` 成功即认为就绪。
 - `system_defaults()`：只读 `model`（`CODEBUDDY_MODEL` > settings 的 `env` > settings 顶层），
   **不回填网关地址**：`CODEBUDDY_BASE_URL` 是内核自家协议的入口，当平台网关会打错端点。
+- `discover_models()`：解析 `codebuddy --help` 里 `--model` 说明末尾的
+  `Currently supported: (...)`，得到**当前账号 / 站点**可用的模型清单。
+  `default-model` 只是 Auto 的别名，因此平台不维护静态清单；换账号或切站点后重新获取即可。
+  这是一次约 3 秒的子进程调用，只允许由用户点「获取模型」触发（`GET /api/agent-types/{id}/models`），
+  不要放进智能体列表 / 详情请求；取不到时返回 `None`，界面继续允许手填。
 - `auth_status()`：只做「配置层」判断，**不联网、不消耗积分**——
   1. 进程 env 或 `settings*.json` 的 `env` 里有 `CODEBUDDY_AUTH_TOKEN` / `CODEBUDDY_API_KEY`，
      或配置了 `apiKeyHelper` → `logged_in=None`（已配置，平台不校验有效性）；

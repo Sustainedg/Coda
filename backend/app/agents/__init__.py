@@ -12,7 +12,14 @@ from .base import (  # noqa: F401
     RuntimeProvisioner,
 )
 from .events import AgentEvent, EventType  # noqa: F401
-from .registry import all_agents, get_agent, known_ids, register_agent  # noqa: F401
+from .registry import (  # noqa: F401
+    all_agents,
+    get_agent,
+    known_ids,
+    register_agent,
+    register_instance,
+    unregister,
+)
 
 __all__ = [
     "AgentContext",
@@ -32,4 +39,6 @@ __all__ = [
     "get_agent",
     "known_ids",
     "register_agent",
+    "register_instance",
+    "unregister",
 ]

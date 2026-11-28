@@ -34,6 +34,45 @@
   --ok: #4ade80;
   --warn: #fbbf24;
   --danger: #f87171;
+
+  /* 工单看板状态色：深色亮、浅色压深；看板共享段（圆点 / 状态通道 / 实时活动卡）
+     统一走这些变量，浅色值在下面 [data-theme='light'] 覆盖，不在共享段里写死。 */
+  --tone-info: #3b82f6;
+  --tone-info-text: #93c5fd;
+  --tone-info-dot: #60a5fa;
+  --tone-info-soft: rgba(59, 130, 246, 0.16);
+  --tone-info-faint: rgba(59, 130, 246, 0.08);
+  --tone-info-line: rgba(59, 130, 246, 0.35);
+  --tone-info-border: rgba(59, 130, 246, 0.5);
+  --tone-info-glow: rgba(59, 130, 246, 0.42);
+  --tone-review: #fbbf24;
+  --tone-review-ink: #451a03;
+  --tone-review-text: #fcd34d;
+  --tone-review-soft: rgba(251, 191, 36, 0.16);
+  --tone-review-faint: rgba(251, 191, 36, 0.12);
+  --tone-review-line: rgba(251, 191, 36, 0.45);
+  --tone-done: #22c55e;
+  --tone-done-soft: rgba(34, 197, 94, 0.16);
+  --tone-done-ink: #052e16;
+  --tone-danger: #e11d48;
+  --tone-danger-soft: rgba(225, 29, 72, 0.16);
+  --tone-orange: #f97316;
+  --tone-orange-soft: rgba(249, 115, 22, 0.16);
+  --tone-orange-faint: rgba(249, 115, 22, 0.12);
+  --tone-orange-line: rgba(249, 115, 22, 0.45);
+  --tone-purple: #8b5cf6;
+  --tone-purple-soft: rgba(139, 92, 246, 0.16);
+  --tone-purple-faint: rgba(139, 92, 246, 0.06);
+  --tone-rose: #fb7185;
+  --tone-rose-faint: rgba(251, 113, 133, 0.12);
+  --tone-rose-line: rgba(251, 113, 133, 0.5);
+  --tone-sky-text: #7dd3fc;
+  --tone-violet-text: #c4b5fd;
+  --tone-mint-text: #86efac;
+  /* 实心底色上的文字（红 / 橙 / 紫等饱和底色恒用白字，两套主题一致） */
+  --tone-solid-ink: #ffffff;
+  --board-neutral-halo: rgba(116, 111, 150, 0.14);
+  --board-neutral-track: rgba(116, 111, 150, 0.18);
   /* 默认智能体那颗五角星：深色底上要亮，浅色底上要压深一点才看得清 */
   --star: #f2b41c;
 
@@ -111,6 +150,42 @@
   --ok: #16a34a;
   --warn: #b45309;
   --danger: #dc2626;
+
+  /* 看板状态色：白底上统一压深一档，保证文字 / 圆点有对比度（深色值见 :root）。 */
+  --tone-info: #2563eb;
+  --tone-info-text: #1d4ed8;
+  --tone-info-dot: #2563eb;
+  --tone-info-soft: rgba(37, 99, 235, 0.14);
+  --tone-info-faint: rgba(37, 99, 235, 0.07);
+  --tone-info-line: rgba(37, 99, 235, 0.3);
+  --tone-info-border: rgba(37, 99, 235, 0.4);
+  --tone-info-glow: rgba(37, 99, 235, 0.28);
+  --tone-review: #b45309;
+  --tone-review-ink: #ffffff;
+  --tone-review-text: #92400e;
+  --tone-review-soft: rgba(180, 83, 9, 0.12);
+  --tone-review-faint: rgba(180, 83, 9, 0.09);
+  --tone-review-line: rgba(180, 83, 9, 0.35);
+  --tone-done: #15803d;
+  --tone-done-soft: rgba(21, 128, 61, 0.12);
+  --tone-done-ink: #ffffff;
+  --tone-danger: #be123c;
+  --tone-danger-soft: rgba(190, 18, 60, 0.12);
+  --tone-orange: #c2410c;
+  --tone-orange-soft: rgba(194, 65, 12, 0.12);
+  --tone-orange-faint: rgba(194, 65, 12, 0.09);
+  --tone-orange-line: rgba(194, 65, 12, 0.35);
+  --tone-purple: #6d28d9;
+  --tone-purple-soft: rgba(109, 40, 217, 0.12);
+  --tone-purple-faint: rgba(109, 40, 217, 0.05);
+  --tone-rose: #be123c;
+  --tone-rose-faint: rgba(190, 18, 60, 0.09);
+  --tone-rose-line: rgba(190, 18, 60, 0.4);
+  --tone-sky-text: #0369a1;
+  --tone-violet-text: #6d28d9;
+  --tone-mint-text: #15803d;
+  --board-neutral-halo: rgba(35, 32, 58, 0.12);
+  --board-neutral-track: rgba(35, 32, 58, 0.16);
   --star: #d99400;
 
 
@@ -2172,11 +2247,12 @@ code, pre, .mono { font-family: var(--mono); }
 .board-filter.active { background: var(--brand-soft); border-color: rgba(217, 79, 208, 0.45); color: #f0a9ea; }
 .board-ticket-list { gap: 8px; }
 
-.board-flow-head { flex: none; padding: 14px 18px 12px; border-bottom: 1px solid var(--border); }
-.board-flow-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.board-flow-title { font-size: 15px; font-weight: 600; }
-.board-flow-holder { margin-left: auto; display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--text-muted); }
-.board-flow-meta { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 7px; font-size: 11px; color: var(--text-dim); }
+.board-flow-head { flex: none; display: flex; flex-direction: column; gap: 10px; padding: 14px 18px 12px; border-bottom: 1px solid var(--border); }
+/* 标题独占一行（17px 加粗）：工单名是中栏的视觉重心，状态徽章退到下一行 */
+.board-flow-title { margin: 0; font-size: 17px; font-weight: 700; line-height: 1.5; }
+.board-flow-state-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.board-flow-holder { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--text-muted); }
+.board-flow-meta { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 2px; font-size: 11px; color: var(--text-dim); }
 .board-flow-violation { color: var(--danger); }
 .board-flow-body { padding: 16px 18px 40px; }
 
@@ -2502,11 +2578,11 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .board-tag.tone-delegate { background: #2563eb; color: #fff; }
 .board-tag.tone-submit { background: #06b6d4; color: #083344; }
-.board-tag.tone-review { background: #fbbf24; color: #451a03; }
-.board-tag.tone-done { background: #22c55e; color: #052e16; }
+.board-tag.tone-review { background: var(--tone-review); color: var(--tone-review-ink); }
+.board-tag.tone-done { background: var(--tone-done); color: var(--tone-done-ink); }
 .board-tag.tone-ask_user { background: #7c3aed; color: #fff; }
-.board-tag.tone-escalate { background: #f97316; color: #fff; }
-.board-tag.tone-reject { background: #e11d48; color: #fff; }
+.board-tag.tone-escalate { background: var(--tone-orange); color: #fff; }
+.board-tag.tone-reject { background: var(--tone-danger); color: #fff; }
 .board-tag.tone-error { background: #dc2626; color: #fff; }
 .board-tag.tone-note { background: var(--bg-hover); color: var(--text-muted); box-shadow: none; }
 .board-tag.tone-user { background: var(--brand-soft); color: var(--brand); box-shadow: none; }
@@ -2532,57 +2608,63 @@ code, pre, .mono { font-family: var(--mono); }
 .board-ticket-holder { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .board-ticket-child { flex: none; margin-left: auto; font-size: 10.5px; color: var(--text-dim); }
 
-/* 时间线上的一条流转：左头像、右动作卡片 */
+/* 时间线上的一条流转：左头像、右**单行标题卡**（徽章 + 谁→谁 + 标题，别的一律不加） */
 .board-entry { display: flex; gap: 12px; list-style: none; }
 .board-entry > .board-avatar { margin-top: 4px; z-index: 1; }
 .board-entry-card {
-  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px;
-  padding: 13px 14px; border: 1px solid var(--border); border-radius: var(--radius);
-  background: var(--bg-elevated); box-shadow: 0 8px 26px rgba(0, 0, 0, 0.28);
+  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px;
+  padding: 9px 12px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg-elevated); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
 }
 .board-entry.violation .board-entry-card {
   border-color: rgba(248, 113, 113, 0.55); background: rgba(248, 113, 113, 0.07);
-  box-shadow: 0 8px 26px rgba(248, 113, 113, 0.14);
+  box-shadow: 0 6px 20px rgba(248, 113, 113, 0.14);
 }
 .board-entry-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .board-entry-actor { font-size: 12.5px; font-weight: 600; }
 .board-entry-arrow { font-size: 12px; color: var(--text-dim); }
 .board-entry-target { font-size: 12.5px; font-weight: 600; color: var(--text-muted); }
-.board-entry-time { margin-left: auto; font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); }
-.board-entry-title { font-size: 13px; line-height: 1.6; }
-.board-entry-detail { font-size: 12px; line-height: 1.55; color: var(--text-muted); }
+.board-entry-title {
+  font-size: 12.5px; line-height: 1.5; color: var(--text-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* split 步骤挂的子工单卡排：点卡片跳到那张子工单（母工单拆了什么一眼清点） */
+.board-entry-children { display: flex; flex-direction: column; gap: 6px; }
+.board-entry-child {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-panel); color: inherit; font: inherit; text-align: left;
+}
+.board-entry-child.clickable { cursor: pointer; }
+.board-entry-child.clickable:hover { border-color: rgba(217, 79, 208, 0.5); background: var(--brand-soft); }
+.board-entry-child-dot {
+  flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--text-dim);
+}
+.board-entry-child-dot.tone-working { background: var(--tone-info); }
+.board-entry-child-dot.tone-review, .board-entry-child-dot.tone-rework { background: var(--tone-review); }
+.board-entry-child-dot.tone-done { background: var(--tone-done); }
+.board-entry-child-dot.tone-rejected { background: var(--tone-danger); }
+.board-entry-child-dot.tone-blocked, .board-entry-child-dot.tone-escalated { background: var(--tone-orange); }
+.board-entry-child-dot.tone-waiting_children { background: var(--tone-purple); }
+.board-entry-child-title {
+  min-width: 0; flex: 1; font-size: 12px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.board-entry-child-meta {
+  flex: none; font-size: 10.5px; color: var(--text-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .board-entry-error {
   padding: 8px 10px; border-radius: var(--radius-sm); font-size: 11.5px; line-height: 1.5;
   color: #fca5a5; background: rgba(248, 113, 113, 0.1); border: 1px solid rgba(248, 113, 113, 0.35);
 }
 .board-entry-violation {
-  display: flex; flex-direction: column; gap: 5px; padding: 9px 11px; border-radius: var(--radius-sm);
+  display: flex; flex-direction: column; gap: 5px; padding: 6px 10px; border-radius: var(--radius-sm);
   font-size: 11.5px; line-height: 1.5; color: #fca5a5;
   background: rgba(248, 113, 113, 0.12); border: 1px solid rgba(248, 113, 113, 0.45);
 }
 .board-entry-violation-head { font-weight: 650; }
-.board-entry-violation-files { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--danger); }
-.board-entry-violation-files li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.board-entry-tools { display: flex; flex-wrap: wrap; gap: 6px; }
-.board-entry-tool {
-  padding: 1px 7px; border-radius: 6px; font-size: 10.5px; color: var(--accent);
-  background: var(--accent-soft); border: 1px solid rgba(110, 231, 209, 0.22);
-}
-.board-entry-foot {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
-  margin-top: 2px; padding-top: 8px; border-top: 1px solid var(--border);
-}
-.board-entry-meta { margin-left: auto; font-family: var(--mono); font-size: 10.5px; color: var(--text-dim); }
-
-/* 审计结论：只有「越权」是红的，其余保持安静 */
-.board-audit {
-  padding: 1px 8px; border-radius: 6px; font-size: 10.5px;
-  color: var(--text-dim); background: rgba(116, 111, 150, 0.12); border: 1px solid var(--border);
-}
-.board-audit.tone-info { color: var(--accent); background: var(--accent-soft); border-color: rgba(110, 231, 209, 0.25); }
-.board-audit.tone-violation {
-  color: var(--danger); background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.4);
-}
 
 /* 规则手风琴：点开一节，收起上一节 */
 .board-accordions { display: flex; flex-direction: column; gap: 8px; }
@@ -2616,6 +2698,139 @@ code, pre, .mono { font-family: var(--mono); }
   border-radius: 50%; background: var(--border-strong);
 }
 .board-accordion.open .board-accordion-list { padding-top: 11px; border-top-color: var(--border); }
+
+/* 工单卡状态圆点：颜色即状态（蓝=处理中 / 黄=待审或返工 / 绿=完成 / 红=等你决定或否决），
+   不用读字就能把「要我介入的」从列表里挑出来 */
+.board-ticket-dot {
+  flex: none; width: 7px; height: 7px; margin-top: 6px; border-radius: 50%;
+  background: var(--text-dim); box-shadow: 0 0 0 3px var(--board-neutral-halo);
+}
+.board-ticket-dot.tone-working { background: var(--tone-info); box-shadow: 0 0 0 3px var(--tone-info-soft); }
+.board-ticket-dot.tone-review { background: var(--tone-review); box-shadow: 0 0 0 3px var(--tone-review-soft); }
+.board-ticket-dot.tone-done { background: var(--tone-done); box-shadow: 0 0 0 3px var(--tone-done-soft); }
+.board-ticket-dot.tone-rejected { background: var(--tone-danger); box-shadow: 0 0 0 3px var(--tone-danger-soft); }
+.board-ticket-dot.tone-blocked,
+.board-ticket-dot.tone-escalated { background: var(--tone-orange); box-shadow: 0 0 0 3px var(--tone-orange-soft); }
+.board-ticket-dot.tone-rework { background: var(--tone-review); box-shadow: 0 0 0 3px var(--tone-review-soft); }
+.board-ticket-dot.tone-waiting_children { background: var(--tone-purple); box-shadow: 0 0 0 3px var(--tone-purple-soft); }
+
+/* 工单卡标题：两行封顶，视觉重心；状态字退到右角小灰字 */
+.board-ticket-title {
+  flex: 1; min-width: 0; font-size: 13.5px; font-weight: 650; line-height: 1.45; text-align: left;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.board-ticket-state { flex: none; font-size: 10.5px; color: var(--text-dim); }
+.board-ticket.running { border-color: var(--tone-info-border); }
+.board-ticket-live {
+  flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 10.5px; color: var(--tone-sky-text);
+}
+
+/* 迷你进度条：估算值（状态底数 + 步数），正在跑时呼吸 */
+.board-mini-progress {
+  position: relative; height: 4px; border-radius: 999px; background: var(--board-neutral-track); overflow: visible;
+}
+.board-mini-progress-fill {
+  height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--tone-purple), var(--brand));
+  transition: width 0.6s ease;
+}
+.board-mini-progress.live .board-mini-progress-fill {
+  animation: board-progress-shimmer 1.6s ease-in-out infinite;
+}
+.board-mini-progress-text {
+  position: absolute; right: 0; top: -4px; transform: translateY(-100%);
+  font-size: 9.5px; color: var(--text-dim); letter-spacing: 0.02em;
+}
+@keyframes board-progress-shimmer {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+/* 状态通道条：走过实心✓ / 当前呼吸 / 未到空心，侧支挂上方 */
+.board-stage { display: flex; flex-direction: column; gap: 6px; }
+.board-stage-side {
+  display: flex; justify-content: center;
+}
+.board-stage-side-label {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 10px;
+  border-radius: 999px; font-size: 11px; font-weight: 600;
+}
+.board-stage-side.tone-rework .board-stage-side-label {
+  color: var(--tone-review); background: var(--tone-review-faint); border: 1px dashed var(--tone-review-line);
+}
+.board-stage-side.tone-escalated .board-stage-side-label {
+  color: var(--tone-orange); background: var(--tone-orange-faint); border: 1px dashed var(--tone-orange-line);
+}
+.board-stage-side.tone-blocked .board-stage-side-label {
+  color: var(--tone-rose); background: var(--tone-rose-faint); border: 1px dashed var(--tone-rose-line);
+  animation: board-dot-breathe 2s ease-in-out infinite;
+}
+.board-stage-track {
+  display: flex; align-items: flex-start; gap: 0; padding: 4px 2px 0;
+}
+.board-stage-node {
+  position: relative; flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px;
+  min-width: 0;
+}
+.board-stage-node:first-child { flex: 0.7; }
+.board-stage-node:last-child { flex: 0.7; }
+.board-stage-dot {
+  z-index: 1; width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 10px; font-weight: 700; border: 2px solid var(--border-strong); background: var(--bg-panel);
+  color: transparent; box-sizing: border-box;
+}
+.board-stage-dot.past {
+  border-color: var(--tone-done); background: var(--tone-done-soft); color: var(--tone-done);
+}
+.board-stage-dot.current {
+  border-color: var(--tone-info); background: var(--tone-info-soft);
+  animation: board-dot-breathe 2s ease-in-out infinite;
+}
+.board-stage-dot.ended { border-color: var(--tone-done); background: var(--tone-done); color: var(--tone-done-ink); }
+.board-stage-track.tone-err .board-stage-dot.ended { border-color: var(--tone-danger); background: var(--tone-danger); color: var(--tone-solid-ink); }
+.board-stage-track.tone-warn .board-stage-dot.current {
+  border-color: var(--tone-review); background: var(--tone-review-soft);
+}
+.board-stage-label { font-size: 11px; color: var(--text-dim); text-align: center; line-height: 1.3; }
+.board-stage-label.past { color: var(--text-muted); }
+.board-stage-label.current { color: var(--tone-info-text); font-weight: 650; }
+.board-stage-label.ended { color: var(--tone-done); font-weight: 650; }
+.board-stage-track.tone-err .board-stage-label.ended { color: var(--tone-rose); }
+.board-stage-track.tone-warn .board-stage-label.current { color: var(--tone-review-text); }
+.board-stage-link {
+  position: absolute; top: 9px; left: 50%; width: 100%; height: 2px;
+  background: var(--border-strong);
+}
+.board-stage-node:last-child .board-stage-link { display: none; }
+.board-stage-node:not(:first-child) .board-stage-link { left: calc(-50% + 12px); width: calc(100% - 24px); }
+@keyframes board-dot-breathe {
+  0%, 100% { box-shadow: 0 0 0 0 var(--tone-info-glow); }
+  50% { box-shadow: 0 0 0 6px transparent; }
+}
+
+/* 实时活动卡：正在跑的步骤此刻在干什么（调什么工具 / 思考 / 输出） */
+.board-live {
+  display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
+  border-radius: var(--radius); border: 1px solid var(--tone-info-line);
+  background: linear-gradient(135deg, var(--tone-info-faint), var(--tone-purple-faint));
+}
+.board-live-dot {
+  flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%;
+  background: var(--tone-info-dot); animation: board-dot-breathe 2s ease-in-out infinite;
+}
+.board-live-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.board-live-doing { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.board-live-actor { font-size: 12.5px; font-weight: 650; }
+.board-live-action { font-size: 12px; color: var(--tone-info-text); }
+.board-live-action.kind-tool { color: var(--tone-sky-text); font-family: var(--mono); }
+.board-live-action.kind-thinking { color: var(--tone-violet-text); }
+.board-live-action.kind-writing { color: var(--tone-mint-text); }
+.board-live-detail {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11px; color: var(--text-muted); background: var(--tone-info-faint);
+  padding: 3px 8px; border-radius: 6px;
+}
+.board-live-stats { display: flex; gap: 10px; flex-wrap: wrap; font-size: 10.5px; }
 
 /* ================= 图片：缩略图 + 点开放大（附件 / 正文嵌图，两端共用这一份）================= */
 /* 附件缩略图、气泡里的图、Markdown 嵌图都走同一套；可点开的图片组件见 components/ZoomableImage.tsx。

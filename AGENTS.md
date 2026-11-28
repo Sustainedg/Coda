@@ -167,7 +167,10 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 `/icons/kernels/claude.webp`）、`logo_style`（`mask` = 单色 SVG 遮罩染色；`image` = 真彩色位图
 按原色显示）、`executable`、`auto_provision`、`legacy_ids`（取代过的旧 id，启动时据此迁移存量智能体）、
 `availability()`、`probe()`/`probe_api()`、`auth_status()`（账号型内核的登录态探测，可选）、
-`resume_supported(ctx)`（可选钩子）。
+`discover_models()`（向内核查询当前账号的模型清单，可选；只由用户显式「获取模型」调用，
+可能起子进程，调用方必须放到线程里）、`resume_supported(ctx)`（可选钩子）、
+`custom`（用户自建的内核，界面据此显示删除入口）与 `preferred_gateway_id`（创建智能体时
+默认绑定的网关，只有「地址 + 密钥绑在一起」的自建内核需要）。
 - `parse_line(line, run)` 里**不要吞异常**：解析不了就 `yield log(...)` 或忽略该行，别让整个运行崩掉。
 - 需要"运行结束时补发事件"的适配器，请覆盖 **`AgentRun.finish()`**（基类钩子）。
   ⚠️ 注意：不要自创 `finalize()` 之类的方法名，运行层的唯一结尾钩子是 `AgentRun.finish()`。
@@ -187,7 +190,9 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 ### 3.5 `AgentContext` / `AgentRun`
 `AgentContext` 是框架→适配器的唯一输入（`agent_id/name`、`options`、`gateway_url`、`api_key`、
 `credentials`、`auth_style`、`model`、`system_prompt`、`workspace_dir`、`session_id`、`history`、
-`prompt`、`skills`、`mcp_servers`、`home_dir`、`task_card_mcp`），用 `ctx.option(key, default)` 取值。
+`prompt`、`skills`、`mcp_servers`、`home_dir`、`task_card_mcp`、`network_mode` / `network_proxy`
+（内核级网络设置为 `proxy` / `direct` 时的出口，见 `runtime/kernel_network.py`）），
+用 `ctx.option(key, default)` 取值。
 `task_card_mcp` 是框架给适配器的只读标记：本轮是否挂了平台内部任务进度卡 server，适配器据此
 只预允许 `mcp__coda-task-card__update_task_card` 这一个工具（不要放开整个 server）。
 `gateway_url` / `api_key` / `auth_style` 由框架从智能体引用的**网关**解密后注入（`runtime/gateway.py:bind_gateway`）；
@@ -212,6 +217,11 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
   但历史对话与协作历史照旧可读（历史对话仍能显示当时的名字/头像，也仍可继续）。
   只有仍被**未删除**的智能体引用的网关才返回 **409**；官方链路（`kind="official"`）一律不可删。
 - 删除对话需显式清理消息（`api/conversations.py` 已处理）；SQLite 已开 `PRAGMA foreign_keys=ON`。
+- `CustomKernel`（用户自建内核）：没有可执行文件，是 `OpenAICompatibleHarness` 的命名实例；
+  地址 / 密钥 / 模型白名单落在随行创建的自定义 `Gateway`（密钥仍只经 `security`）。
+  启动时 `runtime/custom_kernels.load_all()` 登记进注册表，删除走软删除。
+- `KernelNetworkSetting`（内核级网络出口）：`inherit` / `proxy` / `direct`，管理员维护；
+  安装类命令与运行子进程/API 客户端同时生效，出口过滤（`CODA_EGRESS_MODE`）始终优先。
 
 ### 3.7 网关与密钥（`gateways` 表 + `api/gateways.py`）
 网关是 API 密钥的**唯一来源**，分两类：`kind="official"`（启动播种按适配器声明生成、不可删）与
@@ -224,6 +234,8 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 - 协议与鉴权方式固定为 `PROTOCOLS` / `AUTH_STYLES`（`runtime/gateway_probe.py`），新增要在那里声明。
 - **界面只维护自定义网关**：设置页只列 `kind="custom"`；智能体配置里的「官方默认」是
   `gateway_id = null`（平台不接管路由，回落到适配器读到的本机配置），官方链路不作为可选项。
+- **自建内核的网关是平台级只读资源**：成员可列出 / 读取并给智能体选用，但不能改删；
+  `GatewayRead.can_edit` 明确告诉界面要不要显示编辑 / 删除。列表可见的行详情接口不得 404。
 
 ### 3.8 技能契约（`agents/skills.py`）
 - `SkillSpec`：一个技能的只读描述（`type_id` / `slug` / `name` / `description` / `source_kind` / `path` /

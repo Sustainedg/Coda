@@ -1512,9 +1512,19 @@ def _order_gist(order: Any, limit: int = 160) -> str:
     text = ""
     if order.action is TicketAction.DELEGATE:
         target = order.assignee or "?"
-        text = f"{order.mode.value} → {target}"
-        if order.ticket is not None and order.ticket.title:
-            text += f"：{order.ticket.title}"
+        # split 拆出的每张子工单都要点名（谁拿哪件活），不能只写「split → 目标」——
+        # 这是看板与下游历史里「母工单拆了什么」的唯一信息源。
+        drafts = order.tickets or ([order.ticket] if order.ticket is not None else [])
+        if order.mode is DeliveryMode.SPLIT and drafts:
+            items = "；".join(
+                f"「{draft.title or '子任务'}」→ {draft.assignee or target}"
+                for draft in drafts
+            )
+            text = f"拆出 {len(drafts)} 张子工单：{items}"
+        else:
+            text = f"{order.mode.value} → {target}"
+            if order.ticket is not None and order.ticket.title:
+                text += f"：{order.ticket.title}"
     elif order.action is TicketAction.SUBMIT:
         text = order.summary or "已提交"
     elif order.action is TicketAction.REVIEW:

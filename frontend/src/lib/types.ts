@@ -312,6 +312,10 @@ export interface AgentProfile {
   tagline?: string | null
   description?: string | null
   system_prompt: string
+  /** 用户偏好：跨对话记住的用户习惯与喜好（空串 = 没有；注入见后端 app.persona） */
+  user_preferences: string
+  /** 核心记忆：跨对话记住的重要事实（空串 = 没有；注入见后端 app.persona） */
+  core_memory: string
   type_id: string
   gateway_id?: string | null
   /** 指定的内核账号槽位（多账号内核、官方链路）；空 = 跟随内核当前登录的账号 */

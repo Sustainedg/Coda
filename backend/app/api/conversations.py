@@ -15,6 +15,7 @@ from .. import attachments
 from ..agents import get_agent
 from ..db import get_session
 from ..models import AgentProfile, Conversation, Gateway, Message, TraceEvent, User
+from ..persona import compose_system_prompt
 from ..runtime import context as context_service
 from ..runtime import registry
 from ..runtime import skills as skill_service
@@ -295,7 +296,8 @@ async def get_conversation_context(
     used, measured = await context_service.conversation_usage(
         session,
         conversation,
-        profile.system_prompt if profile else None,
+        # 估算点不带凭据块（现状口径），但记忆与人格必须算进去——面板数字与实际发送共用一份拼装。
+        compose_system_prompt(profile, None),
         active_run_id=active_run.id if active_run else None,
     )
     return context_service.usage_view(used, settings, conversation, measured=measured)

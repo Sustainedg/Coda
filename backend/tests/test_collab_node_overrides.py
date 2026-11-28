@@ -62,6 +62,9 @@ class _FakeProfile:
     id = "a1"
     name = "测试智能体"
     system_prompt = None
+    # 记忆两字段：拼装（app.persona.compose_system_prompt）会读，假对象也得带上（空 = 没有记忆）。
+    core_memory = ""
+    user_preferences = ""
     #: 多账号槽位：不指定（_build_context 会读它决定是否切换内核登录态）。
     account_id = None
 

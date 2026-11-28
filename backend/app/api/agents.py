@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Annotated
 
@@ -33,6 +34,7 @@ from ..models import (
     Skill,
     User,
 )
+from ..persona import MAX_MEMORY_CHARS
 from ..runtime import availability as availability_service
 from ..runtime import credentials as credential_service
 from ..runtime import mcp as mcp_service
@@ -53,6 +55,26 @@ from ..schemas import (
 from .auth import current_user, owner_id_for, require_owned
 
 router = APIRouter(prefix="/agents", tags=["agents"])
+
+logger = logging.getLogger(__name__)
+
+
+def _warn_memory_length(profile: AgentProfile) -> None:
+    """记忆超软上限只提醒不拦截：记忆每轮占上下文，写得越长历史窗口越小。
+
+    警告打在保存接口（低频）而不是 ``persona.compose_system_prompt``（被估算点
+    定时轮询，在那里打会刷屏）——见方案 §2.6。
+    """
+    for label, value in (("核心记忆", profile.core_memory), ("用户偏好", profile.user_preferences)):
+        if len(value or "") > MAX_MEMORY_CHARS:
+            logger.warning(
+                "智能体 %s 的「%s」有 %d 字，超过建议上限 %d 字；记忆不参与压缩折叠，"
+                "过长会挤占对话历史的可用窗口",
+                profile.id,
+                label,
+                len(value),
+                MAX_MEMORY_CHARS,
+            )
 
 
 def _availability(profile: AgentProfile, statuses: dict[str, Availability]) -> Availability | None:
@@ -169,6 +191,11 @@ async def _to_read(
         tagline=profile.tagline,
         description=profile.description,
         system_prompt=profile.system_prompt,
+        # 记忆两字段必须在这里显式透传：AgentProfileRead 靠手工构造而非 from_attributes
+        # 自动转，漏了读取接口就不回传——前端 state 初始化成空串、整包 PATCH 一保存，
+        # 记忆就被静默清空（方案 §2.1 的事故链条）。
+        user_preferences=profile.user_preferences or "",
+        core_memory=profile.core_memory or "",
         type_id=profile.type_id,
         gateway_id=profile.gateway_id,
         account_id=profile.account_id,
@@ -326,6 +353,8 @@ async def create_agent(
         tagline=payload.tagline,
         description=payload.description,
         system_prompt=payload.system_prompt or "",
+        user_preferences=payload.user_preferences or "",
+        core_memory=payload.core_memory or "",
         gateway_id=payload.gateway_id,
         account_id=account_id,
         model=payload.model,
@@ -341,6 +370,7 @@ async def create_agent(
         await _clear_other_defaults(profile.id, session, target_owner)
     await session.commit()
     await session.refresh(profile)
+    _warn_memory_length(profile)
     if payload.credentials:
         try:
             await credential_service.set_agent_credentials(
@@ -429,6 +459,8 @@ async def update_agent(
         except KeyError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
     for field, value in data.items():
+        # 记忆两字段**刻意不进**可置 None 白名单：`None`（老客户端没带 / 显式 null）按
+        # 「不改」处理，`""`（用户清空）经 value is not None 自然放行——语义见方案 §2.7。
         if value is not None or field in {
             "gateway_id",
             "account_id",
@@ -445,6 +477,7 @@ async def update_agent(
     profile.updated_at = datetime.now(timezone.utc)
     session.add(profile)
     await session.commit()
+    _warn_memory_length(profile)
     if "credentials" in payload.model_fields_set:
         try:
             await credential_service.set_agent_credentials(
@@ -645,6 +678,9 @@ async def duplicate_agent(
         tagline=profile.tagline,
         description=profile.description,
         system_prompt=profile.system_prompt,
+        # 记忆跟人走：副本是「同一个智能体的拷贝」，人格与记忆都该完整带过去。
+        user_preferences=profile.user_preferences or "",
+        core_memory=profile.core_memory or "",
         gateway_id=gateway_id,
         model=profile.model,
         options=dict(profile.options or {}),

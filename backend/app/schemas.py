@@ -152,6 +152,10 @@ class AgentProfileCreate(BaseModel):
     tagline: str | None = None
     description: str | None = None
     system_prompt: str = ""
+    #: 用户偏好 / 核心记忆：跨对话注入该智能体所有对话最前方的两块文本（见 app.persona）。
+    #: 软上限由保存接口警告，不在 schema 上拦截（与「只提醒不代办」的决策一致）。
+    user_preferences: str = ""
+    core_memory: str = ""
     gateway_id: str | None = None
     #: 多账号内核的账号槽位；只在「官方默认」链路生效（自定义网关不依赖内核登录态）
     account_id: str | None = None
@@ -176,6 +180,10 @@ class AgentProfileUpdate(BaseModel):
     tagline: str | None = None
     description: str | None = None
     system_prompt: str | None = None
+    #: 用户偏好 / 核心记忆。语义与其它字段一致：``None`` = 不改，``""`` = 清空。
+    #: 不加 ``max_length``：软上限由保存接口打警告，schema 拦截会 422、与决策矛盾。
+    user_preferences: str | None = None
+    core_memory: str | None = None
     gateway_id: str | None = None
     #: 多账号内核的账号槽位；传 null 表示跟随内核当前登录的账号
     account_id: str | None = None
@@ -222,6 +230,9 @@ class AgentProfileRead(BaseModel):
     tagline: str | None = None
     description: str | None = None
     system_prompt: str
+    #: 用户偏好 / 核心记忆：跨对话注入的文本（见 app.persona），空串 = 没有。
+    user_preferences: str = ""
+    core_memory: str = ""
     type_id: str
     gateway_id: str | None = None
     #: 指定使用的内核账号槽位；空 = 跟随内核当前登录的账号

@@ -705,10 +705,14 @@ gateways(id, name, kind(official|custom), type_id, protocol, auth_style, base_ur
          api_key_encrypted, selected_models JSON, model_catalog JSON, extra_headers JSON,
          enabled, last_probed_at, deleted_at, owner_id)   ← API 密钥的唯一来源
 agent_profiles(id, name, avatar, avatar_preset, avatar_file, tagline, description, system_prompt,
-               type_id, gateway_id→gateways, model, options JSON, enabled, deleted_at, owner_id)
+               core_memory, user_preferences, type_id, gateway_id→gateways, model, options JSON,
+               enabled, deleted_at, owner_id)
                -- 头像优先级：avatar_file（自定义上传）> avatar_preset（内置头像包）
                -- 两者都空时按 id 稳定兜底一张头像包图片；avatar（emoji）已下线，仅兼容历史数据
                -- 内置头像包分「人物 / 卡通」两类，画廊按分类分组；清单见 frontend/src/lib/avatarPack.ts
+               -- core_memory / user_preferences 是「核心记忆 / 用户偏好」：跨对话的长效事实，
+               -- 由 app.persona.compose_system_prompt 拼进 system prompt 最前方（协作与 IM 同样生效），
+               -- 现为手动编辑，未来会有程序化写入方（见 docs/计划任务/agent-core-memory-plan.md）
 credentials(id, name, description, value_encrypted, created_at, updated_at, deleted_at, owner_id)
 agent_credentials(agent_profile_id→agent_profiles, credential_id→credentials，复合主键 + position)
 conversations(id, title, agent_profile_id→agent_profiles, session_id, workspace_dir, model, archived,

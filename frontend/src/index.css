@@ -1420,6 +1420,9 @@ code, pre, .mono { font-family: var(--mono); }
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field-label { font-size: 12px; font-weight: 550; color: var(--text-muted); display: flex; align-items: center; gap: 6px; }
 .field-help { font-size: 11px; color: var(--text-dim); line-height: 1.5; }
+/* 记忆字段的字符计数：超软上限只变色提醒，不拦截输入（上限口径在后端 persona.MAX_MEMORY_CHARS） */
+.memory-count { margin-left: auto; font-size: 11px; font-weight: 400; color: var(--text-dim); }
+.memory-count.over { color: var(--danger); }
 .input, .select, .textarea {
   background: var(--bg-input); border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 9px 11px; color: var(--text); font-family: inherit; font-size: 13px; outline: none; width: 100%;

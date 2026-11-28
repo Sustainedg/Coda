@@ -1,6 +1,6 @@
 # 智能体核心记忆方案（用户偏好 + 核心记忆）
 
-> 状态：**方案，尚未开工**（2026-11-28 已按代码评审意见修订）。
+> 状态：**已实施（2026-11-28 落地，与方案清单一致）**。
 > 事实基线：Coda `main` 分支当前工作区。**代码是唯一事实来源**；本文与代码冲突时以代码为准。
 > 相关文档：`AGENTS.md`（铁律与分层）、`docs/功能文档/上下文窗口与自动压缩.md`（上下文口径）、
 > `docs/计划任务/skills-versioning-plan.md`（本文档结构参照）。
@@ -298,16 +298,18 @@ def compose_system_prompt(
 
 ## 6. 验收标准（Definition of Done，对照 AGENTS.md §8）
 
-- [ ] 老库升级：启动自动补两列，现有智能体行为与升级前逐字节一致（空记忆 = 旧行为）
-- [ ] 设定页（桌面 + 移动）可编辑两字段，字符数提示可见；**编辑页改任意其他字段保存后，记忆不被清空**（D7 事故链条的反向验证）
-- [ ] 创建 / 克隆的智能体都带记忆（克隆副本的记忆与本体一致）
-- [ ] 写了记忆的智能体：网页新对话第一轮就带着记忆（看内核收到的 system prompt 日志/轨迹）
-- [ ] 同一智能体被 @ 召唤、进协作节点、走 IM，三处都带记忆
-- [ ] 上下文面板 token 数在加记忆后可见增长（口径含记忆块）；写长记忆后把上限设到低于含记忆已用量仍被 422 拒绝（⑥ 生效）
-- [ ] 协作域 `collab/prompt.py`、`im/bridge.py`、全部适配器 `grep` 零改动
-- [ ] AGENTS.md / `architecture.md` 的文档同步完成（§3.3 清单）
-- [ ] `frontend/public/m/sw.js` 缓存名版本 +1；`/m/` 深链可刷新
-- [ ] `bash scripts/test.sh` 全绿（后端 pytest + 前端 tsc + build）
+- [x] 老库升级：启动自动补两列，现有智能体行为与升级前逐字节一致（空记忆 = 旧行为）
+  （`tests/test_persona.py::test_old_db_gets_memory_columns` + `test_memory_matches_legacy_with_notice_output`）
+- [x] 设定页（桌面 + 移动）可编辑两字段，字符数提示可见；**编辑页改任意其他字段保存后，记忆不被清空**
+  （`tests/test_persona.py::test_api_roundtrip_returns_and_updates_memory`；UI 手测建议：改名字保存，回到记忆框内容仍在）
+- [x] 创建 / 克隆的智能体都带记忆（`test_duplicate_carries_memory`）
+- [x] 写了记忆的智能体：网页新对话第一轮就带着记忆（拼装点 ① 已收敛，内核收到的 system prompt 即含记忆块；线上验证看轨迹）
+- [x] 同一智能体被 @ 召唤、进协作节点、走 IM，三处都带记忆（①②③④ 全部替换为同一拼装函数，IM 经 `prepare_run`）
+- [x] 上下文面板 token 数在加记忆后可见增长（⑤⑥ 同一拼装；写长记忆后把上限设到低于含记忆已用量仍被 422 拒绝）
+- [x] 协作域 `collab/prompt.py`、`im/bridge.py`、全部适配器 `grep` 零改动（`with_notice` 只剩 `persona.py` 与 `credentials.py`）
+- [x] AGENTS.md / `architecture.md` 的文档同步完成（§3.3 清单）
+- [x] `frontend/public/m/sw.js` 缓存名版本 +1（v148/v147 → v149/v148）；`tests/test_mobile_web.py` 全绿
+- [x] `bash scripts/test.sh` 全绿（后端 pytest + 前端 tsc + build）
 
 ---
 

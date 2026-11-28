@@ -18,10 +18,10 @@ from starlette.concurrency import run_in_threadpool
 from ..agents import AgentContext, AgentDefinition, EventType, Runtime, get_agent
 from ..agents.events import AgentEvent, error, log, run_finished
 from ..attachments import AttachmentError, attachment_relative_path, compose_with_attachments
-from ..credentials import with_notice
 from ..db import SessionLocal
 from ..image_ingest import ingest_images
 from ..models import AgentProfile, Conversation, Gateway, Message
+from ..persona import compose_system_prompt
 from ..settings import get_settings
 from . import context as context_service
 from . import recording_gateway
@@ -217,7 +217,8 @@ async def build_context(
         api_key=api_key,
         auth_style=auth_style,
         model=model,
-        system_prompt=with_notice(profile.system_prompt or None, credentials),
+        # 统一拼装（核心记忆 + 用户偏好 + 人格 + 凭据说明）：六处消费点只有这一份实现。
+        system_prompt=compose_system_prompt(profile, credentials),
         credentials=credentials,
         workspace_dir=workspace,
         session_id=conversation.session_id if session_id is None else session_id,
@@ -616,7 +617,8 @@ async def prepare_run(
             notice = await _task_card_notice(session, conversation.id, payload.content)
         prompt_text = f"{content}\n\n{notice}" if notice else content
         credentials = await decrypt_for_profile(session, profile.id)
-        effective_system_prompt = with_notice(profile.system_prompt or None, credentials)
+        # 估算口径与 ① 实际发送同一份拼装：记忆块同样计入「会不会触发压缩」的判断。
+        effective_system_prompt = compose_system_prompt(profile, credentials)
 
         # 落库的仍是用户原文 + 附件说明；任务卡协议只进本轮请求，不污染对话记录。
         user_message = Message(conversation_id=conversation.id, role="user", content=content)
@@ -1302,7 +1304,8 @@ async def regenerate_last(
             notice = await _task_card_notice(session, conversation.id, last_user.content)
         prompt_text = f"{last_user.content}\n\n{notice}" if notice else last_user.content
         credentials = await decrypt_for_profile(session, profile.id)
-        effective_system_prompt = with_notice(profile.system_prompt or None, credentials)
+        # 重生成与正常发送共用同一套拼装与压缩判定（重跑一轮也要守住上限）。
+        effective_system_prompt = compose_system_prompt(profile, credentials)
         #: 与正常发送同一套上下文压缩判定（重跑一轮也要守住上限）。
         context_settings = await context_service.read_settings(session, conversation.owner_id)
         context_notices = await _auto_compact_context(

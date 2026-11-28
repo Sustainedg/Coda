@@ -12,6 +12,7 @@ from .. import VERSION_HISTORY, __version__
 from ..agents import all_agents
 from ..db import SessionLocal
 from ..models import AgentProfile, Conversation, PlatformSetting, User
+from ..persona import compose_system_prompt
 from ..runtime import availability as availability_service
 from ..runtime import context as context_service
 from ..runtime import registry
@@ -205,7 +206,9 @@ async def set_context_settings(
             used, _ = await context_service.conversation_usage(
                 session,
                 conversation,
-                profile.system_prompt if profile else None,
+                # 与面板 ⑤ 同一份拼装（记忆 + 人格，不带凭据块）：校验「上限不能低于
+                # 当前已用量」时漏掉记忆块，用户就能把上限设到低于真实已用、压缩立刻触发。
+                compose_system_prompt(profile, None),
                 active_run_id=active_run.id if active_run else None,
             )
             # 校验用**实际生效**的上限：自动模式跟随内核窗口时，上限可能不是用户填的那个。

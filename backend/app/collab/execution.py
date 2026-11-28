@@ -21,8 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..agents import AgentContext, AgentDefinition, get_agent
 from ..agents.events import AgentEvent
-from ..credentials import with_notice
 from ..models import AgentProfile, Gateway, new_id
+from ..persona import compose_system_prompt
 from ..runtime.credentials import decrypt_for_profile
 from ..runtime.gateway import bind_gateway
 from ..runtime.manager import ActiveRun
@@ -305,8 +305,9 @@ async def _build_context(
     definition = resolved.definition
 
     text = prompt
-    # 凭据只以环境变量注入（值不进提示词），人格里只加一段「可用凭据」的名字清单。
-    system_prompt = with_notice(profile.system_prompt or None, resolved.credentials)
+    # 统一拼装（核心记忆 + 用户偏好 + 人格 + 凭据说明，见 app.persona）：与对话域同一份，
+    # 协作节点天然带着各自智能体的记忆（协作 C5「不共享记忆」指不共享对话历史，两者不冲突）。
+    system_prompt = compose_system_prompt(profile, resolved.credentials)
     if system_prompt and not definition.capabilities.native_system_prompt:
         # 适配器不接受独立人格参数时，把人格折进这一轮的输入（同对话链路的做法）
         text = f"[system]\n{system_prompt}\n\n{prompt}"

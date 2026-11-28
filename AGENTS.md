@@ -93,12 +93,12 @@
  │                 registry(注册) · skills(技能契约) · mcp(MCP 契约)  │
  │                 metering(用量归一化) · builtin/*(实现)             │
  ├───────────────────────────────────────────────────────────────────┤
- │ models/db · schemas · settings · security · auth/auth_deps · attachments · builtin_mcp · bootstrap│
+ │ models/db · schemas · settings · security · auth/auth_deps · attachments · persona · builtin_mcp · bootstrap│
  └──────────────────────────────────────────────────────────────────────────┘
 ```
 
 依赖方向**只能自上而下**：`api → runtime → agents`；`api/runtime` 可依赖
-`models/db/settings/security/auth/auth_deps/attachments`；**`agents` 不得反向依赖任何上层**。
+`models/db/settings/security/auth/auth_deps/attachments/persona`；**`agents` 不得反向依赖任何上层**。
 跨层共享的数据结构定义在叶子层（如 `agents/base.py` 的 `AgentContext`）。
 `auth.py`（口令哈希 / 令牌）与 `auth_deps.py`（当前用户 / 管理员 / 归属校验）放在顶层叶子层，
 因为协作域有架构守卫禁止依赖 `app.api.*`，但协作路由同样需要鉴权。
@@ -106,7 +106,7 @@
 两个**旁路域**（都不在主干上，都有架构守卫测试）：
 
 - **协作域 `collab/`**：`api` 只挂子路由；它对 `runtime` 的**唯一边界**是 `collab/execution.py`；
-  只允许依赖 `agents.events`、`models/db/settings` 与叶子工具 `app.credentials`、`app.attachments`
+  只允许依赖 `agents.events`、`models/db/settings` 与叶子工具 `app.credentials`、`app.attachments`、`app.persona`（拼人格与记忆）
   （均与对话域共用同一份），不得 `import app.api.*`，也不得绕过 `execution.py` 直接 import
   `app.runtime.*`；`tickets.py`/`graph.py`/`prompt.py` 必须是不碰存储与 HTTP 的纯函数；
   协作事件是自有 `collab.*` 信封（`collab/protocol.py`），**不属于**铁律 5 的适配器事件协议；
@@ -545,7 +545,7 @@ curl -s http://127.0.0.1:8010/api/health
 | `runtime/provisioning.py` | 运行时维护动作：命令来自适配器、SSE 事件信封（含登录的 `provision.qr` / `provision.input` 与 `login/input` 写回）、超时、取消、脱敏；任务列表 / 重连接口收紧为管理员 |
 | 新增「运行时可由平台安装 / 更新」 | 适配器的 `provisioner`（`RuntimeProvisioner`）+ `docs/架构/architecture.md` §4.1 |
 | 新增 `ConfigField` | 无需改前端；但要在 `bootstrap.py` 播种默认值里确认不影响首次启动 |
-| `AgentProfile` 新增字段 | `schemas.py` 读写、`ADDITIVE_COLUMNS` 登记、前端 `types.ts` 与智能体设定页、旧数据兼容 |
+| `AgentProfile` 新增字段 | `schemas.py` 读写、**`api/agents.py` 的 `_to_read` / `create` / `duplicate` 手工构造点透传**（Read 漏字段 + 前端整包 PATCH = 静默清空）、`ADDITIVE_COLUMNS` 登记、前端 `types.ts` 与智能体设定页（两端）、旧数据兼容 |
 | 新增「全局一份 + 多智能体引用」的实体（如凭据） | 独立表 + 引用表（仿 `agent_skills` / `agent_credentials`）、运行时按引用注入、接口只回掩码、设置页与智能体设定页两条入口 |
 | 新增「统一编目 + 智能体分配」的实体（如 MCP 服务器） | 编目表 + 分配表（仿 `skills` / `agent_skills`）、适配器声明扫描与物化钩子、`runtime/` 的编目/分配/物化、接口只回掩码、两端页面 + 智能体设定页两条分配入口 |
 | 新增适配器模块 | `registry` 自动加载（确认 import 无副作用/无网络请求）、`/api/agent-types`、文档表格 |

@@ -54,6 +54,9 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         "avatar_preset": "VARCHAR(32)",
         # 「指定内核账号槽位」是后加的：老行留空 = 跟随内核当前登录的账号。
         "account_id": "VARCHAR(64)",
+        # 「用户偏好 / 核心记忆」是后加的：老行一律按空串补上（= 没有记忆，行为与升级前一致）。
+        "user_preferences": "TEXT NOT NULL DEFAULT ''",
+        "core_memory": "TEXT NOT NULL DEFAULT ''",
     },
     # 「技能市场页地址」这一列是后加的：老行一律按空串补上（来源仍复用已有的 source_kind）。
     # owner_id 是「按用户隔离技能库」后加的：老行留空 = 全平台共享（内核自带 / 宿主机技能）；
@@ -250,6 +253,13 @@ class AgentProfile(SQLModel, table=True):
     #: 备注
     description: str | None = Field(default=None, sa_column=Column(Text))
     system_prompt: str = Field(default="", sa_column=Column(Text, nullable=False))
+    #: 用户偏好：跨对话记住的用户习惯与喜好（手动维护）。运行时由 ``app.persona`` 拼进
+    #: system prompt 的最前方（人格之前），该智能体的所有对话 / 协作工单 / IM 会话都带着它。
+    #: 未来会有程序化写入方（后台提取器 / AI 自写，见方案 §5），UI 与 API 不要假设只能人工修改。
+    user_preferences: str = Field(default="", sa_column=Column(Text, nullable=False))
+    #: 核心记忆：跨对话记住的重要事实（手动维护；后续演进为 AI 自动总结）。与
+    #: ``user_preferences`` 同一块注入，只是语义不同——「记事」与「记用户的习惯」。
+    core_memory: str = Field(default="", sa_column=Column(Text, nullable=False))
     #: 适配器 id（claude-code / codex / antigravity-cli / deepseek-harness / openai-harness / custom-cli …）
     type_id: str = Field(sa_column=Column(String(64), nullable=False, index=True))
     #: 使用的自定义网关；为空（或指向官方链路）表示「官方默认」——平台不接管路由，

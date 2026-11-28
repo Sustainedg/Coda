@@ -7,6 +7,7 @@ import {
   validateCredentials,
 } from '../../components/CredentialEditor'
 import { DynamicForm } from '../../components/DynamicForm'
+import { MemoryFields } from '../../components/MemoryFields'
 import { AgentAccountField } from '../../components/AgentAccountField'
 import { AgentAvatar } from '../../components/AgentAvatar'
 import { AVATAR_PRESET_GROUPS, avatarPresetUrl, randomAvatarPreset } from '../../lib/agentAvatar'
@@ -188,6 +189,9 @@ function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => v
   const [groupName, setGroupName] = useState('')
   const [tagline, setTagline] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
+  // 核心记忆 / 用户偏好：创建时就能写（人格之外的长期注入，见 components/MemoryFields）。
+  const [coreMemory, setCoreMemory] = useState('')
+  const [userPreferences, setUserPreferences] = useState('')
   // emoji 头像已下线：新智能体直接领一张随机头像包图片。
   const [avatarPreset] = useState(() => randomAvatarPreset())
   const [gatewayId, setGatewayId] = useState('')
@@ -228,6 +232,8 @@ function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => v
         tagline: tagline.trim() || null,
         description: null,
         system_prompt: systemPrompt,
+        user_preferences: userPreferences,
+        core_memory: coreMemory,
         gateway_id: gatewayId || null,
         account_id: gatewayId ? null : accountId || null,
         model: model.trim() || null,
@@ -361,6 +367,14 @@ function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => v
         />
       </div>
 
+      <MemoryFields
+        coreMemory={coreMemory}
+        userPreferences={userPreferences}
+        onCoreMemoryChange={setCoreMemory}
+        onUserPreferencesChange={setUserPreferences}
+        flat
+      />
+
       {selected && (
         <div className="stack">
           <div className="card-section-title">适配器设置</div>
@@ -413,6 +427,9 @@ function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () 
   const [tagline, setTagline] = useState(agent.tagline ?? '')
   const [description, setDescription] = useState(agent.description ?? '')
   const [systemPrompt, setSystemPrompt] = useState(agent.system_prompt ?? '')
+  // 记忆两字段从 AgentProfileRead 初始化：后端读取接口必须回传（漏了会被整包 PATCH 清空）。
+  const [coreMemory, setCoreMemory] = useState(agent.core_memory ?? '')
+  const [userPreferences, setUserPreferences] = useState(agent.user_preferences ?? '')
   const [gatewayId, setGatewayId] = useState(
     agent.gateway_kind !== 'official' ? agent.gateway_id ?? '' : '',
   )
@@ -484,6 +501,9 @@ function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () 
         tagline: tagline.trim() || null,
         description: description.trim() || null,
         system_prompt: systemPrompt,
+        // 记忆是整包 PATCH 的一部分：不带上就会把后端已有的记忆清成空串。
+        user_preferences: userPreferences,
+        core_memory: coreMemory,
         gateway_id: gatewayId || null,
         account_id: gatewayId ? null : accountId || null,
         model: model.trim() || null,
@@ -670,6 +690,14 @@ function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () 
           placeholder="描述这个智能体的人格、工作方式与输出要求"
         />
       </div>
+
+      <MemoryFields
+        coreMemory={coreMemory}
+        userPreferences={userPreferences}
+        onCoreMemoryChange={setCoreMemory}
+        onUserPreferencesChange={setUserPreferences}
+        flat
+      />
 
       <div className="field">
         <label className="field-label">备注</label>

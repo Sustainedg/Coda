@@ -6,6 +6,7 @@ import { CredentialVault } from '../components/CredentialVault'
 import { ExternalApiPanel } from '../components/ExternalApiPanel'
 import { GatewayManager } from '../components/GatewayManager'
 import { KernelManager } from '../components/KernelManager'
+import { MemorySettingsPanel } from '../components/MemorySettingsPanel'
 import { ProxySettings } from '../components/ProxySettings'
 import { TitleSettingsSection } from '../components/TitleSettings'
 import { TraceSettingsSection } from '../components/TraceSettingsSection'
@@ -33,6 +34,7 @@ const ALL_TABS = [
   { id: 'gateways', label: '网关' },
   { id: 'external', label: '外部 API' },
   { id: 'credentials', label: '凭据' },
+  { id: 'memory', label: '记忆系统' },
   { id: 'network', label: '网络' },
   { id: 'kernels', label: '内核管理' },
   { id: 'about', label: '关于' },
@@ -97,8 +99,8 @@ export function SettingsPage() {
         <div>
           <h1 className="page-title">设置</h1>
           <p className="page-desc">
-            按类型分页：外观 · 账号{isAdmin ? ' · 用户' : ''} · 对话 · 网关 · 外部 API · 凭据 · 网络 · 内核管理 · 关于；
-            IM 收在每个智能体设定页里。
+            按类型分页：外观 · 账号{isAdmin ? ' · 用户' : ''} · 对话 · 网关 · 外部 API · 凭据 · 记忆系统 · 网络 ·
+            内核管理 · 关于；IM 收在每个智能体设定页里。
           </p>
         </div>
       </header>
@@ -174,6 +176,18 @@ export function SettingsPage() {
         {tab === 'external' && <ExternalApiPanel />}
 
         {tab === 'credentials' && <CredentialVault />}
+
+        {/* 记忆系统：Basic Memory 的平台级配置（embedding 提供商 / 敏感参数 / 存储状态），
+            外壳模式不改 basic-memory 源码 —— 仅管理员，与网关 / 凭据同级的平台基础设施。 */}
+        {tab === 'memory' &&
+          (isAdmin ? (
+            <MemorySettingsPanel />
+          ) : (
+            <section className="card">
+              <div className="card-title">记忆系统由管理员配置</div>
+              <p className="dim small">这一项管理全平台共享的记忆库（Basic Memory），只有管理员能修改。</p>
+            </section>
+          ))}
 
         {tab === 'network' &&
           (isAdmin ? (

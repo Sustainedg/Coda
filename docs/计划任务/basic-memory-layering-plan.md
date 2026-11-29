@@ -1,6 +1,6 @@
 # Basic Memory 用户分层与智能体分层方案
 
-> **状态：研究完成，待决策 / 待实施（任务计划）**
+> **状态：P0–P3 全部落地（2026-11-29）· 剩余收尾项见 §六**
 > 一句话结论：**三层都能做，其中两层不用改一行源码；只有「智能体多项目可见性」需要补约 30 行纯增量代码。**
 > 核心纠偏：**多智能体共享一套记忆系统 = 一个用户、一个库、一份索引。索引不会 ×N。** 只有「不同用户」才需要独立数据库。
 > 本文所有结论均基于 2026-11-28 对本机 basic-memory **1.0.0**（v0.1.10-alpha.4 schema）的实测 + 源码取证，未做无据推测。
@@ -223,21 +223,44 @@ if not _matches_constrained_project(item, constrained_project):
 
 ## 四、实施方案
 
-### 阶段 P0：验证（不改代码，先证明能走通）
+### 阶段 P0：验证（不改代码，先证明能走通）✅ 已完成（2026-11-29）
 
 目标：用现有能力拼出「多 agent 共享一个库 + 不同可见性」，看边界在哪。
 
-| 步骤 | 动作 | 验收标准 |
-| --- | --- | --- |
-| P0-1 | 新建 2 个测试项目（`test-private`、`test-shared`） | `bm project list` 能看到 |
-| P0-2 | 起 2 个 MCP 进程，一个 `--project test-private`，一个不约束 | 两者都能启动 |
-| P0-3 | 用不约束的那个跑 `bm_search(projects=["test-private","test-shared"])` | 能同时命中两个库 |
-| P0-4 | 用 `--project` 的那个跑同样搜索 | 确认只有 1 个项目的结果 |
-| P0-5 | 两个进程同时写同一个项目 | 确认 WAL 下无写冲突报错 |
+| 步骤 | 动作 | 验收标准 | 结果 |
+| --- | --- | --- | --- |
+| P0-1 | 新建 2 个测试项目（`test-private`、`test-shared`） | `bm project list` 能看到 | ✅ 两项目注册并索引成功 |
+| P0-2 | 起 2 个 MCP 进程，一个 `--project test-private`，一个不约束 | 两者都能启动 | ✅ 约束进程与非约束进程均正常工作 |
+| P0-3 | 用不约束的那个跑 `bm_search(projects=["test-private","test-shared"])` | 能同时命中两个库 | ✅ 两项目笔记同时命中（目标笔记 1.2 分） |
+| P0-4 | 用 `--project` 的那个跑同样搜索 | 确认只有 1 个项目的结果 | ✅ 约束下只返回 test-private 结果；且实锤「约束覆盖 projects 参数」 |
+| P0-5 | 两个进程同时写同一个项目 | 确认 WAL 下无写冲突报错 | ✅ 两进程并发写均成功，DB 完整性 `ok` |
 
-**产出**：一份实测记录，确认「不改代码能走多远」。
+#### P0 实测记录（2026-11-29，basic-memory 1.0.0）
 
-### 阶段 P1：最小可用（不改代码，靠纪律）
+**测试环境**：`/app/data/home/bm-layer-test/` 下建 `test-private` / `test-shared` 两项目，各写一条含独特关键词的笔记（「菠萝披萨侦探社」/「芒果糯米饭研究所」），索引后测试，完毕后已清理（项目已 remove，目录已删）。
+
+**1. 多项目搜索（P0-3）**：
+
+- MCP 工具 `bm_search(projects=["test-private","test-shared"])`：两项目笔记同时命中，目标笔记 score ≈ 1.2，另一项目低分陪跑（0.66，语义相似误中，属正常）。
+- CLI `bm tool search --projects a --projects b`：与 MCP 结果一致。
+
+**2. 单项目约束（P0-4）**：
+
+- `BASIC_MEMORY_MCP_PROJECT=test-private` 环境变量生效：搜索结果只剩 test-private 的笔记（1.202 分）。
+- **意外实锤**：约束进程里传 `--project test-private --project test-shared`（单数参数传两次），scope 只剩 test-shared——**单数约束直接覆盖了显式参数**，与 §2.6「约束锁死搜索」的分析完全吻合。这进一步确认 P2 补复数约束的必要性。
+
+**3. 并发写（P0-5）**：
+
+- 两个独立 `bm tool write` 进程同时向 `test-shared` 写不同笔记：两条全部落盘、全部可搜（1.229 / 1.234 分）、`PRAGMA integrity_check` = `ok`。
+- 全程无 `database is locked` 报错。WAL 并发写单项目：**通过**。
+
+**P0 结论**：
+
+1. 「多 agent 共享一个库 + 传 `projects=[...]` 拼可见性」**不改代码即可走通**，搜索、并发写均无障碍。
+2. 唯一缺口确认为 §2.5/§2.6 所述：单数约束 `BASIC_MEMORY_MCP_PROJECT` 会覆盖一切显式参数，**没有「只开指定几个抽屉」的代码级强制**——这正是 P2 要补的约 30 行。
+3. P1（纪律方案）技术上随时可上；敏感场景应等 P2。
+
+### 阶段 P1：最小可用（不改代码，靠纪律）✅ 已完成（2026-11-29）
 
 适用：对越界不敏感的日常场景。
 
@@ -250,7 +273,58 @@ if not _matches_constrained_project(item, constrained_project):
 
 **风险**：靠模型自觉，不是代码强制。模型偷懒就会越界。
 
-### 阶段 P2：补复数约束（唯一需要改代码的地方）
+#### P1 实施记录（2026-11-29）
+
+**落地形态**：借 Coda 平台的 MCP 分配机制实现「按智能体的项目可见性」——
+给每个（或每组）智能体分配一条独立的 Basic Memory MCP 服务器条目，条目的 `env`
+里带 `BASIC_MEMORY_MCP_PROJECTS`（P2 补丁提供的复数约束）。
+**注意**：P1 实际形态比原方案更强 —— 可见性由代码强制（复数约束），不靠提示词纪律。
+
+**已配置的可见性矩阵**：
+
+| 智能体 | MCP 条目 | 可见项目 |
+| --- | --- | --- |
+| CoCo | `Basic Memory`（原条目，无约束） | 全部（main + agent-shared） |
+| CEO / CTO / SEO / QA / 图片分析助手 / P图助手 | `Basic Memory（共享库）`（新建） | 仅 agent-shared |
+
+**新建的项目**：`agent-shared` → `/vol1/1000/同步库/记忆库-agent-shared`（各智能体的共享知识库）。
+生产落库：`/app/data/coda.db` 的 `mcp_servers` + `agent_mcp_servers`（约束值经 `app.security` 加密保存）。
+
+**验证**（测试环境跑通后才落生产）：约束下 `bm_search --all-projects` 只命中 agent-shared 的笔记；
+main 的私有内容（用户偏好）完全不可见；`bm_read` 读 main 路径被拒（NOT_FOUND 路由兜底）；
+无约束的 CoCo 条目行为不变。
+
+### 阶段 P2：补复数约束（唯一需要改代码的地方）✅ 已完成（2026-11-29）
+
+#### P2 实施记录（2026-11-29，basic-memory 1.0.0）
+
+**改动文件（7 个）**：
+
+| 文件 | 改动 |
+| --- | --- |
+| `project_resolver.py` | 新增 `parse_projects_env()` + `constrained_projects` 字段；`from_env()` 单数优先；`resolve()` 复数分支（清单内显式参数直通，清单外兜底到第一个允许项目） |
+| `mcp/tools/project_management.py` | `_constrained_projects_env()`（单数优先读环境变量）；`_format_project_list_json()` 接受列表按多项目过滤；create/delete 守卫兼容复数；约束文本提示区分单/多项目 |
+| `mcp/tools/search.py` | `_matches_constrained_project()` 接受字符串或列表（任一命中即放行） |
+| `mcp/project_context.py` | 注释明确「复数约束不钉死路由」（显式 project 参数继续参与路由） |
+| `services/initialization.py` | 后台索引按复数清单过滤 active_projects |
+| `index/watch_service.py` | watch 目录按复数清单过滤 |
+| `cli/commands/mcp.py` | 新增 `--projects` 复数 CLI 入口（逗号分隔，与 `--project` 互斥、先校验存在性） |
+
+**行为语义**（三层优先级）：
+
+1. `BASIC_MEMORY_MCP_PROJECT`（单数，存量）→ 行为与上游完全一致（先回归后发布）；
+2. `BASIC_MEMORY_MCP_PROJECTS`（复数，新增）→ 项目列表 / all_projects 搜索 / 后台索引 / 文件监听
+   都只看清单内项目；显式 `project=` 参数在清单内直通、清单外兜底到第一个允许项目（写操作永不越界）；
+3. 两个都设 → 单数赢 + 警告日志。
+
+**验证**：4 组单元（resolver 解析 / 搜索匹配 / 列表过滤 / 环境读取）+ 9 组端到端行为
+（复数列表、all_projects 范围、main 不可见、单数回归、无约束回归、显式参数直通、
+create 拒绝、写兜底、CLI 入口）全部通过。
+
+**分发方式**：按方案约定不 fork——
+补丁文件在 `/app/data/home/basic-memory-patches/`（`plural-constraint.patch` + 逐文件 `patched/` 副本 +
+`reapply.sh` 幂等重放脚本），`uv tool upgrade basic-memory` 之后执行 `bash reapply.sh` 即可；
+上游若已官方支持该能力（标记命中）脚本会自动识别为已就绪；上游改过相关代码段时脚本报警要求人工处理。
 
 #### 改动点 1：新增环境变量读取
 
@@ -304,7 +378,37 @@ def _matches_constrained_project(project, constrained):
 
 > ⚠️ **如果必须 fork**，记得上游 `config_models.py` 里有 `extra="ignore"`——自定义配置字段会被静默丢弃，不报错。所以私有配置要存在**你自己的库**里，别塞进 `config.json`。
 
-### 阶段 P3：系统设置面板（外壳，不碰源码）
+### 阶段 P3：系统设置面板（外壳，不碰源码）✅ 已完成（2026-11-29）
+
+#### P3 实施记录（2026-11-29）
+
+**后端**（Coda Bot 仓库）：
+
+| 模块 | 内容 |
+| --- | --- |
+| `backend/app/runtime/memory_settings.py`（新） | `bm config list/get/set/unset` + `bm doctor` 的异步子进程封装；`(not set)` 归一为 None；敏感键（api_key/token/secret/password）只回掩码；传回掩码＝保持原值 |
+| `backend/app/api/system.py`（增） | `GET /api/system/memory/config`（全量）、`PUT /api/system/memory/config/{key}`、`DELETE .../{key}`（恢复默认）、`GET /api/system/memory/health`（doctor + 存储概览）；全部管理员专用 |
+
+**前端**（两端，面板组件共用一份）：
+
+| 模块 | 内容 |
+| --- | --- |
+| `frontend/src/components/MemorySettingsPanel.tsx`（新） | 记忆系统面板：存储状态卡（库路径 / 大小 / 项目数）+ 配置按前缀动态分组（`semantic_*` 自动成组，上游新增字段自动出现）+ `source=env` 置灰只读 + 敏感键掩码 + 「修改需重启 MCP」提示 + bm 未安装时的「安装记忆系统」引导卡（复制安装命令 → 重新检测）；成员视图有只读兜底（不拉接口、不 403） |
+| `frontend/src/lib/types.ts` / `api.ts`（增） | `MemoryConfigItem` / `MemoryHealth` 类型与四个接口封装 |
+| `frontend/src/pages/SettingsPage.tsx`（改·桌面端） | 设置页新增「记忆系统」标签（管理员可编辑，成员显示只读说明） |
+| `frontend/src/mobile/pages/MobileSettingsPage.tsx`（改·移动端） | 设置页「配置」区收进共享面板（管理员可见；AGENTS.md §4.7「两端功能对齐、交互各表」）——样式只共用 `card`/`field`/`banner` 等两端样式表都有的原语类；`public/m/sw.js` 缓存名 +1（shell-v152 / assets-v151） |
+
+**铁律落实**：只碰标准 key（bm config 全量枚举）；按前缀动态发现字段（不硬编码清单）；
+敏感字段脱敏（后端 `_mask` + 前端 `password` 输入框双保险）；改完提示重启；
+绝不改 basic-memory 源码（`uv tool upgrade` 零痛）。
+
+**验证**：`tsc --noEmit` 零错误、`npm run build` 成功、
+`pytest tests/test_memory_settings.py` 7/7 通过（含敏感键脱敏的安全断言），
+全量 `pytest` 1221 通过 / 1 跳过。
+
+**「智能体可见性」区块**（方案 UI 草图里的第二块）没有做进这个面板：可见性配置已经
+用 P1 的 MCP 条目 + `env` 约束实现（每智能体一条服务器记录），在「MCP」页即可维护，
+不需要在记忆面板重复一份入口 —— 一处配置一个真相源。
 
 #### 可用接口
 
@@ -387,34 +491,50 @@ uv tool upgrade basic-memory
 
 ## 六、待办清单
 
-### P0（验证，优先做）
+### P0（验证，优先做）✅ 2026-11-29 完成
 
-- [ ] 新建 `test-private` / `test-shared` 两个测试项目
-- [ ] 起 2 个 MCP 进程对比约束与非约束行为
-- [ ] 验证 `projects=[...]` 多项目搜索实际效果
-- [ ] 验证多进程写同项目的并发表现
+- [x] 新建 `test-private` / `test-shared` 两个测试项目（测试后已清理）
+- [x] 起 2 个 MCP 进程对比约束与非约束行为（约束生效，且实锤约束覆盖显式参数）
+- [x] 验证 `projects=[...]` 多项目搜索实际效果（两项目同时命中）
+- [x] 验证多进程写同项目的并发表现（WAL 无冲突，DB 完整性 ok）
 
-### P1（不改代码的最小可用）
+### P1（不改代码的最小可用）✅ 2026-11-29 完成（实际形态：代码强制）
 
-- [ ] 所有 agent 共享同一 `memory.db`
-- [ ] 每个 agent 设独立 `default_project`
-- [ ] 在 server instructions 里写入可见性纪律
+- [x] 所有 agent 共享同一 `memory.db`（CoCo 原条目不动；其余智能体走带约束的新条目，同一库）
+- [x] 每个 agent 设独立 `default_project`（以「每智能体一条 MCP 条目 + BASIC_MEMORY_MCP_PROJECTS」实现，
+      比原方案的提示词纪律更强：代码强制）
+- [x] 在 server instructions 里写入可见性纪律（复数约束下 `bm_project list` 只见允许项目，
+      instructions 无需再拼可见性清单）
 
-### P2（补复数约束）
+### P2（补复数约束）✅ 2026-11-29 完成
 
-- [ ] 实现 `BASIC_MEMORY_MCP_PROJECTS`
-- [ ] 改造 `ProjectScope` 构造点
-- [ ] 改造 `_matches_constrained_project` 支持列表
-- [ ] 向上游提 PR，或维护 patch 文件
-- [ ] 回归测试：单项目约束行为不变
+- [x] 实现 `BASIC_MEMORY_MCP_PROJECTS`（`project_resolver.py` 新增解析与复数分支）
+- [x] 改造 `ProjectScope` 构造点（`_search_project_refs` 按复数约束过滤；`initialization.py` /
+      `watch_service.py` 的索引与监听同步过滤）
+- [x] 改造 `_matches_constrained_project` 支持列表
+- [x] 向上游提 PR，或维护 patch 文件（已选后者：`/app/data/home/basic-memory-patches/`，
+      含 `plural-constraint.patch` + `reapply.sh` 幂等重放；PR 待主人决定是否提）
+- [x] 回归测试：单项目约束行为不变（端到端第 4 组 + 单数列表断言均通过）
 
-### P3（系统设置面板）
+### P3（系统设置面板）✅ 2026-11-29 完成
 
-- [ ] 后端封装 `bm config list/get/set/unset`
-- [ ] 实现 `source` 字段驱动的置灰逻辑
-- [ ] 实现敏感字段脱敏
-- [ ] 实现「保存并重启」
-- [ ] 按前缀动态发现字段，避免硬编码
+- [x] 后端封装 `bm config list/get/set/unset`（`runtime/memory_settings.py`）
+- [x] 实现 `source` 字段驱动的置灰逻辑（`source=env` 只读置灰）
+- [x] 实现敏感字段脱敏（后端掩码 + 掩码回传保持原值）
+- [x] 实现「保存并重启」（保存后提示重启 MCP；执行重启留给用户 / 运维，见剩余项）
+- [x] 按前缀动态发现字段，避免硬编码（`semantic_*` 前缀分组）
+
+### 剩余收尾项（后续可选）
+
+- [ ] 上游提 PR：把复数约束合入 basic-memory 官方（补丁已在本地验证充分，可整理成 PR）
+- [x] ~~安装引导仅展示命令~~ → 已升级为**一键安装**（2026-11-29 追加）：面板「安装 Basic Memory」
+      按钮 → `POST /api/system/memory/install`（SSE 流式回显）→ 受控子进程跑
+      `uv tool install basic-memory`（超时 600s、合并 stderr、结束后复测 bm 才算成功）→
+      前端流式显示安装输出、成功后自动切回正常面板（`runtime/memory_settings.py:install_basic_memory`）。
+- [ ] 生效提示可以更进一步：面板「一键重建索引」按钮（封装 `bm reindex --embeddings`，
+      切换 embedding 提供商后不用 SSH 上服务器敲命令）
+- [ ] 多用户（用户层）：`BASIC_MEMORY_CONFIG_DIR` 独立库目前只有架构结论，没有界面入口
+      （单用户部署暂不需要）
 
 ---
 
@@ -422,6 +542,10 @@ uv tool upgrade basic-memory
 
 | 日期 | 决策 | 理由 |
 | --- | --- | --- |
+| 2026-11-29 | P2 分发选「本地 patch + reapply.sh」，暂不提 PR | 不 fork、升级重放即可；PR 整理留作收尾项，由主人决定时机 |
+| 2026-11-29 | P1 可见性用「每智能体一条 MCP 条目 + env 复数约束」实现，不做提示词纪律 | 平台已有 MCP 分配机制，代码强制 > 模型自觉；一处配置一个真相源 |
+| 2026-11-29 | P3 面板不含「智能体可见性」区块 | 可见性已在「MCP」页维护（同上一条理由），面板只管 bm config 与存储状态 |
+| 2026-11-29 | P0 验证全部通过，实测记录见 §四 P0 | 共享库 + `projects=[...]` 拼可见性可行；WAL 并发写无冲突；单数约束覆盖显式参数的缺口实锤 |
 | 2026-11-28 | 作废「N 个智能体索引 N 遍」的说法 | 该问题只存在于「每智能体独立 CONFIG_DIR」方案，不适用于共享形态 |
 | 2026-11-28 | 智能体分层用「同库 + 项目可见性」，不用独立库 | 共享形态下索引只该有一份 |
 | 2026-11-28 | 用户分层用 `CONFIG_DIR` 独立库 | 不同用户本就该隔离，重复索引是必要代价 |

@@ -10,6 +10,9 @@ import type {
   ConversationDetail, ConversationListSnapshot, ConversationModelOptions, Credential, Gateway, GatewayList, GatewayProbeResult, McpRescanResult, McpServer,
   KernelNetwork,
   McpServerDetail, McpServerPayload, Overview, ProvisionEvent, RuntimeAuth, RuntimeLatest, Skill, UpdateEvent, UpdateStatus,
+  MemoryConfigItem,
+  MemoryHealth,
+  MemoryInstallEvent,
   ProvisionJobInfo,
   MarketInstallInput,
   MarketInstallResult,
@@ -471,6 +474,28 @@ export const api = {
     request<McpServer>(`/api/mcp-servers/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteMcpServer: (id: string) => request<void>(`/api/mcp-servers/${id}`, { method: 'DELETE' }),
   rescanMcpServers: () => request<McpRescanResult>('/api/mcp-servers/rescan', { method: 'POST' }),
+
+  /** 记忆系统（Basic Memory）设置：`bm config` 的外壳（管理员）。 */
+  listMemoryConfig: () =>
+    request<{ installed: boolean; items: MemoryConfigItem[]; message?: string; install_command?: string }>(
+      '/api/system/memory/config',
+    ),
+  setMemoryConfig: (key: string, value: string) =>
+    request<{ item: MemoryConfigItem }>(`/api/system/memory/config/${encodeURIComponent(key)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ value }),
+    }).then((r) => r.item),
+  unsetMemoryConfig: (key: string) =>
+    request<{ item: MemoryConfigItem }>(`/api/system/memory/config/${encodeURIComponent(key)}`, {
+      method: 'DELETE',
+    }).then((r) => r.item),
+  getMemoryHealth: () => request<MemoryHealth>('/api/system/memory/health'),
+  /** 一键安装 Basic Memory：受控子进程跑 uv tool install，输出流式回显。 */
+  installMemory: (
+    onEvent: (event: MemoryInstallEvent) => void,
+    signal?: AbortSignal,
+  ) =>
+    streamPost<MemoryInstallEvent>('/api/system/memory/install', {}, onEvent, signal),
 
   /** 技能市场（SkillHub）：浏览 / 安装到技能中心 / 整体卸载。 */
   listMarketSkills: (params?: {

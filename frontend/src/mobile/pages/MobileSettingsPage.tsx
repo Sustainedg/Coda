@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../../components/AuthGate'
 import { THEME_OPTIONS, useThemeMode } from '../../lib/theme'
+import { MemorySettingsPanel } from '../../components/MemorySettingsPanel'
 import { MobileTopBar } from '../components/MobileTopBar'
 import { ProxySettings } from '../../components/ProxySettings'
 import { UserAvatar } from '../../components/UserAvatar'
@@ -144,6 +145,10 @@ export function MobileSettingsPage({ version }: { version: string }) {
           <TitleSettingsSection />
 
           <ProxySettings />
+
+          {/* 记忆系统（Basic Memory）是平台级配置：只有管理员能改，成员不显示这个入口
+              （面板内部也有同样的兜底，双保险防 403）。 */}
+          {user?.role === 'admin' && <MemorySettingsPanel />}
 
           <div className="stack" style={{ gap: 8 }}>
             <div className="card-section-title">更多</div>

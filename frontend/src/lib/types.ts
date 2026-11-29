@@ -530,6 +530,40 @@ export interface McpRescanResult {
   total: number
 }
 
+/** 记忆系统（Basic Memory）的一条配置（`bm config list` 的外壳视图）。 */
+export interface MemoryConfigItem {
+  key: string
+  /** 敏感键只回掩码；null＝未设置 */
+  value: string | null
+  /** file＝可编辑；env＝由环境变量控制（只读）；default＝未设置 */
+  source: string
+}
+
+/** 记忆系统健康检查 + 存储概览。bm 未安装时只回 installed/message/install_command。 */
+export interface MemoryHealth {
+  installed: boolean
+  doctor?: string
+  database_path?: string | null
+  database_size?: number
+  project_count?: number | null
+  /** 未安装时的说明与安装命令 */
+  message?: string
+  install_command?: string
+}
+
+/** 一键安装 Basic Memory 的流式事件（output=安装输出一行，finished=收尾成败）。 */
+export interface MemoryInstallEvent {
+  type: 'output' | 'finished'
+  /** output 事件的输出行 */
+  text?: string
+  /** 输出行的级别：error 时界面标红 */
+  level?: string
+  /** finished 事件：是否成功 */
+  ok?: boolean
+  /** finished 事件的失败原因 */
+  error?: string
+}
+
 /** MCP 服务器的「新建 / 编辑」载荷（与后端 McpServerCreate/Update 字段一致）。 */
 export interface McpServerPayload {
   name: string

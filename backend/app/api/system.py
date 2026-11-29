@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from typing import Any
+
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 
 from pydantic import BaseModel
 from sqlmodel import select
@@ -15,10 +19,12 @@ from ..models import AgentProfile, Conversation, PlatformSetting, User
 from ..persona import compose_system_prompt
 from ..runtime import availability as availability_service
 from ..runtime import context as context_service
+from ..runtime import memory_settings as memory_service
 from ..runtime import registry
 from ..runtime import titles
 from ..runtime.service import pick_default_profile
 from ..settings import get_settings
+from ..transport.sse import sse_stream
 from .auth import current_user, owner_id_for, require_admin, require_owned_strict
 
 router = APIRouter(tags=["system"])
@@ -225,6 +231,115 @@ async def set_context_settings(
 @router.get("/health")
 async def health() -> dict:
     return {"status": "ok", "version": __version__}
+
+
+# --- 记忆系统（Basic Memory）设置 ----------------------------------------------
+
+
+class MemoryConfigSetBody(BaseModel):
+    """写入一条记忆系统配置；值经 bm 的 Pydantic 校验，非法值直接拒绝。"""
+
+    value: str
+
+
+def _not_installed_response() -> dict:
+    """bm 未安装时的统一响应：不是错误，而是「待安装」状态（前端展示安装引导）。"""
+    return {
+        "installed": False,
+        "message": "记忆系统（Basic Memory）尚未安装",
+        "install_command": "uv tool install basic-memory",
+        "items": [],
+    }
+
+
+@router.get("/system/memory/config")
+async def get_memory_config(
+    admin: Annotated[User, Depends(require_admin)] = None,
+) -> dict:
+    """列出记忆系统的全部配置（`bm config list` 的外壳）。
+
+    敏感键（api_key 等）只回掩码；`source` 标记值来自文件还是环境变量
+    （env 来源只读，界面要置灰）。bm 未安装时返回 ``installed: false``，
+    由界面展示安装引导而不是报错。仅管理员。
+    """
+    try:
+        items = await memory_service.list_config()
+    except memory_service.MemoryNotInstalledError:
+        return _not_installed_response()
+    except memory_service.MemorySettingsError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    return {"installed": True, "items": memory_service.items_view(items)}
+
+
+@router.put("/system/memory/config/{key}")
+async def set_memory_config(
+    key: str,
+    payload: MemoryConfigSetBody,
+    admin: Annotated[User, Depends(require_admin)] = None,
+) -> dict:
+    """写入一条记忆系统配置（敏感键传掩码字符串＝保持原值）。仅管理员。"""
+    try:
+        item = await memory_service.set_config(key, payload.value)
+    except memory_service.MemoryNotInstalledError:
+        raise HTTPException(status_code=503, detail="记忆系统尚未安装，请先安装 Basic Memory") from None
+    except memory_service.MemorySettingsError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return {"item": {"key": item.key, "value": item.value, "source": item.source}}
+
+
+@router.delete("/system/memory/config/{key}")
+async def unset_memory_config(
+    key: str,
+    admin: Annotated[User, Depends(require_admin)] = None,
+) -> dict:
+    """恢复一条记忆系统配置为默认值。仅管理员。"""
+    try:
+        item = await memory_service.unset_config(key)
+    except memory_service.MemoryNotInstalledError:
+        raise HTTPException(status_code=503, detail="记忆系统尚未安装，请先安装 Basic Memory") from None
+    except memory_service.MemorySettingsError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    return {"item": {"key": item.key, "value": item.value, "source": item.source}}
+
+
+@router.get("/system/memory/health")
+async def get_memory_health(
+    admin: Annotated[User, Depends(require_admin)] = None,
+) -> dict:
+    """记忆系统健康检查 + 存储概览（`bm doctor` 的外壳）。
+
+    bm 未安装时返回 ``installed: false`` + 安装命令，界面展示安装引导。仅管理员。
+    """
+    try:
+        check = await memory_service.doctor()
+        stats = await memory_service.storage_stats()
+    except memory_service.MemoryNotInstalledError:
+        return _not_installed_response()
+    except memory_service.MemorySettingsError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    return {"installed": True, "doctor": check["output"], **stats}
+
+
+async def _install_events() -> AsyncIterator[dict[str, Any]]:
+    """把安装输出流包装成事件源（供 SSE；事件形如内核管理的 output 事件）。"""
+    try:
+        async for line in memory_service.install_basic_memory():
+            yield {"type": "output", "text": line}
+        yield {"type": "finished", "ok": True}
+    except memory_service.MemorySettingsError as exc:
+        yield {"type": "output", "text": str(exc), "level": "error"}
+        yield {"type": "finished", "ok": False, "error": str(exc)}
+
+
+@router.post("/system/memory/install", dependencies=[Depends(require_admin)])
+async def install_memory() -> StreamingResponse:
+    """一键安装 Basic Memory：受控子进程跑 `uv tool install basic-memory`，
+    安装输出以 SSE 流式回显，结束后自动复测 bm 是否可用。仅管理员。"""
+    return StreamingResponse(
+        sse_stream(_install_events()),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+    )
 
 @router.get("/system/overview")
 async def overview(

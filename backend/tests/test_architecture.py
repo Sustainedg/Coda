@@ -171,7 +171,7 @@ def test_event_protocol_matches_the_documented_contract():
     actual = {member.value for member in EventType}
     assert actual == DOCUMENTED_EVENTS, (
         "事件协议发生变化：请在 events.py、runtime/service.consume_run、"
-        "前端 applyEvent + types.ts、docs/架构/architecture.md 四处同步（AGENTS.md 铁律 5）。"
+        "前端 applyAgentEvent + types.ts、docs/架构/architecture.md 四处同步（AGENTS.md 铁律 5）。"
     )
 
 

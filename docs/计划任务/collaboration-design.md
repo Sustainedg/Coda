@@ -118,7 +118,7 @@ api.py ──▶ engine.py ──▶ store.py ──▶ tables.py
 | 智能体 | 直接外键引用 `agent_profiles`（自带 `gateway_id`），不复制、不派生 |
 | 技能 | 智能体的技能分配（`agent_skills`）→ `runtime.skills.prepare_skill_home()`（§2.4 第 4 条） |
 | 前端渲染 | `ConversationThread`（内部 `MessageView`）/ `MarkdownView` / `DynamicForm` / `Modal` |
-| 前端流式 | `lib/api.ts:streamPost()` + 从 `ChatPage` 提取出的 `applyEvent` 归约器（§7.4） |
+| 前端流式 | `lib/api.ts:streamPost()` + 从 `ChatPage` 提取出的 `applyAgentEvent` 归约器（§7.4） |
 | SSE 传输 | `transport/sse.py:sse_stream()`（M0 已下沉为通用设施，`api/` 与 `collab/` 共用） |
 
 | 隔离（不碰） | 原因 |
@@ -147,7 +147,7 @@ api.py ──▶ engine.py ──▶ store.py ──▶ tables.py
 | 7 | `frontend/src/App.tsx` | `NAV` 加 1 项 + `Routes` 加 4 条 | ✅ M2 |
 | 8 | `frontend/src/lib/api.ts`、`lib/types.ts` | 追加协作类型与接口（不改现有导出；`streamPost` 加一个泛型参数） | ✅ M2 |
 | 9 | `frontend/src/index.css` | 追加协作样式（按 AGENTS.md §4.7，不新增 `collab.css`） | ✅ M2 |
-| 10 | `frontend/src/pages/ChatPage.tsx` | 把 `applyEvent` 提到 `lib/agentStream.ts` 复用（协作页也要用它，所以提前到 M2 做） | ✅ M2 |
+| 10 | `frontend/src/pages/ChatPage.tsx` | 把 `applyAgentEvent` 提到 `lib/agentStream.ts` 复用（协作页也要用它，所以提前到 M2 做） | ✅ M2 |
 | 11 | `frontend/src/components/MessageView.tsx` | 加可选 `label` 属性（时间线上显示岗位名，默认仍是「智能体」） | ✅ M2 |
 | 11 | `docs/架构/architecture.md` | §7 扩展点表加一行指向本文档 | ✅ M0 |
 | 12 | `backend/app/collab/schemas.py` `store.py` `execution.py` `prompt.py` | 新建协作任务（run）时可指定工作路径：留空 → 团队默认 → 自动分配；所有岗位统一 cwd，`workspace_scope` 只约束读写权限与越权审计 | ✅ |
@@ -485,7 +485,7 @@ engine.consume_turn(prepared)            # 波次推进直到挂起/完成（默
 | `collab.notice` | `text, level, question?, options?` | 预算、审计、解析失败等提示；`level=ask` 时带决策卡数据 |
 
 > 注意用词：这两个协议"层次不同"是刻意的 —— 铁律 5 约束的是**适配器协议**，
-> 协作信封属于协作域自有传输协议，因此不需要改 `consume_run` / `applyEvent` / `architecture.md` 的事件表。
+> 协作信封属于协作域自有传输协议，因此不需要改 `consume_run` / `applyAgentEvent` / `architecture.md` 的事件表。
 
 ### 5.3 取消 / 超时 / 异常（铁律 10 / 11）
 
@@ -680,7 +680,7 @@ UI 提供「继续」按钮（从就绪队列重新推进）。不删数据、�
 
 ### 7.4 复用与新增（避免两份流式归约器）
 
-- `frontend/src/lib/agentStream.ts`（**已新增**）：把 `ChatPage.applyEvent` 的纯归约逻辑搬出来（行为不变），
+- `frontend/src/lib/agentStream.ts`（**已新增**）：把 `ChatPage.applyAgentEvent` 的纯归约逻辑搬出来（行为不变），
   `ChatPage` 改为 import；协作页对 `collab.step.event` 解包后复用同一个归约器 —— 时间线渲染与对话页一字不差。
 - `frontend/src/lib/collabStream.ts`（**已新增**）：协作信封事件的归约（进行中的步骤 + 工单 + 运行状态 + 提示）。
 - 类型放 `lib/types.ts`、接口放 `lib/api.ts`（`streamPost` 加一个泛型参数以复用同一份 SSE 读取逻辑）。

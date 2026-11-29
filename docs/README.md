@@ -35,6 +35,7 @@
 | [`collab-guide.html`](功能文档/collab-guide.html) | 协作机制图文版（浏览器直接打开） |
 | [`codebuddy-cli.md`](功能文档/codebuddy-cli.md) | CodeBuddy CLI 接入说明 |
 | [`doubao-cli.md`](功能文档/doubao-cli.md) | 豆包 CLI 接入说明 |
+| [`记忆系统.md`](功能文档/记忆系统.md) | Basic Memory 的设置面板、配置项、安装引导与分层边界 |
 
 ---
 
@@ -45,6 +46,7 @@
 | 文档 | 回答什么 |
 | --- | --- |
 | [`context-usage.md`](说明/context-usage.md) | 上下文计量与压缩的实现口径、逐内核对接细节 |
+| [`agent-core-memory.md`](说明/agent-core-memory.md) | 平台侧核心记忆 / 用户偏好的实现与注入点 |
 | [`desktop.md`](说明/desktop.md) | 桌面版（Electron 壳）的长期约定、更新通道、签名公证、内核安装通道 |
 | [`kernel-icon-perf.md`](说明/kernel-icon-perf.md) | 内核图标加载耗时的验证记录与根因 |
 
@@ -52,15 +54,14 @@
 
 ## 4. 计划任务（`计划任务/`）
 
-只放**尚未完成**的方案与调研。已完成的方案应改写进 `功能文档/` 或 `架构/`，不在这里留痕。
+只放**尚未完成**的方案与调研。已完成的方案应改写进 `功能文档/` 或 `说明/`，不在这里留痕。
 
 | 文档 | 状态 |
 | --- | --- |
-| [`agent-core-memory-plan.md`](计划任务/agent-core-memory-plan.md) | 智能体核心记忆（用户偏好 + 核心记忆）方案，尚未开工 |
 | [`agent-centric-memory-plan.md`](计划任务/agent-centric-memory-plan.md) | 智能体为核心的记忆方案（记忆目录按智能体切 + 跨内核），待决策 / 实施 |
 | [`claude-native-memory-plan.md`](计划任务/claude-native-memory-plan.md) | Claude Code 原生记忆跨会话共享方案，待实施 |
 | [`basic-memory-embedding-plan.md`](计划任务/basic-memory-embedding-plan.md) | Basic Memory 中文语义检索失效，切换多语言 / API embedding，待选服务商 |
-| [`basic-memory-layering-plan.md`](计划任务/basic-memory-layering-plan.md) | Basic Memory 用户 / 智能体 / 项目三层隔离方案，待决策 |
+| [`basic-memory-layering-plan.md`](计划任务/basic-memory-layering-plan.md) | Basic Memory 用户 / 智能体 / 项目三层隔离：P0–P3 已落地，剩余收尾项见文内 |
 | [`collaboration-design.md`](计划任务/collaboration-design.md) | 协作域设计基线；主体已实现，仍有少量打磨项 |
 | [`conversation-members.md`](计划任务/conversation-members.md) | 对话成员（多用户共聊 + 成员智能体）方案，待开工 |
 | [`desktop-remote-device.md`](计划任务/desktop-remote-device.md) | 桌面端免登录 + 连接远程设备方案，待开工 |

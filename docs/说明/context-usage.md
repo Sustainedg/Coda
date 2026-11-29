@@ -99,7 +99,8 @@
 沿用仓库现有的键值配置表 `platform_settings`（与标题设置同一套读写约定）：
 
 - 键：`context_settings:<owner_id>`（鉴权关闭 / 单用户部署时 owner 为空）
-- 值：`{"limit_tokens": 128000, "threshold_ratio": 0.8}`
+- 值：`{"limit_tokens": 128000, "threshold_ratio": 0.8, "limit_mode": "auto"}`
+  （`limit_mode` 取值 `auto` / `manual`；老配置行没有这个键时按 `manual` 读）
 - 键不存在或损坏 = 回到默认值（日志留痕，不让坏数据弄崩界面）
 
 接口：

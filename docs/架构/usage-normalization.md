@@ -91,7 +91,7 @@ normalize_usage(
 | `doubao-cli` | `anthropic_messages`（当前不上报 usage，保留声明） |
 | `codex` | `openai_responses` |
 | `deepseek-harness` | `deepseek_camel` |
-| `openai-harness` | 按请求形态：`openai_chat` / `openai_responses` |
+| `openai-harness` | `openai_chat`（当前只走 Chat Completions；Responses 形态归 Codex 适配器） |
 | `hermes` | `unknown` |
 | `antigravity-cli` | `unknown` |
 | `custom-cli` | 用户配置，默认 `auto` |
@@ -101,13 +101,14 @@ normalize_usage(
 按顺序命中即停：
 
 1. 有 `prompt_tokens` → `openai_chat`；
-2. 有 `cache_read_input_tokens` 或 `cache_creation_input_tokens` → `anthropic_messages`；
-3. 有 `input_tokens` 且带 `cached_tokens` 或 `reasoning_tokens` → `openai_responses`；
-4. 有驼峰 `inputTokens` → `openai_compat_camel`，按包含式扣缓存；
-5. 只有裸 `input_tokens` / `output_tokens` → 默认包含式；
-6. 一个都认不出 → 全 `None`。
+2. 有 `cache_read_input_tokens` / `cache_creation_input_tokens`，或 `cache_creation` 是对象 → `anthropic_messages`；
+3. 有 `usageMetadata` 或 `promptTokenCount` → `gemini`；
+4. 出现 `input_tokens`（裸的也认）→ `openai_responses`，按包含式扣缓存；
+5. 有驼峰 `inputTokens` / `outputTokens` / `cachedInputTokens` / `cachedTokens` /
+   `cacheReadTokens` / `cacheWriteTokens` / `reasoningOutputTokens` → `openai_compat_camel`；
+6. 一个都认不出 → `None`。
 
-> 第 5 条默认包含式：Anthropic 的分离式一定伴随 `cache_*_input_tokens` 标记；
+> 第 4 条默认包含式：Anthropic 的分离式一定伴随 `cache_*_input_tokens` 标记；
 > 裸 `input_tokens` 更像 OpenAI Responses / Codex，默认包含可避免缓存加两遍。
 
 ### 2.5 单次窗口 vs 整轮累计
@@ -124,7 +125,7 @@ normalize_usage(
 
 ## 3. 原始留痕与数据模型
 
-### 3.1 `usage_records` 新增列
+### 3.1 `usage_records` 的扩展列
 
 | 列 | 说明 |
 | --- | --- |
@@ -156,10 +157,9 @@ normalize_usage(
 
 ### 3.3 适配器改交原始帧
 
-改造前，部分适配器先翻译字段再发 `usage` 事件，嵌套的 `cache_creation` /
-`output_tokens_details` 在适配器里就丢了。现在：
+适配器统一上报原始帧，而不是先翻译字段再发 `usage`：
 
-- 新增 `usage.raw` 事件，原样上报一份 usage 字典，保留嵌套 / 驼峰 / 短字段；
+- `usage.raw` 事件原样上报一份 usage 字典，保留嵌套 / 驼峰 / 短字段；
 - 数值计费的 `usage` 事件保留，协议不写进事件 payload；
 - Claude / CodeBuddy / DeepSeek / Hermes 直接上报原始 usage；
 - 运行层统一归一化，适配器不各自维护一套字段表。

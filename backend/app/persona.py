@@ -3,7 +3,7 @@
 对话域（``runtime/service.py``）、协作域（``collab/execution.py``）与上下文估算
 （``api/conversations.py`` / ``api/system.py``）都调这里的 :func:`compose_system_prompt`，
 免得六处各拼一套后悄悄漂移——「网页有记忆、协作没记忆」或「面板 token 是假数」
-都是拼装点分叉的结果（见 docs/计划任务/agent-core-memory-plan.md）。
+都是拼装点分叉的结果（见 docs/说明/agent-core-memory.md）。
 
 为什么在框架层而不是适配器：记忆拼进 ``AgentContext.system_prompt`` 后，走现有能力
 声明机制即可——原生 system prompt 内核随每轮重传，非原生的由 ``transcript_prompt``

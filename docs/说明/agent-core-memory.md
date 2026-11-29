@@ -1,12 +1,12 @@
-# 智能体核心记忆方案（用户偏好 + 核心记忆）
+# 智能体核心记忆（用户偏好 + 核心记忆）
 
-> 状态：**已实施（2026-11-28 落地，与方案清单一致）**。
-> 事实基线：Coda `main` 分支当前工作区。**代码是唯一事实来源**；本文与代码冲突时以代码为准。
+> 本文记录「核心记忆 / 用户偏好」的实现与设计取舍；**代码是唯一事实来源**，本文与代码冲突时以代码为准。
 > 相关文档：`AGENTS.md`（铁律与分层）、`docs/功能文档/上下文窗口与自动压缩.md`（上下文口径）、
-> `docs/计划任务/skills-versioning-plan.md`（本文档结构参照）。
-> 同目录相关方案（互不冲突，见 §7）：`claude-native-memory-plan.md`（内核原生记忆）、
-> `agent-centric-memory-plan.md`（记忆锚点以智能体为核心）、`basic-memory-layering-plan.md`（MCP 记忆库分层）——
-> 那三份讨论「内核自己的记忆文件怎么跨对话」，本方案讨论「平台侧手动维护的记忆怎么注入」，是两条独立的线。
+> `docs/功能文档/记忆系统.md`（Basic Memory 外挂记忆）。
+> 相关方案（互不冲突，见 §7）：`docs/计划任务/claude-native-memory-plan.md`（内核原生记忆）、
+> `docs/计划任务/agent-centric-memory-plan.md`（记忆锚点以智能体为核心）、
+> `docs/计划任务/basic-memory-layering-plan.md`（MCP 记忆库分层）——
+> 那三份讨论「内核自己的记忆文件怎么跨对话」，本文讨论「平台侧手动维护的记忆怎么注入」，是两条独立的线。
 
 ---
 
@@ -277,7 +277,7 @@ def compose_system_prompt(
 
 ---
 
-## 5. 后续演进（本方案只留接口，不写代码）
+## 5. 后续演进（自动写入尚未实现）
 
 需求方明确：AI 自动总结记忆是**后面**做的事。届时如何接入：
 
@@ -296,7 +296,7 @@ def compose_system_prompt(
 
 ---
 
-## 6. 验收标准（Definition of Done，对照 AGENTS.md §8）
+## 6. 实现与验证清单
 
 - [x] 老库升级：启动自动补两列，现有智能体行为与升级前逐字节一致（空记忆 = 旧行为）
   （`tests/test_persona.py::test_old_db_gets_memory_columns` + `test_memory_matches_legacy_with_notice_output`）

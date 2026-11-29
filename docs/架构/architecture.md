@@ -88,7 +88,7 @@ collab.engine.consume_turn()  ── 取就绪工单跑一步（max_parallel>1 �
 ```
 
 协作域使用自有的信封协议 `collab.*`（`app/collab/protocol.py`），与下面的智能体事件协议**分属两层**，
-互不干扰；因此新增协作事件**不需要**改 `agents/events.py` / `consume_run` / `applyEvent`。
+互不干扰；因此新增协作事件**不需要**改 `agents/events.py` / `consume_run` / `applyAgentEvent`。
 
 ## 3. 规范化事件协议
 
@@ -109,7 +109,7 @@ collab.engine.consume_turn()  ── 取就绪工单跑一步（max_parallel>1 �
 | `error` | `text` | 可展示的错误 |
 | `run.finished` | `payload.status` ∈ ok/error/cancelled | 终态 |
 
-前端 `applyEvent()` 与后端 `consume_run()` 都只依赖这张表。
+前端 `applyAgentEvent()`（`lib/agentStream.ts`）与后端 `consume_run()` 都只依赖这张表。
 
 > 协作运行另有一层 `collab.*` 信封（`collab.run.started` / `collab.step.started` / `collab.step.event`
 > / `collab.step.finished` / `collab.ticket.created` / `collab.ticket.updated` / `collab.run.status`
@@ -177,7 +177,7 @@ class AgentDefinition(ABC):
 「设置 → 内核管理」的列表卡片只留
 **官方 Logo + 内核名 + 所属公司 + 当前版本 + 状态**，**点卡片进独立详情页**
 （`pages/KernelDetailPage.tsx`，路由 `/settings/kernels/:runtimeId`）。详情按
-**概览 → 账号 → 维护 → 任务日志**分段：安装 / 更新 / 卸载、检查更新、安装日志与
+**概览 → 网络 → 账号 → 维护 → 任务日志**分段：安装 / 更新 / 卸载、检查更新、安装日志与
 多账号切换都在这一页；后续账号池与自动轮询策略也落在「账号」这一段（可深链、刷新可恢复，
 弹层装不下这些内容）：
 
@@ -204,8 +204,9 @@ class AgentDefinition(ABC):
   `INPUT_PROMPT=<提示文本>`：框架据此产出 `provision.input` 事件并保持登录子进程的 stdin
   打开，界面弹出的输入框经 `POST /runtimes/{id}/login/input` 把文本写回子进程。
   只能交互式登录、没有可代跑子命令、也没有可编程登录入口的内核**不要声明
-  `login_argv`**：`GET /api/runtimes` 会带 `auth_supported=true`，前端只展示登录状态，
-  不显示一个点了必然失败的「登录」按钮。如果内核提供了本地 HTTP 登录 API / OAuth 设备码
+  `login_argv`**：只要适配器实现了 `auth_status()`，`GET /api/runtimes` 就会带
+  `auth_supported=true`（前端展示登录状态）；但 `provisioning.commands.login` 为空时界面
+  不会显示一个点了必然失败的「登录」按钮。如果内核提供了本地 HTTP 登录 API / OAuth 设备码
   之类可编程入口，适配器可以写一个登录助手脚本（仍按 `QR_IMAGE=` 协议输出二维码，
   例如 CodeBuddy 的 `codebuddy_login.py`），框架不因此认识具体内核。
 - **多账号**：适配器在 `auth_status()` 返回 `accounts`（`RuntimeAccount` 列表），并覆盖
@@ -326,7 +327,7 @@ runtime/availability.scheduler()（lifespan 启动，随服务关闭取消）
 custom-cli、OpenAI 兼容内核）原则上能读到注入的凭据值。平台做了多层防护，但无法阻止一个有 shell + 网络的 AI
 把信息间接传出去——这是信任边界，不是 bug。
 
-**网络出口过滤**（新增）：
+**网络出口过滤**：
 
 - 设置项 `CODA_EGRESS_MODE`（`off` / `block` / `allowlist`，默认 `off`）与
   `CODA_EGRESS_ALLOWED_HOSTS`（逗号分隔域名白名单）。
@@ -337,7 +338,7 @@ custom-cli、OpenAI 兼容内核）原则上能读到注入的凭据值。平台
 - `allowlist`：只允许白名单里的域名（网关地址自动加入白名单）。
 - 纯逻辑在 `app/egress.py`（叶子模块），CLI 注入在 `runner.py`，API 注入在 `openai_harness.py`。
 
-**API 内核工具结果擦除**（新增）：进程内 API 内核的工具输出（`run_shell` 等）在回填给模型的
+**API 内核工具结果擦除**：进程内 API 内核的工具输出（`run_shell` 等）在回填给模型的
 `messages` 列表前，先用 `credentials.scrub()` 擦掉凭据值。这样模型在后续推理的上下文里也看不到
 明文（之前只擦了事件流，没擦回填给模型的工具结果）。
 
@@ -346,8 +347,8 @@ MCP 服务器里，AI 只能调用暴露的工具（如 `create_pr`），永远�
 通用方案：要为每个服务单独封装，且无法覆盖用户自定义凭据。当前平台不内置这类 MCP，但支持用户自己建。
 
 **已有的保护链路**（简要回顾，不重复细节）：加密落库 → 只以环境变量注入 → 事件流 `scrub_event`
-擦除 → 命令回显 `_redact` 脱敏 → 接口只回掩码。新增的两层（网络出口 + 工具结果擦除）补上了之前
-缺失的两个环节。
+擦除 → 命令回显 `_redact` 脱敏 → 接口只回掩码；网络出口与 API 工具结果擦除补上了事件流之外的
+两个环节。
 
 ### 4.3 网关与密钥（Gateway）
 
@@ -718,43 +719,58 @@ http(s) 图片地址。本地文件由服务器读成 base64 data URL 再发给�
 
 ```
 users(id, username UNIQUE, display_name, email, password_hash, token_version, role(admin|member),
-      is_active, avatar_file, pat_hash, pat_issued_at, created_at, updated_at)
+      is_active, avatar_file, pat_hash, pat_issued_at, builtin_mcp_pat_hash, builtin_mcp_pat_issued_at,
+      trace_debug, created_at, updated_at)
                                                          ← 口令只存 PBKDF2 哈希；token_version 用于吊销旧令牌；
-                                                           pat_hash 是个人访问令牌（PAT）的 sha256，明文只在签发时返回一次
+                                                           pat_hash 是个人访问令牌（PAT）的 sha256，明文只在签发时返回一次；
+                                                           builtin_mcp_pat_hash 是系统管理 MCP 专用 PAT 的 sha256，与用户 PAT 分开；
+                                                           trace_debug 是用户级轨迹调试开关
 gateways(id, name, kind(official|custom), type_id, protocol, auth_style, base_url,
          api_key_encrypted, selected_models JSON, model_catalog JSON, extra_headers JSON,
          enabled, last_probed_at, deleted_at, owner_id)   ← API 密钥的唯一来源
+custom_kernels(id="ck-…", name, vendor, description, gateway_id→gateways, default_model, logo,
+               enabled, created_at, updated_at, deleted_at, owner_id)
+               # 用户自建 OpenAI 兼容内核：没有可执行文件，是 OpenAICompatibleHarness 的命名实例；
+               # 地址 / 密钥 / 模型白名单都落在随行创建的 kind="custom" 网关上
 agent_profiles(id, name, avatar, avatar_preset, avatar_file, tagline, description, system_prompt,
-               core_memory, user_preferences, type_id, gateway_id→gateways, model, options JSON,
-               enabled, deleted_at, owner_id)
+               core_memory, user_preferences, type_id, gateway_id→gateways, model, account_id,
+               options JSON, enabled, is_default, group_name, deleted_at, owner_id)
+               -- account_id = 多账号内核的账号槽位（只在官方默认链路生效，见 §4.1）
+               -- is_default = 当前用户的默认智能体（同一 owner_id 下至多一个）
+               -- group_name = 智能体页折叠分组名（空串 = 未分组）
                -- 头像优先级：avatar_file（自定义上传）> avatar_preset（内置头像包）
                -- 两者都空时按 id 稳定兜底一张头像包图片；avatar（emoji）已下线，仅兼容历史数据
                -- 内置头像包分「人物 / 卡通」两类，画廊按分类分组；清单见 frontend/src/lib/avatarPack.ts
                -- core_memory / user_preferences 是「核心记忆 / 用户偏好」：跨对话的长效事实，
                -- 由 app.persona.compose_system_prompt 拼进 system prompt 最前方（协作与 IM 同样生效），
-               -- 现为手动编辑，未来会有程序化写入方（见 docs/计划任务/agent-core-memory-plan.md）
+               -- 现为手动编辑，未来会有程序化写入方（见 docs/说明/agent-core-memory.md）
 credentials(id, name, description, value_encrypted, created_at, updated_at, deleted_at, owner_id)
 agent_credentials(agent_profile_id→agent_profiles, credential_id→credentials，复合主键 + position)
 conversations(id, title, agent_profile_id→agent_profiles, session_id, workspace_dir, model, archived,
               last_read_at, context_summary, context_compacted_count, context_compacted_at,
-              context_kernel_compacted_at, context_kernel_window_tokens, owner_id)
+              context_kernel_compacted_at, context_kernel_window_tokens, owner_id,
+              created_at, updated_at)
               # last_read_at 为空 = 升级前的旧对话，一律当已读
               # context_summary / context_compacted_count 是自动压缩的摘要与已折叠条数（原文仍全在 messages）
               # context_kernel_compacted_at = 内核原生压缩的时刻（让压缩前的窗口快照失效）
               # context_kernel_window_tokens = 内核上报的真实窗口（上限「自动」模式跟随它）
-messages(id, conversation_id→conversations, role, content, parts JSON, usage JSON, status, error,
-         agent_profile_id, context_tokens, context_snapshot_at)
+messages(id, conversation_id→conversations, role, content, parts JSON, usage JSON, usage_protocol,
+         status, error, agent_profile_id, context_tokens, context_snapshot_at)
+                               # usage_protocol = 该 usage 快照的 wire 协议（老行为空 = 按字段兜底）
                                # agent_profile_id 为空 = 对话归属的智能体；非空 = @ 召唤的智能体
                                # 回答的那一轮（消息仍在对话流里，归属与主场会话记忆不变）
                                # context_tokens = 本轮最后一次模型请求的输入 token（上下文窗口快照）
                                # context_snapshot_at = 该快照的**采集时刻**（≠ 消息创建时刻；
                                #   快照失效判定比它，比 created_at 会误杀压缩后新上报的快照）
-usage_records(id, owner_id, conversation_id, run_id, request_id, source(gateway|native|harness|legacy),
+usage_records(id, owner_id, conversation_id, run_id, request_id, upstream_request_id,
+              source(gateway|native|harness|legacy), telemetry_source(agent_report|gateway_proxy),
               origin(internal|external), api_key_id, agent_type_id, agent_profile_id, model, provider,
-              base_url, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-              reasoning_tokens, context_tokens, api_calls, api_duration_ms, cost_usd, cost_source,
+              base_url, usage_protocol, normalizer_version, response_shape, input_tokens, output_tokens,
+              cache_read_tokens, cache_creation_tokens, reasoning_tokens, context_tokens, raw_usage JSON,
+              api_calls, api_duration_ms, cost_usd, cost_source, cost_pricing JSON,
               is_estimated, request_started_at, created_at)
               # 一手账本：UNIQUE(run_id, source, request_id) 去重，INSERT OR IGNORE 写入
+              # 跨来源幂等另有 UNIQUE(upstream_request_id)（可空）；telemetry_source 区分 Agent 自报 / 网关旁路
               # Message.usage 只是展示快照；用量页 / 审计 / 成本的权威源是本表
               # 缺数据记 NULL + cost_source=unknown，不伪造 0
               # api_key_id：外部流量归属（internal 为空）；老库由 ADDITIVE_COLUMNS 补列
@@ -771,15 +787,27 @@ task_cards(id, conversation_id→conversations UNIQUE, anchor_message_id, title,
            # 客户端没有任何写接口：写入方只有运行收尾的围栏解析、内部 MCP 接口
            # （source="mcp"）与适配器内核任务快照（source="kernel"）
            # anchor_message_id 决定卡片插在对话流的哪一条助手消息之后
+trace_events(id, conversation_id→conversations, owner_id, run_id, turn_index, seq, type,
+             payload JSON, duration_ms, error, truncated, bytes, created_at)
+             # 轨迹调试的旁路表：seq 在同一会话内严格递增，按 (conversation_id, created_at)
+             # 读时间线，按 (conversation_id, run_id) 看单轮；采集失败不影响正常回复
 skills(id="<type_id>:<slug>", type_id, slug, name, description, source_kind, path, fingerprint,
        version, author, when_to_use, allowed_tools JSON, files JSON, total_bytes, meta JSON,
-       available, note, source_url)   # source_kind 含 market（市场技能，可卸载）
+       available, note, source_url, owner_id, discovered_at, updated_at)
+       # source_kind 含 market（市场技能，可卸载）；owner_id 为空 = 内核自带 / 宿主机共享技能
 agent_skills(agent_profile_id→agent_profiles, skill_id→skills，复合主键 + position)
 mcp_servers(id, name, slug, description, type_id(空=平台通用), source_kind(manual|user),
             builtin_key(空=非内置，如 image-gen), transport(stdio|http|sse), command, args JSON, url,
             env_encrypted JSON, headers_encrypted JSON, enabled, available, note,
             discovered_at, updated_at, deleted_at, owner_id)
 agent_mcp_servers(agent_profile_id→agent_profiles, mcp_server_id→mcp_servers，复合主键 + position)
+
+-- 框架层内部表（缓存 / 平台键值 / 网络设置）
+runtime_status(type_id PRIMARY KEY, installed, version, detail, checked_at)
+                # 「内核管理」的可用性缓存：读接口只读这里，探测由后台线程 / 定时任务做
+kernel_network_settings(type_id PRIMARY KEY, mode(inherit|proxy|direct), proxy_url, updated_at)
+platform_settings(key PRIMARY KEY, value, updated_at)
+                # 平台级键值（代理、标题、上下文、记忆系统等配置）
 
 -- 协作域（独立于对话域，见 docs/计划任务/collaboration-design.md）
 collab_teams(id, name, description, entry_key, workspace_dir, graph JSON, budget JSON, owner_id)
@@ -987,13 +1015,15 @@ entrypoint 的依赖安装**必须**走 `run_with_install_proxy`：pip 只认 `H
 - 技能「严格仅分配」只保证**平台注入的技能 == 智能体分配**：内核自带的个别技能（Claude Code 的
   `doctor`）要靠 `skillOverrides` 关闭；工作目录自带的 `.claude/skills` 会被内核直接读取，
   平台只提示、不删除用户文件。
-- 技能目前只支持「查看 + 分配」；编辑、安装与上传留待后续（技能目录仍由各内核自己管理）。
+- 技能支持「查看 + 分配 + 导入 / 导出 / 跨内核挂载 + 市场安装 / 卸载」；平台负责编目、分配、
+  物化与这些导入 / 导出动作，技能正文仍不在平台内编辑（文件由各内核或用户技能库自己维护）。
 - MCP 的「严格仅分配」同样只保证**平台注入的服务器 == 智能体分配**，各内核的隔离强度不一样：
   Claude Code 用 `--strict-mcp-config` 能彻底关掉其它 MCP（工作目录自带的 `.mcp.json` 一律不生效，
   运行时会提示）；Codex 靠改写隔离 `config.toml` 做到；Antigravity CLI 的本地 MCP 配置面
   尚未确认，v1 直接不声明 MCP 支持，避免「写了配置但内核不认」的假隔离。
-- 协作域（`collab/`）与技能一样**暂不注入 MCP**：挂着 MCP 的智能体参加协作运行时，
-  引擎只在工单里给一行提示（要真正用上 MCP，得先按对话运行）。
+- 协作域按与对话域相同的「严格仅分配」规则物化技能与 MCP：工单节点可以在协作编排里覆盖默认分配
+  （`node.skill_ids` / `node.mcp_ids`），未覆盖时沿用智能体自己的分配；每一步仍然物化进该步骤的
+  隔离目录（`collab/execution.py` 的 `prepare_skill_home` / `prepare_mcp_home`）。
 - 运行时的安装 / 更新按适配器声明的命令执行（内置 CLI 内核为官方 npm 包）。若某台机器上的
   内核是用别的方式装的（例如发行版包、容器、垫片脚本），平台更新会按声明的包管理器**另装一份**；
   页面会显示当前可执行文件路径供核对，但不会自动识别、也不会去卸载非本平台安装的副本。
@@ -1015,7 +1045,7 @@ frontend/
     └── mobile/                                       # 移动端（独立页面与样式表）
         ├── main.tsx · MobileApp.tsx · mobile.css
         ├── components/（顶栏 · 左侧抽屉 · 底部弹层）
-        └── pages/（对话 · 智能体 · 技能 · MCP · 协作 · 设置）
+        └── pages/（对话 · 智能体 · 技能 · MCP · 协作 · 用量 · 凭据 · 网关 · 内核 · 账号 · 设置）
 ```
 
 - **只共享基础设施，不共享界面**：两端共用 `lib/`（`api` / `types` / `agentStream` / `usage` / `collabDraft`）
@@ -1040,8 +1070,9 @@ frontend/
   注销 SW、清掉 `coda-m-*` 缓存再重载），作为卡在旧外壳时的自助出口。
 - **移动端没有底部 Tab，只有左侧抽屉**：打开就是聊天界面（`/chat` 自动进入最近一次对话，
   一条都没有时给空状态引导），点顶栏左上角的 logo 弹出左侧抽屉
-  （`components/MobileDrawer.tsx`）—— **上半部分是主导航**（对话 / 智能体 / 协作组 / 技能 / MCP /
-  设置，与曾经的底部 Tab 一一对应），**下半部分是对话列表**（`＋ 新建` 直接选智能体开聊）。
+  （`mobile/components/MobileDrawer.tsx`）—— **上半部分是主导航**（对话 / 智能体 / 协作组 / 技能 /
+  MCP / 用量，与桌面侧栏同一份菜单），左下角账号菜单里是「设置 / 退出登录」；**下半部分是对话列表**
+  （`＋ 新建` 直接选智能体开聊）。
   桌面端左侧栏（`App.tsx` 的 `NAV` + `components/ConversationList.tsx`）现在是**同一份菜单**
   （顺序、命名、行样式都对齐）；「内核管理」与「自定义网关」两边都不占菜单，收在「设置」页里（桌面端是标签页，移动端是配置入口）。
   抽屉由 `MobileApp` 统一持有，任何顶级页面的顶栏默认就是那个 logo 按钮（`MobileTopBar`
@@ -1089,9 +1120,10 @@ frontend/
   适配器选项仍由 `DynamicForm` 渲染；内核只管**本机那份可执行文件**的装 / 升 / 卸。
   **内核管理只有一处**（桌面端「设置 → 内核管理」；移动端「设置 → 内核管理」进独立一页），
   老地址 `/runtimes` 重定向到桌面端那个标签页。
-- **桌面端设置页按设置类型分标签页**：外观 · 对话 · 网关 · 凭据 · 网络 · 内核管理 · 关于
-  （`pages/SettingsPage.tsx` 的 `TABS`），当前页写在 `?tab=` 上（刷新、分享链接、老地址重定向
-  都能落到正确的页）。标签栏独占一行（页头只留标题，分割线交给标签栏），7 个标签才有整行的宽度。
+- **桌面端设置页按设置类型分标签页**：外观 · 账号 · 用户（仅管理员） · 对话 · 网关 · 外部 API ·
+  凭据 · 记忆系统 · 网络 · 内核管理 · 关于（`pages/SettingsPage.tsx` 的 `ALL_TABS`），当前页写在
+  `?tab=` 上（刷新、分享链接、老地址重定向都能落到正确的页）。标签栏独占一行（页头只留标题，
+  分割线交给标签栏）；标签数量以 `ALL_TABS` 为准，不在文档里写死。
   分页只是分组 —— 各项设置的组件与语义没变，每个组件仍自带标题与说明；**只读信息收进「关于」**
   （系统信息 · 版本记录）；「内核管理」直接给内核卡片
   （`components/KernelManager.tsx`，点卡片进详情），**不再嵌套一个「运行时」入口 + 适配器清单**。

@@ -73,7 +73,8 @@ model_catalog.py                                                   models.dev �
 `backend/tests/test_architecture.py` 把上述规则固化成了断言：
 
 - 适配器模块 AST 里出现指向上层模块的导入（如 `from ...models import ...`、`import app.runtime`）→ 测试失败；
-- 事件枚举与文档中的协议表不一致 → 测试失败；
+- 事件枚举与测试内登记的协议集合（`DOCUMENTED_EVENTS`）不一致 → 测试失败；
+  文档里的三处事件清单由 `backend/tests/test_docs_consistency.py` 单独校验（`test_architecture.py` 不解析 Markdown）；
 - `api/` 或 `runtime/` 里出现硬编码的适配器 id → 测试失败；
 - 适配器的 `description` / 字段 `label` 不是中文 → 测试失败。
 
@@ -137,7 +138,8 @@ POST /api/conversations/{id}/messages
 携带 run_id 与消息 id）与 `stream.closed`（`transport/sse.py`，收尾）。**适配器不允许产出这两个。**
 
 新增事件类型 = 改公共协议，必须同步四处：`events.py` → `service.consume_run` → 前端
-`types.ts` + `applyEvent` → `docs/架构/architecture.md`；`test_architecture.py` 会拦住漏改。
+`types.ts` + `applyAgentEvent` → `docs/架构/architecture.md`；`test_architecture.py` 会拦住枚举漏改，
+`test_docs_consistency.py` 会拦住文档事件表漂移。
 
 ### 4.2 `AgentDefinition` 元数据
 

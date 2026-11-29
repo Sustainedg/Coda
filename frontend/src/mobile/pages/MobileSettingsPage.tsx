@@ -4,6 +4,7 @@ import { useAuth } from '../../components/AuthGate'
 import { THEME_OPTIONS, useThemeMode } from '../../lib/theme'
 import { MemorySettingsPanel } from '../../components/MemorySettingsPanel'
 import { MobileTopBar } from '../components/MobileTopBar'
+import { MobileUpdatePanel } from '../components/MobileUpdatePanel'
 import { ProxySettings } from '../../components/ProxySettings'
 import { UserAvatar } from '../../components/UserAvatar'
 import { TitleSettingsSection } from '../../components/TitleSettings'
@@ -13,7 +14,8 @@ import { isIos, isStandalone, refreshShell, useInstallController } from '../pwa'
  * 设置：外观 + 配置入口 + 少数维护动作。
  *
  * 手机上只留「现在要动的开关」：运行概览、版本记录这些信息在桌面端看更合适，
- * 小屏上重复一遍只会把真正要用的入口挤下去。
+ * 小屏上重复一遍只会把真正要用的入口挤下去；但平台升级是可运维动作，
+ * 管理员仍保留「版本更新」入口（与桌面端共用 `/api/update/*`）。
  */
 export function MobileSettingsPage({ version }: { version: string }) {
   const navigate = useNavigate()
@@ -149,6 +151,10 @@ export function MobileSettingsPage({ version }: { version: string }) {
           {/* 记忆系统（Basic Memory）是平台级配置：只有管理员能改，成员不显示这个入口
               （面板内部也有同样的兜底，双保险防 403）。 */}
           {user?.role === 'admin' && <MemorySettingsPanel />}
+
+          {/* 平台升级是管理员动作（后端 /api/update/* 也要求管理员）：成员不显示，
+              免得点进去只拿到 403。 */}
+          {user?.role === 'admin' && <MobileUpdatePanel currentVersion={version} />}
 
           <div className="stack" style={{ gap: 8 }}>
             <div className="card-section-title">更多</div>

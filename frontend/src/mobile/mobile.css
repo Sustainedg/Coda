@@ -2648,3 +2648,63 @@ code, pre, .mono { font-family: var(--mono); }
 
 /* ---------- 移动端：任务进度卡片贴着对话留一点边距 ---------- */
 .task-progress-card { margin: 4px 0; }
+
+/* ================= 版本更新（移动端设置页，仅管理员）================= */
+/* 版本号一行、动作一行：手机上按钮不跟文字抢宽度。
+   进度条与完成横幅沿用桌面端的语义，动效在系统「减少动态效果」时停下。 */
+.m-update-card { position: relative; overflow: hidden; gap: 12px; }
+.m-update-version-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.m-update-current { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: 0.02em; }
+.m-update-arrow { flex: none; font-size: 16px; color: var(--text-dim); line-height: 1; }
+.m-update-arrow.hot {
+  font-weight: 700;
+  background: linear-gradient(90deg, var(--brand), var(--accent), var(--brand));
+  background-size: 200% 100%;
+  -webkit-background-clip: text; background-clip: text;
+  animation: m-update-arrow-flow 2.4s linear infinite;
+}
+@keyframes m-update-arrow-flow { to { background-position: 200% 0; } }
+.m-update-next { font-size: 22px; font-weight: 700; color: var(--brand); font-variant-numeric: tabular-nums; }
+.m-update-up-to-date { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ok); font-weight: 500; }
+/* 齿轮贴右：它是「对版本号做的事」，与更新按钮同一组语义 */
+.m-update-version-row .m-icon-btn { margin-left: auto; }
+.m-update-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.m-update-actions .btn { min-height: 36px; }
+.m-update-hint { margin: 0; font-size: 12px; line-height: 1.6; color: var(--text-muted); }
+/* 动作进行中：卡片顶部跑一条流动光条 */
+.m-update-progress {
+  position: absolute; left: 0; right: 0; top: 0; height: 2px;
+  background: linear-gradient(90deg, transparent, var(--brand), var(--accent), transparent);
+  background-size: 50% 100%; background-repeat: no-repeat;
+  animation: m-update-progress-run 1.6s ease-in-out infinite;
+}
+@keyframes m-update-progress-run {
+  0% { background-position: -60% 0; }
+  100% { background-position: 160% 0; }
+}
+.m-update-done { display: flex; align-items: center; gap: 8px; }
+.m-update-done-check {
+  flex: none; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%;
+  background: rgba(74, 222, 128, 0.18); color: var(--ok);
+}
+/* 日志小窗：终端风，等宽、自动滚到底（JS 控制 scrollTop），只在有动作时出现 */
+.m-update-log {
+  margin: 0; padding: 12px 14px;
+  max-height: 200px; overflow-y: auto;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: #0e0d17; color: var(--code-text, #d8d4e8);
+  font-size: 12px; line-height: 1.75;
+  white-space: pre-wrap; word-break: break-all;
+}
+[data-theme='light'] .m-update-log { background: #f7f6fb; }
+/* 更新设置弹层：开关一行，说明分主次 */
+.m-update-toggle { display: flex; align-items: center; gap: 12px; cursor: pointer; user-select: none; }
+.m-update-toggle-title { display: block; font-size: 14px; font-weight: 600; color: var(--text); }
+.m-update-toggle-sub { display: block; font-size: 12px; line-height: 1.5; color: var(--text-dim); }
+.m-update-toggle input[type='checkbox'] { flex: none; width: 20px; height: 20px; accent-color: var(--brand); cursor: pointer; }
+
+@media (prefers-reduced-motion: reduce) {
+  .m-update-progress,
+  .m-update-arrow.hot { animation: none; }
+  .m-update-arrow.hot { color: var(--brand); }
+}

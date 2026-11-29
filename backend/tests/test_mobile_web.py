@@ -659,6 +659,27 @@ def test_mobile_shell_has_a_self_service_refresh():
     assert "refreshShell" in settings, "设置页要能触发自助刷新"
 
 
+@needs_frontend
+def test_mobile_settings_offer_version_update():
+    """两端功能对齐：桌面端「设置 → 关于」的版本更新，管理员在移动端也要能用。
+
+    移动端是 PWA，更新后必须走 `refreshShell()` 清掉旧外壳缓存再重载；
+    平台更新接口要求管理员，设置页不能把入口露给成员。
+    """
+    settings = (MOBILE_SRC / "pages" / "MobileSettingsPage.tsx").read_text(encoding="utf-8")
+    usages = [line.strip() for line in settings.splitlines() if "<MobileUpdatePanel" in line]
+    assert usages, "设置页要接入版本更新面板"
+    assert all("user?.role === 'admin'" in line for line in usages), (
+        "版本更新是管理员动作，成员不能看到入口"
+    )
+
+    panel = (MOBILE_SRC / "components" / "MobileUpdatePanel.tsx").read_text(encoding="utf-8")
+    for needle in ("updateCheck", "updateStatus", "updateStream", "can_install", "rollback_available"):
+        assert needle in panel, f"版本更新面板缺少 `{needle}` 能力"
+    assert "refreshShell" in panel, "更新重启后要走 PWA 的 refreshShell 清缓存重载"
+    assert "fetch(" not in panel, "接口调用统一走 lib/api，不在组件里直接 fetch"
+
+
 @needs_dist
 async def test_unknown_api_path_returns_json_instead_of_the_spa_shell(client):
     """未知接口必须显式回 404 JSON，绝不能落到 index.html。

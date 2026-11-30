@@ -91,6 +91,11 @@ agent-homes/<对话id>/<home>/skills/<slug>/
 max_depth, namespace)`），框架 `scan_skill_roots()` 统一扫描。框架不认识任何具体内核、不硬编码
 任何路径（AGENTS.md 铁律 13，有架构守卫测试）。
 
+**能力判定只看 `Capabilities.skills`，不从技能根推断**：进程内内核（`openai-harness`）没有
+原生技能目录，但可以通过索引 + `read_skill` 使用分配到的技能；`skill_roots()` 只负责
+「本机原生技能怎么扫描 / 安装」，不再兼任能力开关。导入、复制、市场安装与批量挂载都按能力声明
+判断目标内核是否可用。
+
 重扫（`POST /api/skills/rescan`）以磁盘为准，三种情况三种处理：
 
 | 磁盘情况 | 处理 | 分配 |
@@ -201,6 +206,13 @@ mtime 签名捕捉，下一轮自动重建拿到新内容——两道保险咬�
 
 物化后 `name != 源目录名` 的副本会同步改写 frontmatter `name`（只改副本，源只读）。
 
+**进程内内核（`openai-harness`）**多一个可选钩子 `skill_prompt(ctx, *, skills_root)`：
+物化完成后，框架把它返回的 `<available_skills>` 索引追加进 `ctx.system_prompt`（只含
+name / description / when_to_use / location，总长 8 KiB，超长先压描述）。模型需要正文时调用
+`read_skill`（`harness_skills.py`）按需读取 `SKILL.md` 或附属文件；路径必须相对、解析后仍在
+技能目录内（拒绝绝对路径、`..` 与符号链接逃逸），只读、不写。辅助运行（`ctx.auxiliary=True`，
+例如起标题）不注入索引、不提供工具。
+
 ---
 
 ## 6. 用户技能库：一份实体 + N 个引用
@@ -284,6 +296,7 @@ mtime 签名捕捉，下一轮自动重建拿到新内容——两道保险咬�
 | 环节 | 位置 |
 | --- | --- |
 | 技能契约（SkillSpec / SkillMount / SkillRoot / 扫描） | `backend/app/agents/skills.py` |
+| 进程内内核的技能索引 / `read_skill` | `backend/app/agents/builtin/harness_skills.py` |
 | 编目 / 分配 / 物化 / 用户库 / 市场安装 | `backend/app/runtime/skills.py` |
 | 隔离目录工具 | `backend/app/runtime/isolation.py` |
 | 接口层 | `backend/app/api/skills.py`、`api/skillhub.py` |
@@ -293,10 +306,12 @@ mtime 签名捕捉，下一轮自动重建拿到新内容——两道保险咬�
 **让新内核支持技能**（AGENTS.md §4.6 四步）：
 
 1. `capabilities` 声明 `skills=True`；
-2. 实现 `skill_roots()`（会重名的来源加 `namespace`）；
+2. 实现 `skill_roots()`（会重名的来源加 `namespace`）；进程内内核没有原生技能目录，
+   跳过这一步，改为实现 `skill_prompt(ctx, *, skills_root)` 并提供一个只读的 `read_skill` 工具
+   （参考 `openai_harness.py` + `harness_skills.py`）；
 3. 实现 `skill_mount(ctx)` 并在 `build_invocation()` 里把 `ctx.home_dir` 写进内核配置目录
-   环境变量；
-4. 加测试（解析 / 物化 / 隔离变量，参照 `test_skills.py`）。
+   环境变量（进程内内核由 `stream()` 自己读 `ctx.home_dir`）；
+4. 加测试（解析 / 物化 / 隔离变量，参照 `test_skills.py`、`test_harness_skills.py`）。
 
 **写测试时的两个坑**（来自实测）：
 

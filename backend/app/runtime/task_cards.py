@@ -22,7 +22,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterable
 
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
@@ -469,6 +469,57 @@ def public_items(items: Any) -> list[dict[str, Any]]:
         status = _item_status(item)
         out.append({**item, "status": status, "done": status == STATUS_COMPLETED})
     return out
+
+
+def public_card(card: TaskCard) -> dict[str, Any]:
+    """卡片快照（与 ``GET /conversations/{id}`` 的 ``task_card`` 同口径）。
+
+    用于运行中的 ``task_card`` 传输事件与 MCP 工具响应：前端拿到就能直接渲染，
+    不必再为一次更新去拉整条对话详情。时间字段统一转 ISO 字符串，避免 SSE
+    序列化与 REST 响应出现两种形状。
+    """
+    return {
+        "id": card.id,
+        "conversation_id": card.conversation_id,
+        "anchor_message_id": card.anchor_message_id,
+        "title": card.title or "",
+        "items": public_items(card.items or []),
+        "version": int(card.version or 1),
+        "created_at": card.created_at.isoformat() if card.created_at else "",
+        "updated_at": card.updated_at.isoformat() if card.updated_at else "",
+    }
+
+
+def scrub_block(block: dict[str, Any], secrets: Iterable[str]) -> dict[str, Any]:
+    """把任务卡块里的模型文本（``title`` / 每项 ``text``）擦掉已知凭据。
+
+    MCP 工具通道与内核任务桥接的文本不经过 :func:`runner.scrub_event`（它们由内核
+    直接写给内部接口 / 适配器快照），因此落库与推送前必须在这里补一次；围栏块本身
+    已由执行层擦过，再擦一次是幂等的。``id`` / ``status`` 不改，避免破坏更新键。
+    """
+    values = [str(value) for value in secrets if value]
+    if not values:
+        return block
+
+    def clean(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        out = value
+        for secret in values:
+            if secret in out:
+                out = out.replace(secret, "***")
+        return out
+
+    cleaned = dict(block)
+    if isinstance(cleaned.get("title"), str):
+        cleaned["title"] = clean(cleaned["title"])
+    items = cleaned.get("items")
+    if isinstance(items, list):
+        cleaned["items"] = [
+            {**item, "text": clean(item.get("text"))} if isinstance(item, dict) else item
+            for item in items
+        ]
+    return cleaned
 
 
 def _clean_title(value: Any) -> str:

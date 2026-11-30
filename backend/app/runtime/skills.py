@@ -163,19 +163,13 @@ def write_library_mounts(owner_dir: Path, mounts: dict[str, list[str]]) -> None:
 
 
 def _skill_capable_type_ids() -> list[str]:
-    """声明了技能根的内核 id 列表（用来给「没有引用登记」的技能选默认挂载）。"""
-    ids: list[str] = []
-    for definition in all_agents():
-        try:
-            if skill_roots_for_type(definition.id):
-                ids.append(definition.id)
-        except SkillError:
-            # 不支持技能的内核是常态（没有声明技能根），不算错误。
-            continue
-        except Exception as exc:  # noqa: BLE001 - 单个适配器异常不影响其它内核
-            # 真异常必须留痕，否则某个适配器坏了会完全查不到线索（铁律 11）。
-            logger.warning("检查内核 %s 的技能根失败：%s", definition.id, exc)
-    return ids
+    """声明了 ``Capabilities.skills`` 的内核 id 列表。
+
+    能力判定只看能力声明，不看「有没有本机技能根」：进程内内核没有原生技能目录，
+    但照样可以通过索引 + ``read_skill`` 使用分配到的技能。技能根本身只用于
+    「扫描本机原生技能 / 安装到原生目录」，不参与能力判定。
+    """
+    return [definition.id for definition in all_agents() if definition.capabilities.skills]
 
 
 def is_library_row(row: Skill) -> bool:
@@ -775,6 +769,16 @@ async def prepare_skill_home(
     warnings = materialize(home, mount, ctx.skills)
     ctx.home_dir = str(home)
     warnings += note_fresh_home(ctx, first_run=first_run)
+    # 进程内内核没有原生技能机制：由适配器把技能索引渲染成提示词块。
+    # 辅助运行（起标题）不注入，避免白白消耗 token。
+    if not ctx.auxiliary:
+        block = definition.skill_prompt(
+            ctx, skills_root=home / mount.skills_subdir
+        )
+        if block:
+            ctx.system_prompt = "\n\n".join(
+                part for part in (ctx.system_prompt, block) if part
+            )
     return [*mount.notes, *warnings]
 
 
@@ -1535,8 +1539,13 @@ MAX_TRANSFER_BYTES = MAX_ARCHIVE_BYTES
 
 
 def _ensure_skill_capable(type_id: str) -> None:
-    """未知内核 / 不支持技能的内核直接报错。"""
-    skill_roots_for_type(type_id)
+    """未知内核 / 不支持技能的内核直接报错（看能力声明，不看是否有本机技能根）。"""
+    try:
+        definition = get_agent(type_id)
+    except KeyError:
+        raise SkillError(f"未知的智能体类型：{type_id}") from None
+    if not definition.capabilities.skills:
+        raise SkillError(f"{definition.name} 不支持技能")
 
 
 async def _same_slug_conflict(

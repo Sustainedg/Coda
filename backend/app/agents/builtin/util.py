@@ -1,10 +1,20 @@
 """内置适配器共用的小工具函数。"""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import os
+import shutil
+import signal
+import subprocess
 import sys
-from typing import Any
+from typing import Any, Callable
 
+import httpx
+
+from ...egress import proxy_env_for_subprocess
+from ..base import AgentContext
 from ..metering import normalize_usage
 
 
@@ -266,3 +276,129 @@ def codex_compaction_overrides(
     if isinstance(trigger_tokens, int) and trigger_tokens > 0:
         overrides["model_auto_compact_token_limit"] = str(trigger_tokens)
     return overrides
+
+
+# --- 进程内内核的 MCP 子进程支持 ---------------------------------------------
+
+#: 代理环境变量名（与 ``app.egress`` 注入给 CLI 子进程的同一组）。
+_PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+
+
+def spawn_argv(
+    argv: list[str],
+    *,
+    os_name: str | None = None,
+    resolver: Callable[[str], str | None] | None = None,
+) -> list[str]:
+    """把 ``argv`` 整理成当前平台能真正启动的形态。
+
+    Windows 上 npm / pipx 生成的 ``.cmd`` / ``.bat`` 垫片不能被 ``CreateProcess``
+    直接执行，必须交给 ``cmd.exe /d /s /c`` 解释；POSIX 原样返回。
+    与 ``runtime/runner.py:_spawn_argv`` 保持同一份语义（适配器不能反向依赖 runtime）。
+    """
+    if (os_name or os.name) != "nt" or not argv:
+        return argv
+    finder = resolver or shutil.which
+    resolved = finder(argv[0])
+    if not resolved:
+        return argv
+    if str(resolved).lower().endswith((".cmd", ".bat")):
+        return [
+            os.environ.get("COMSPEC", "cmd.exe"),
+            "/d",
+            "/s",
+            "/c",
+            subprocess.list2cmdline(argv),
+        ]
+    return [str(resolved), *argv[1:]]
+
+
+def kernel_net_env(ctx: AgentContext) -> dict[str, str]:
+    """为 stdio MCP 子进程准备环境变量。
+
+    * ``inherit``：沿用系统环境；
+    * ``direct``：清掉代理变量，不让环境里的代理偷偷生效；
+    * ``proxy``：显式写入内核代理地址；
+    * 出口过滤（``CODA_EGRESS_MODE``）始终优先，最后覆盖为 blackhole 代理。
+    """
+    env = dict(os.environ)
+    mode = getattr(ctx, "network_mode", "inherit")
+    proxy = getattr(ctx, "network_proxy", None)
+    if mode == "direct":
+        for key in _PROXY_ENV_KEYS:
+            env.pop(key, None)
+    elif mode == "proxy" and proxy:
+        for key in _PROXY_ENV_KEYS:
+            env[key] = str(proxy)
+    # 出口过滤是平台级硬约束，覆盖内核自己的网络设置。
+    env.update(proxy_env_for_subprocess())
+    return env
+
+
+def kernel_http_client(
+    ctx: AgentContext,
+    *,
+    timeout: httpx.Timeout | float = 30.0,
+    factory: Callable[[], httpx.AsyncClient] | None = None,
+) -> httpx.AsyncClient:
+    """按内核网络设置创建 httpx 客户端（与 ``openai_harness.network_client`` 同口径）。
+
+    * ``direct``：``trust_env=False``，不让环境里的代理变量偷偷生效；
+    * ``proxy``：显式指定内核代理地址；
+    * ``inherit``：优先用调用方提供的 factory（测试可替换），否则用默认客户端。
+
+    MCP 的 stdio 子进程走 :func:`kernel_net_env`；HTTP / SSE 传输也必须走这里，
+    否则内核设了直连 / 代理，MCP 连接仍会按环境变量走另一条路。
+    """
+    if ctx.network_mode == "direct":
+        return httpx.AsyncClient(timeout=timeout, trust_env=False)
+    if ctx.network_mode == "proxy" and ctx.network_proxy:
+        return httpx.AsyncClient(timeout=timeout, proxy=ctx.network_proxy)
+    return factory() if factory is not None else httpx.AsyncClient(timeout=timeout)
+
+
+async def terminate_process_tree(
+    proc: asyncio.subprocess.Process, timeout: float = 2.0
+) -> None:
+    """终止一个子进程及其进程树；先礼后兵，任何一步失败都不抛错。
+
+    POSIX 使用独立进程组（调用方以 ``start_new_session=True`` 启动），
+    结束后整组都不留孤儿；Windows 用 ``taskkill /T /F``。
+    """
+    if proc.returncode is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except (ProcessLookupError, OSError):
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
+        return
+    except asyncio.TimeoutError:
+        pass
+    try:
+        if os.name == "nt":
+            proc.kill()
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+    with contextlib.suppress(asyncio.TimeoutError, ProcessLookupError, OSError):
+        await asyncio.wait_for(proc.wait(), timeout=timeout)

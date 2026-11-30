@@ -967,8 +967,12 @@ export interface Message {
   agent_profile_id?: string | null
 }
 
+/**
+ * 流事件类型：`run.*` / `message.*` / `tool.*` 等是适配器协议；
+ * `turn.started` / `task_card` / `stream.closed` 是框架自有的传输层事件。
+ */
 export type AgentEventType =
-  | 'turn.started' | 'run.started' | 'message.delta' | 'thinking.delta' | 'tool.call'
+  | 'turn.started' | 'task_card' | 'run.started' | 'message.delta' | 'thinking.delta' | 'tool.call'
   | 'tool.result' | 'usage' | 'usage.raw' | 'context.usage' | 'context.window' | 'context.compacted'
   | 'session' | 'log' | 'error' | 'run.finished' | 'stream.closed'
 

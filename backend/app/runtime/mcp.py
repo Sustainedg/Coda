@@ -1089,7 +1089,12 @@ async def prepare_mcp_home(
     ``include_memory=False`` 用于起标题这类一次性内部调用：不需要知识库，也不该为它
     起一个 bm 子进程 / 查项目。
     返回需要提示给用户的说明/告警（由运行层作为 ``log`` 事件暴露）。
+    ``ctx.auxiliary=True``（起标题等一次性内部调用）直接不挂任何 MCP：既不查分配，
+    也不写配置，避免 CLI 内核因读到配置而启动一堆子进程。
     """
+    if ctx.auxiliary:
+        ctx.mcp_servers = []
+        return []
     ctx.mcp_servers = await mcp_servers_for_agent(session, profile, override_ids=override_ids)
     warnings: list[str] = []
     # 平台知识库：智能体开了就按模式自动挂一条 Basic Memory MCP，无需在 MCP 页分配。

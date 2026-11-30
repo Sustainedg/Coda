@@ -33,7 +33,7 @@ from .credentials import decrypt_for_profile
 from .gateway import GatewayBinding, bind_gateway, bind_recording
 from .manager import ActiveRun, registry
 from .mcp import prepare_mcp_home
-from .runner import stream_run
+from .runner import run_secrets, stream_run
 from .skills import prepare_skill_home
 from .trace import TraceRecorder
 
@@ -720,6 +720,8 @@ async def prepare_run(
         )
         run.user_message_id = user_message.id
         run.assistant_message_id = assistant_message.id
+        # 任务卡等旁路写入口不走 scrub_event，收口前先记住本轮敏感值。
+        run.secrets = run_secrets(ctx)
         if mcp_task_context_id:
             # run_id / 锚点消息只有注册之后才有；此前没有 agent 在跑，不可能收到工具调用。
             task_card_mcp.bind(
@@ -927,6 +929,25 @@ def start_run(prepared: PreparedRun) -> None:
     run.task = asyncio.create_task(_execute_prepared(prepared))
 
 
+def _publish_task_card(prepared: PreparedRun, card: Any) -> None:
+    """把刚落库的卡片快照推给当前 SSE 订阅者。
+
+    ``task_card`` 是框架自有的**传输层事件**（与 ``turn.started`` / ``stream.closed``
+    同类，不进入适配器事件协议）：MCP 通道每次写卡都会触发；围栏 / 内核快照在收尾
+    落库后也补发一次，保证订阅者即使错过详情刷新也能立即看到最终状态。
+    """
+    if card is None or prepared.run is None:
+        return
+    prepared.run.publish(
+        {
+            "type": "task_card",
+            "conversation_id": prepared.conversation.id,
+            "run_id": prepared.run.id,
+            "payload": {"card": task_card_service.public_card(card)},
+        }
+    )
+
+
 async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIterator[AgentEvent]:
     """执行运行、产出事件，并把最终状态写入数据库。"""
     text_parts: list[str] = []
@@ -985,8 +1006,11 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         # 上下文自动压缩的说明：成功 / 失败都要让用户看得到（按钮与详情面板也会展示）。
         yield log(notice, "info")
 
+    #: 显式持有事件流：消费端被取消时，下面的 finally 要主动 aclose，
+    #: 才能立刻执行 API 内核 `stream()` 的 finally（关 MCP 子进程 / HTTP 连接）。
+    stream = stream_run(prepared.definition, prepared.ctx, prepared.run)
     try:
-        async for event in stream_run(prepared.definition, prepared.ctx, prepared.run):
+        async for event in stream:
             # 采集是旁路：工具事件在这里统一落轨迹（两条 runtime 汇合后唯一的稳定位置）。
             if prepared.trace is not None:
                 await prepared.trace.on_event(event)
@@ -1093,6 +1117,10 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         yield error(str(exc))
         yield run_finished("error", detail=str(exc))
     finally:
+        # 先把事件流关掉（正常结束是空操作）：取消 / 客户端断连时也要让内核的
+        # finally 执行，别把 MCP 子进程留成孤儿（铁律 10）。
+        with contextlib.suppress(Exception):
+            await stream.aclose()
         # —— 计量收尾：记录网关优先、原生兜底、互斥不双记（计划 §5.2 / §5.5） ——
         # 网关在自己的会话里写账本，可能比内核退出晚几十毫秒：短暂等一下再判权。
         authority = "none"
@@ -1210,13 +1238,15 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         if committed and status == "complete" and prepared.persist_session and not used_mcp:
             block, parse_error = task_card_service.parse_task_card(raw_text)
             if block is not None:
-                await task_card_service.apply_block(
+                block = task_card_service.scrub_block(block, prepared.run.secrets)
+                card = await task_card_service.apply_block(
                     prepared.conversation.id,
                     message.id,
                     block,
                     prepared.run.id,
                     source="fence",
                 )
+                _publish_task_card(prepared, card)
             elif prepared.run.task_card_block:
                 # 围栏没写 / 写坏：用适配器从内核任务工具归一的快照兜底。
                 if parse_error:
@@ -1227,13 +1257,17 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                     prepared.run.task_card_block
                 )
                 if kernel_block is not None:
-                    await task_card_service.apply_block(
+                    kernel_block = task_card_service.scrub_block(
+                        kernel_block, prepared.run.secrets
+                    )
+                    card = await task_card_service.apply_block(
                         prepared.conversation.id,
                         message.id,
                         kernel_block,
                         prepared.run.id,
                         source="kernel",
                     )
+                    _publish_task_card(prepared, card)
                 else:
                     logger.warning("内核任务卡快照不合法，已忽略：%s", kernel_error)
             elif parse_error:

@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from typing import Any
+from urllib.parse import parse_qsl, urlparse
 
 from .security import decrypt, encrypt, mask
 
@@ -105,6 +106,42 @@ def with_notice(system_prompt: str | None, credentials: dict[str, str]) -> str |
     return f"{system_prompt}\n\n{block}" if system_prompt else block
 
 
+def secret_variants(values: Iterable[Any]) -> list[str]:
+    """把一组敏感值展开成实际要擦除的文本。
+
+    除了原值，还要覆盖两类常见写法：
+
+    * ``Authorization: Bearer <token>`` / ``Basic <token>`` / ``Token <token>``
+      —— 服务端 / 模型经常只回显方案后面的裸 token；
+    * URL query 里的值（见 :func:`url_secret_values`），例如 ``?token=...``。
+
+    只做字符串替换，不解析、不验证值本身；空值跳过。
+    """
+    out: list[str] = []
+    for value in values:
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        out.append(text)
+        scheme, _, rest = text.partition(" ")
+        if scheme.lower() in {"bearer", "basic", "token"} and rest.strip():
+            out.append(rest.strip())
+    return list(dict.fromkeys(out))
+
+
+def url_secret_values(url: str | None) -> list[str]:
+    """从 URL 的 query 里取值作为擦除候选（只取值，不取键）。"""
+    if not url:
+        return []
+    try:
+        query = urlparse(str(url)).query
+    except ValueError:
+        return []
+    return [value for _, value in parse_qsl(query, keep_blank_values=False) if value]
+
+
 def scrub(text: str | None, secrets: Iterable[str]) -> str | None:
     """把文本里出现的凭据值抹成 ``***``（命令回显、日志与模型输出共用一份实现）。"""
     if not text:
@@ -151,6 +188,8 @@ __all__ = [
     "reads",
     "scrub",
     "scrub_event",
+    "secret_variants",
+    "url_secret_values",
     "validate_name",
     "with_notice",
 ]

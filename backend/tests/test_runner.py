@@ -17,8 +17,9 @@ import pytest
 
 from app.agents.base import AgentContext, AgentDefinition, Capabilities, Invocation, Runtime
 from app.agents.events import log, text_delta
+from app.agents.mcp import McpServerSpec
 from app.runtime import processes, runner
-from app.runtime.manager import registry
+from app.runtime.manager import ActiveRun, registry
 from app.runtime.runner import _StreamLines
 from app.settings import get_settings
 
@@ -26,6 +27,76 @@ FAKE_LONG_LINE_AGENT = str(Path(__file__).parent / "fakes" / "fake_long_line_age
 FAKE_LURKING_CHILD = str(Path(__file__).parent / "fakes" / "fake_lurking_child.py")
 FAKE_RPC_CHILD = str(Path(__file__).parent / "fakes" / "fake_rpc_child.py")
 FAKE_DEAF_CHILD = str(Path(__file__).parent / "fakes" / "fake_deaf_child.py")
+
+
+async def test_api_stream_is_closed_when_cancelled():
+    """取消时 aclosing 必须触发 API 内核 stream() 的 finally（关 MCP 子进程）。"""
+    closed = asyncio.Event()
+
+    class FakeApiAgent(AgentDefinition):
+        id = "fake-api"
+        name = "假 API 内核"
+        description = "测试用"
+        runtime = Runtime.API
+        capabilities = Capabilities()
+
+        def build_invocation(self, ctx: AgentContext) -> Invocation:  # pragma: no cover
+            raise NotImplementedError
+
+        def parse_line(self, line: str, ctx: AgentContext):  # pragma: no cover
+            return ()
+
+        async def stream(self, ctx: AgentContext):
+            try:
+                yield text_delta("first")
+                yield text_delta("second")
+            finally:
+                closed.set()
+
+    run = ActiveRun(id="run-1", conversation_id="conv-1", agent_name="测试")
+    run.cancel_event.set()
+    events = [
+        event
+        async for event in runner.stream_run(
+            FakeApiAgent(), AgentContext(agent_id="a", agent_name="a"), run
+        )
+    ]
+    assert closed.is_set()
+    assert events[-1].type.value == "run.finished"
+    assert events[-1].payload["status"] == "cancelled"
+
+
+def test_run_secrets_includes_mcp_env_and_headers():
+    """MCP 的 env / header / URL query 值都要进入事件擦除列表（铁律 6）。"""
+    spec = McpServerSpec(
+        name="假服务器",
+        slug="fake",
+        url="https://mcp.example/sse?token=sk-url",
+        env={"DEMO_ENV_TOKEN": "sk-env"},
+        headers={"Authorization": "Bearer sk-header"},
+    )
+    ctx = AgentContext(
+        agent_id="a",
+        agent_name="a",
+        api_key="sk-gateway",
+        credentials={"DEMO_CRED": "sk-cred"},
+        mcp_servers=[spec],
+    )
+    secrets = runner.run_secrets(ctx)
+    assert "sk-env" in secrets
+    assert "Bearer sk-header" in secrets
+    assert "sk-header" in secrets  # 方案后的裸 token 也要擦
+    assert "sk-url" in secrets  # URL query 里的 token
+    assert "sk-gateway" in secrets
+    assert "sk-cred" in secrets
+
+
+def test_secret_variants_expand_scheme_and_url_query():
+    from app.credentials import secret_variants, url_secret_values
+
+    assert secret_variants(["Bearer sk-header"]) == ["Bearer sk-header", "sk-header"]
+    assert secret_variants(["Basic abc123"]) == ["Basic abc123", "abc123"]
+    assert url_secret_values("https://x/sse?token=sk-url&empty=") == ["sk-url"]
 
 
 async def test_readline_default_limit_rejects_a_long_line():

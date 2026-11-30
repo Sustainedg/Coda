@@ -61,7 +61,7 @@ model_catalog.py                                                   models.dev �
 
 | 规则 | 理由 |
 | --- | --- |
-| 适配器**不得** import `api/runtime/db/models/settings`；只能依赖 `agents/` 内的叶子（base/events/skills/mcp/metering/builtin/util）、标准库与 `httpx` | 适配器是叶子。一旦它能读数据库或读全局配置，就无法独立测试，也无法保证"新增智能体不动框架" |
+| 适配器**不得** import `api/runtime/db/models/settings`；只能依赖 `agents/` 内的叶子（base/events/skills/mcp/metering/builtin/util）、明确声明为叶子的 `app.egress` / `app.credentials`、标准库与 `httpx`；**其余 `app.*` 一律禁止** | 适配器是叶子。一旦它能读数据库或读全局配置，就无法独立测试，也无法保证"新增智能体不动框架"。`egress` / `credentials` 是平台级的两个叶子工具（网络出口过滤 / 密钥擦除），内部只依赖更底层的 `settings` / `security`，不反向依赖上层；把这两个例外显式写进白名单，比留一个漏风的黑名单可审查 |
 | IM 平台适配器**不得** import 上层；`cryptography` 只允许经 `im/crypto.py` | 与智能体适配器同理；把平台协议细节（企业微信 AES）收进一个叶子工具模块，依赖清单才精确可控 |
 | 适配器**不得**自己持久化 | 持久化是 `service.consume_run` 的职责；适配器只产出事件。这样才能保证"换个存储不影响任何适配器" |
 | `api/` 保持薄 | 参数校验用 `schemas.py`，业务决策在 `runtime/`。这样同一套逻辑既能被 REST 复用，也能被未来的 WebSocket/CLI 复用 |
@@ -72,7 +72,7 @@ model_catalog.py                                                   models.dev �
 
 `backend/tests/test_architecture.py` 把上述规则固化成了断言：
 
-- 适配器模块 AST 里出现指向上层模块的导入（如 `from ...models import ...`、`import app.runtime`）→ 测试失败；
+- 适配器模块 AST 里出现**不在白名单**的 `app.*` 导入（如 `from ...models import ...`、`import app.runtime`、`from ...collab import ...`）→ 测试失败；白名单是 `agents`、`app.egress`、`app.credentials`；
 - 事件枚举与测试内登记的协议集合（`DOCUMENTED_EVENTS`）不一致 → 测试失败；
   文档里的三处事件清单由 `backend/tests/test_docs_consistency.py` 单独校验（`test_architecture.py` 不解析 Markdown）；
 - `api/` 或 `runtime/` 里出现硬编码的适配器 id → 测试失败；
@@ -134,8 +134,10 @@ POST /api/conversations/{id}/messages
 | `error` | `text` | 可展示的错误 |
 | `run.finished` | `payload.status ∈ ok/error/cancelled` | 终态 |
 
-框架额外产出两个传输层事件：`turn.started`（`runtime/service.start_run()` 在启动后台运行前同步发出，
-携带 run_id 与消息 id）与 `stream.closed`（`transport/sse.py`，收尾）。**适配器不允许产出这两个。**
+框架额外产出三个传输层事件：`turn.started`（`runtime/service.start_run()` 在启动后台运行前同步发出，
+携带 run_id 与消息 id）、`task_card`（`runtime/service._publish_task_card()` 与
+`api/task_cards_internal.py` 在卡片落库后发出，携带 `payload.card` 快照）与
+`stream.closed`（`transport/sse.py`，收尾）。**适配器不允许产出这三个。**
 
 新增事件类型 = 改公共协议，必须同步四处：`events.py` → `service.consume_run` → 前端
 `types.ts` + `applyAgentEvent` → `docs/架构/architecture.md`；`test_architecture.py` 会拦住枚举漏改，
@@ -160,6 +162,8 @@ POST /api/conversations/{id}/messages
 
 可选钩子（默认不实现即关闭，与 `resume_supported(ctx)` 同类）：
 
+- `skill_prompt(ctx, *, skills_root)`：进程内内核把分配到的技能渲染成
+  `<available_skills>` 提示词块；默认 `None`，CLI 内核继续由自己扫描技能目录。
 - `discover_models()`：向内核查询当前账号可用的模型清单（`list[str] | None`）。
   默认 `None` = 不支持；支持的适配器（如 CodeBuddy）由 `GET /api/agent-types/{id}/models`
   显式触发，可能起子进程，**禁止**放进列表 / 详情这类普通请求路径。
@@ -179,7 +183,7 @@ POST /api/conversations/{id}/messages
 | `native_system_prompt` | 人格作为原生 system prompt 传入；为 False 时框架把人格折进 prompt |
 | `tools` / `permission_modes` | 仅作能力徽标展示与对应配置项渲染，并提示用户该适配器能用哪些选项 |
 | `mcp` | 该内核支持 MCP：适配器**必须**实现 `discover_mcp_servers()` 与 `mcp_mount()`（有架构守卫测试）；框架按 `mcp_mount` 把智能体分配到的 MCP 服务器写进隔离目录 / 工作目录 |
-| `skills` | 该内核支持技能：适配器**必须**实现 `skill_roots()` / `discover_skills()` / `skill_mount()` |
+| `skills` | 该内核支持技能：适配器**必须**实现 `skill_mount()`（有架构守卫测试）。有原生技能目录的内核再实现 `skill_roots()` / `discover_skills()`；进程内内核没有原生目录，用 `skill_prompt()` + `read_skill` 加载分配到的技能。**能力判定只看这个声明，不从技能根推断。** |
 | `working_directory` | 为每个对话分配独立工作目录并作为 cwd |
 | `recording_gateway` | 该内核**接受任意形式的 base_url 覆盖**（环境变量 / 配置文件 / 命令行），可接入记录网关；它是「有没有注入缝」的唯一判据（`base_url_env` 只是其中一种实现），影响记录网关的启用判定，不改变调用代码 |
 
@@ -207,7 +211,8 @@ OAuth 登录态直通」）、
 `workspace_dir`(cwd)、`session_id`（续接或 `None`）、`history`（回放用的历史轮次）、`prompt`（本轮输入）。
 另有 `skills` / `mcp_servers`（框架按分配注入的技能与 MCP 服务器）与 `home_dir`（框架物化好的
 内核隔离配置目录，技能与 MCP 共用同一个「家」）；`task_card_mcp` 是只读标记，表示本轮是否挂了
-平台内部任务进度卡 server，适配器据此只预允许对应工具、不要放开整个 server。
+平台内部任务进度卡 server，适配器据此只预允许对应工具、不要放开整个 server；`auxiliary=True`
+表示起标题这类辅助运行，适配器应跳过技能索引、MCP 连接与工具。
 MCP 的 `env` / `headers` 值可能含密钥，**适配器不得写进提示词 / 日志 / 事件**。另有 `context_limit_tokens` / `context_trigger_tokens`
 （平台解析出的原生压缩上限 / 阈值）：适配器据此生成内核自己的压缩配置（Claude Code 环境变量、
 Codex `-c` 覆盖），为空 = 不干预。

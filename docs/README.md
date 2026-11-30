@@ -66,7 +66,7 @@
 | [`conversation-members.md`](计划任务/conversation-members.md) | 对话成员（多用户共聊 + 成员智能体）方案，待开工 |
 | [`desktop-remote-device.md`](计划任务/desktop-remote-device.md) | 桌面端免登录 + 连接远程设备方案，待开工 |
 | [`skills-versioning-plan.md`](计划任务/skills-versioning-plan.md) | 技能版本管理方案，待开工 |
-| [`openai-harness-mcp-skills-plan.md`](计划任务/openai-harness-mcp-skills-plan.md) | 进程内 OpenAI 兼容内核接入 MCP 与技能方案，尚未开工 |
+| [`openai-harness-mcp-skills-plan.md`](计划任务/openai-harness-mcp-skills-plan.md) | 进程内 OpenAI 兼容内核接入 MCP 与技能：P1–P4 已实现（2026-11-30），文档保留为设计记录 |
 | [`qwen-code-cli.md`](计划任务/qwen-code-cli.md) | Qwen Code CLI 接入方案，适配器尚未落地 |
 | [`minimax-code-cli-plan.md`](计划任务/minimax-code-cli-plan.md) | MiniMax Code CLI 接入方案，适配器尚未落地 |
 | [`统一内容存储设计方案.md`](计划任务/统一内容存储设计方案.md) | 内容库（按 owner 隔离 + 内容寻址）方案，待产品拍板「项目」边界 |

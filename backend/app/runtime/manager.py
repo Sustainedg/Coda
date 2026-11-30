@@ -49,6 +49,9 @@ class ActiveRun:
     #: CLI 适配器从内核自带任务工具归一出的一份平台卡片块（见 ``AgentRun.task_card_block``）；
     #: 收尾时作为围栏 / MCP 之后的兜底应用。只存在于进程内，不写数据库。
     task_card_block: dict[str, Any] | None = None
+    #: 本轮要从模型文本里擦除的敏感值（凭据 / 网关密钥 / MCP env+header）。
+    #: 只用于任务卡这类不经 :func:`runner.scrub_event` 的写入路径；不进快照 / 日志。
+    secrets: list[str] = field(default_factory=list, repr=False)
     #: 本轮轨迹采集器（实现是 ``runtime.trace.TraceRecorder``，契约是 ``TraceSink``）；
     #: 未开调试时为 ``None``。记录网关转发时按 ``run_id`` 反查它，把 CLI 内核真实报文
     #: 补进同一条轨迹。只依赖叶子层的协议，不把轨迹的存储实现压进运行表。

@@ -15,6 +15,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any, AsyncIterator, ClassVar, Iterable, Protocol, Sequence
 
 from .events import AgentEvent, EventType
@@ -344,6 +345,8 @@ class AgentContext:
     #: 本轮是否挂了平台内部的任务进度卡 MCP server（由运行层在物化前设置）。
     #: 适配器据此只预允许这一个工具，避免非任务卡轮次也写权限配置。
     task_card_mcp: bool = False
+    #: 辅助运行（起标题等）：跳过技能索引、MCP 连接与工具，避免无谓的启动与 token。
+    auxiliary: bool = False
     #: 可选的轨迹采集器（``None`` = 本轮没开调试，适配器零开销、零写库）。
     #: 协议见 :class:`TraceSink`，实现见 ``runtime.trace.TraceRecorder``。
     trace: TraceSink | None = None
@@ -717,6 +720,15 @@ class AgentDefinition(ABC):
         技能在各内核里怎么被调用是**适配器**的知识：Claude Code 走内置的 ``Skill`` 工具，
         别家可能压根没有可识别的形式。框架在统计技能用量时只问这一句，命中才算一次调用 ——
         默认不识别，未声明该能力的内核不会被计入技能调用。
+        """
+        return None
+
+    def skill_prompt(self, ctx: AgentContext, *, skills_root: Path) -> str | None:
+        """把分配给本内核的技能渲染成提示词块；``None`` = 不通过提示词加载技能。
+
+        CLI 内核由内核自己扫描技能目录，不需要这个钩子；进程内内核没有原生技能机制，
+        用索引 + ``read_skill`` 工具实现渐进披露。框架在物化完成后调用它，并把返回的
+        文本追加到 ``ctx.system_prompt``。
         """
         return None
 

@@ -12,7 +12,7 @@ from typing import AsyncIterator, Callable
 
 from ..agents import AgentContext, AgentDefinition, AgentRun, Runtime
 from ..agents.events import AgentEvent, error, log, run_finished, run_started
-from ..credentials import scrub, scrub_event
+from ..credentials import scrub, scrub_event, secret_variants, url_secret_values
 from ..egress import proxy_env_for_subprocess
 from ..settings import get_settings
 from .kernel_network import apply_to_run_env
@@ -89,15 +89,28 @@ def _spawn_argv(
 
 
 def _run_secrets(ctx: AgentContext) -> list[str]:
-    """本次运行要从事件文本里擦掉的敏感值：智能体的凭据 + 网关 API 密钥。
+    """本次运行要从事件文本里擦掉的敏感值：智能体凭据 + 网关密钥 + MCP 密钥。
 
-    两者都可能被子进程回显（stderr、工具输出），因此都要过 :func:`scrub_event`，
-    否则会经 log / error 事件进 SSE 与数据库（铁律 6：明文密钥禁止进日志 / SSE payload）。
+    这些值都可能被内核 / 子进程回显（stderr、工具输出），因此都要过
+    :func:`scrub_event`，否则会经 log / error 事件进 SSE 与数据库
+    （铁律 6：明文密钥禁止进日志 / SSE payload）。
     """
-    secrets = list(ctx.credentials.values()) if ctx.credentials else []
+    secrets: list[str] = []
+    if ctx.credentials:
+        secrets.extend(str(value) for value in ctx.credentials.values() if value)
     if ctx.api_key:
         secrets.append(ctx.api_key)
-    return secrets
+    for spec in ctx.mcp_servers or []:
+        secrets.extend(
+            secret_variants([*spec.env.values(), *spec.headers.values()])
+        )
+        secrets.extend(url_secret_values(spec.url))
+    return list(dict.fromkeys(secrets))
+
+
+def run_secrets(ctx: AgentContext) -> list[str]:
+    """公开别名：给需要自行擦除模型文本的调用方（如任务卡写入口）复用同一份口径。"""
+    return _run_secrets(ctx)
 
 
 class _StreamLines:
@@ -192,14 +205,17 @@ async def stream_run(
     deadline = None if limit is None else asyncio.get_event_loop().time() + limit
     if definition.runtime is Runtime.API:
         timed_out = False
-        async for event in definition.stream(ctx):
-            if run.cancel_event.is_set():
-                break
-            if deadline is not None and asyncio.get_event_loop().time() > deadline:
-                timed_out = True
-                yield error(f"运行已超过 {limit} 秒上限，被强制终止")
-                break
-            yield scrub_event(event, _run_secrets(ctx))
+        # 用 aclosing 保证 break / 超时 / 取消时生成器的 finally 一定执行：
+        # 进程内内核会在 finally 里关掉 MCP 子进程与 HTTP 连接（铁律 10）。
+        async with contextlib.aclosing(definition.stream(ctx)) as stream:
+            async for event in stream:
+                if run.cancel_event.is_set():
+                    break
+                if deadline is not None and asyncio.get_event_loop().time() > deadline:
+                    timed_out = True
+                    yield error(f"运行已超过 {limit} 秒上限，被强制终止")
+                    break
+                yield scrub_event(event, _run_secrets(ctx))
         if timed_out:
             yield run_finished("error")
         else:

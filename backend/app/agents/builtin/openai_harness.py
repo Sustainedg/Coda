@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from pathlib import Path
 from typing import Any, AsyncIterator, Iterable
 
 import httpx
@@ -29,19 +30,34 @@ from ..events import (
     AgentEvent,
     context_usage,
     error,
+    log,
     text_delta,
     thinking_delta,
     tool_call,
     tool_result,
     usage,
 )
-from ..registry import register_agent
-from .harness_tools import ToolError, WorkspaceTools
+from ..mcp import McpMount
 from ..metering import PROTOCOL_OPENAI_CHAT
+from ..registry import register_agent
+from ..skills import SkillMount
+from .harness_mcp import McpPool
+from .harness_skills import (
+    READ_SKILL_SPEC,
+    SkillReadError,
+    SkillReader,
+    render_skill_index,
+)
+from .harness_tools import ToolError, WorkspaceTools
+from .util import kernel_http_client
 from ...credentials import scrub
 from ...egress import wrap_client
 
 DEFAULT_MAX_STEPS = 12
+
+#: 技能与 MCP 共用的对话隔离目录名；两者必须一致（AGENTS.md §3.9）。
+_HOME_NAME = "openai-harness-home"
+_SKILLS_SUBDIR = "skills"
 
 #: 轨迹里允许原样保留的 HTTP 头（其余一律掩码为 ``***``）。
 _TRACE_SAFE_HEADERS = {
@@ -101,9 +117,11 @@ class OpenAIHarnessBase(AgentDefinition):
         sessions=False,  # 由数据库回放对话记录（transcript）
         native_system_prompt=True,
         tools=True,
-        mcp=False,
+        # 进程内内核自己实现 MCP 客户端与技能索引（见 harness_mcp / harness_skills）。
+        mcp=True,
         permission_modes=False,
         working_directory=True,
+        skills=True,
         # 接受 OPENAI_BASE_URL 覆盖。API 内核自己已采集真实请求 / 响应，
         # 网关只负责记账、**不重复写轨迹**（见 service 的 capture_trace 判定）。
         recording_gateway=True,
@@ -145,6 +163,30 @@ class OpenAIHarnessBase(AgentDefinition):
             FieldType.KEYVALUE,
             advanced=True,
         ),
+        ConfigField(
+            "mcp_connect_timeout",
+            "MCP 连接超时（秒）",
+            FieldType.NUMBER,
+            default=15,
+            advanced=True,
+            help="单个 MCP 服务器连接 / 握手 / 列出工具的上限；失败只告警，不影响对话。",
+        ),
+        ConfigField(
+            "mcp_call_timeout",
+            "MCP 调用超时（秒）",
+            FieldType.NUMBER,
+            default=120,
+            advanced=True,
+            help="单次 MCP 工具调用的上限；超时会返回错误结果，模型可以继续。",
+        ),
+        ConfigField(
+            "mcp_max_tools",
+            "MCP 工具上限",
+            FieldType.NUMBER,
+            default=64,
+            advanced=True,
+            help="本轮回灌给模型的 MCP 工具数量上限，避免弱模型在过多工具间选错。",
+        ),
     )
 
     def availability(self) -> Availability:
@@ -157,19 +199,14 @@ class OpenAIHarnessBase(AgentDefinition):
     def network_client(self, ctx: AgentContext) -> httpx.AsyncClient:
         """按内核的网络设置创建客户端；默认模式仍走 ``create_client``。
 
-        * ``direct``：``trust_env=False``，不让环境里的代理变量偷偷生效；
-        * ``proxy``：显式指定代理地址；
-        * ``inherit``：保持既有行为（默认信任环境变量），测试替换 ``create_client`` 也走这里。
+        ``direct`` / ``proxy`` / ``inherit`` 三分支与 MCP 传输共用
+        :func:`kernel_http_client`，避免两条链路各走一套网络设置。
         """
-        if ctx.network_mode == "direct":
-            return httpx.AsyncClient(
-                timeout=httpx.Timeout(600.0, connect=20.0), trust_env=False
-            )
-        if ctx.network_mode == "proxy" and ctx.network_proxy:
-            return httpx.AsyncClient(
-                timeout=httpx.Timeout(600.0, connect=20.0), proxy=ctx.network_proxy
-            )
-        return self.create_client()
+        return kernel_http_client(
+            ctx,
+            timeout=httpx.Timeout(600.0, connect=20.0),
+            factory=self.create_client,
+        )
 
     # -- HTTP 请求 -----------------------------------------------------------
 
@@ -192,15 +229,26 @@ class OpenAIHarnessBase(AgentDefinition):
         messages.append({"role": "user", "content": ctx.prompt})
         return messages
 
-    def request_payload(self, ctx: AgentContext, messages: list[dict[str, Any]]) -> dict[str, Any]:
+    def request_payload(
+        self,
+        ctx: AgentContext,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         options = ctx.options
+        if tools is None:
+            tools = self.tool_specs(ctx) or []
         payload: dict[str, Any] = {
             "model": ctx.model or self.default_model,
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "tools": self.tool_specs(ctx),
         }
+        # 空工具列表时省略 ``tools`` 字段：辅助运行（起标题）不需要工具，
+        # 部分网关对 ``tools: null`` 也会报 400。
+        if tools:
+            payload["tools"] = tools
         if options.get("temperature") is not None:
             payload["temperature"] = float(options["temperature"])
         if options.get("max_tokens"):
@@ -213,6 +261,40 @@ class OpenAIHarnessBase(AgentDefinition):
         from .harness_tools import TOOL_SPECS
 
         return list(TOOL_SPECS)
+
+    # -- 技能 / MCP 物化声明 --------------------------------------------------
+
+    def skill_mount(self, ctx: AgentContext) -> SkillMount:
+        """进程内内核没有原生技能目录；技能物化进对话隔离目录的 ``skills/``。"""
+        return SkillMount(home_name=_HOME_NAME, skills_subdir=_SKILLS_SUBDIR)
+
+    def mcp_mount(self, ctx: AgentContext) -> McpMount:
+        """写一份**不含密钥**的清单。
+
+        进程内内核不读配置文件；这份清单有两个用途：强制建出隔离家目录
+        （任务进度卡凭据需要），以及排障 / 轨迹里能看到本轮挂了哪些服务器。
+        """
+        manifest = [
+            {"name": spec.name, "slug": spec.slug, "transport": spec.transport}
+            for spec in ctx.mcp_servers or []
+        ]
+        return McpMount(
+            home_name=_HOME_NAME,
+            files={
+                "mcp-servers.json": json.dumps(
+                    manifest, ensure_ascii=False, indent=2
+                )
+            },
+        )
+
+    def skill_prompt(self, ctx: AgentContext, *, skills_root: Path) -> str | None:
+        return render_skill_index(skills_root, ctx.skills)
+
+    def skill_invocation(self, tool_name: str, tool_input: dict[str, Any]) -> str | None:
+        if tool_name != "read_skill":
+            return None
+        name = tool_input.get("name")
+        return str(name) if isinstance(name, str) and name.strip() else None
 
     def http_headers(self, ctx: AgentContext) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -237,48 +319,106 @@ class OpenAIHarnessBase(AgentDefinition):
         totals: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
         url = self.chat_completions_url(ctx)
 
-        async with wrap_client(self.network_client(ctx), extra_hosts=[url]) as client:
-            for step in range(max_steps + 1):
-                payload = self.request_payload(ctx, messages)
-                if step == max_steps:
-                    payload.pop("tools", None)
-                collected: dict[str, Any] = {"content": "", "reasoning": "", "tool_calls": []}
-                try:
-                    async for event in self._stream_request(
-                        client, url, payload, ctx, collected, totals, step=step
+        # 辅助运行（起标题）不发工具、不连 MCP、不注入技能索引。
+        tools: list[dict[str, Any]] = (
+            [] if ctx.auxiliary else list(self.tool_specs(ctx) or [])
+        )
+        skill_reader: SkillReader | None = None
+        if not ctx.auxiliary and ctx.skills:
+            skills_root = (
+                Path(ctx.home_dir) / _SKILLS_SUBDIR if ctx.home_dir else None
+            )
+            skill_reader = SkillReader(skills_root, ctx.skills)
+            tools.append(READ_SKILL_SPEC)
+
+        pool = McpPool(
+            ctx,
+            connect_timeout=float(ctx.option("mcp_connect_timeout", 15) or 15),
+            call_timeout=float(ctx.option("mcp_call_timeout", 120) or 120),
+            max_tools=int(ctx.option("mcp_max_tools", 64) or 64),
+            # inherit 模式下复用网关客户端的工厂（测试替换 create_client 也生效）；
+            # direct / proxy 由 kernel_http_client 统一处理。
+            client_factory=self.create_client,
+        )
+        try:
+            if not ctx.auxiliary and ctx.mcp_servers:
+                for warning in await pool.connect_all():
+                    yield log(f"MCP：{warning}", "warn")
+                tools.extend(pool.tool_specs())
+            secrets = self._tool_secrets(ctx, pool)
+
+            async with wrap_client(
+                self.network_client(ctx), extra_hosts=[url]
+            ) as client:
+                for step in range(max_steps + 1):
+                    payload = self.request_payload(ctx, messages, tools=tools)
+                    if step == max_steps:
+                        payload.pop("tools", None)
+                    collected: dict[str, Any] = {
+                        "content": "",
+                        "reasoning": "",
+                        "tool_calls": [],
+                    }
+                    try:
+                        async for event in self._stream_request(
+                            client, url, payload, ctx, collected, totals, step=step
+                        ):
+                            yield event
+                    except httpx.HTTPStatusError as exc:
+                        body = exc.response.text[:500]
+                        yield error(f"网关返回 {exc.response.status_code}：{body}")
+                        return
+                    except httpx.HTTPError as exc:
+                        yield error(f"网关请求失败：{exc}")
+                        return
+
+                    calls = collected["tool_calls"]
+                    if not calls:
+                        break
+
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": collected["content"] or None,
+                            "tool_calls": [
+                                {
+                                    "id": c["id"],
+                                    "type": "function",
+                                    "function": {
+                                        "name": c["name"],
+                                        "arguments": c["arguments"],
+                                    },
+                                }
+                                for c in calls
+                            ],
+                        }
+                    )
+                    async for event in self._execute_tools(
+                        calls,
+                        workspace,
+                        messages,
+                        ctx,
+                        skill_reader=skill_reader,
+                        pool=pool,
+                        secrets=secrets,
                     ):
                         yield event
-                except httpx.HTTPStatusError as exc:
-                    body = exc.response.text[:500]
-                    yield error(f"网关返回 {exc.response.status_code}：{body}")
-                    return
-                except httpx.HTTPError as exc:
-                    yield error(f"网关请求失败：{exc}")
-                    return
-
-                calls = collected["tool_calls"]
-                if not calls:
-                    break
-
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": collected["content"] or None,
-                        "tool_calls": [
-                            {
-                                "id": c["id"],
-                                "type": "function",
-                                "function": {"name": c["name"], "arguments": c["arguments"]},
-                            }
-                            for c in calls
-                        ],
-                    }
-                )
-                async for event in self._execute_tools(calls, workspace, messages, ctx):
-                    yield event
+        finally:
+            # 无论正常结束、提前 return 还是被取消，都要收掉 MCP 子进程 / HTTP 连接。
+            await pool.close()
 
         if totals["prompt_tokens"] or totals["completion_tokens"]:
             yield usage(**totals)
+
+    def _tool_secrets(self, ctx: AgentContext, pool: McpPool) -> list[str]:
+        """工具输出回填前要擦掉的值：智能体凭据 + 网关密钥 + MCP env / header。"""
+        secrets: list[str] = []
+        if ctx.credentials:
+            secrets.extend(str(value) for value in ctx.credentials.values() if value)
+        if ctx.api_key:
+            secrets.append(ctx.api_key)
+        secrets.extend(pool.secrets())
+        return list(dict.fromkeys(secrets))
 
     async def _stream_request(
         self,
@@ -394,28 +534,40 @@ class OpenAIHarnessBase(AgentDefinition):
         workspace: WorkspaceTools,
         messages: list[dict[str, Any]],
         ctx: AgentContext,
+        *,
+        skill_reader: SkillReader | None = None,
+        pool: McpPool | None = None,
+        secrets: Iterable[str] = (),
     ) -> AsyncIterator[AgentEvent]:
         # 工具输出可能回显凭据值（如 printenv），回填给模型的 messages 前先擦掉，
         # 否则模型在后续推理的上下文里能看到明文（事件流已有 scrub_event，这里补 messages 侧）。
-        secrets = list(ctx.credentials.values()) if ctx.credentials else []
-        if ctx.api_key:
-            secrets.append(ctx.api_key)
+        secret_list = list(secrets)
         for call in calls:
             name = call["name"] or "tool"
             try:
                 arguments = json.loads(call["arguments"] or "{}")
             except json.JSONDecodeError:
                 arguments = {}
+            if not isinstance(arguments, dict):
+                arguments = {}
             yield tool_call(name, call["id"], **arguments)
             try:
-                output = await workspace.call(name, arguments)
-                is_error = False
-            except ToolError as exc:
+                if name == "read_skill" and skill_reader is not None:
+                    output = skill_reader.call(**arguments)
+                    is_error = False
+                elif pool is not None and pool.owns(name):
+                    result = await pool.call(name, arguments)
+                    output, is_error = result.text, result.is_error
+                else:
+                    output = await workspace.call(name, arguments)
+                    is_error = False
+            except (ToolError, SkillReadError) as exc:
                 output, is_error = str(exc), True
-            except TypeError as exc:
+            except (TypeError, ValueError, AttributeError) as exc:
+                # 模型可能把 name/path 传成数字 / 对象；不能因为一次坏入参把整轮打崩。
                 output, is_error = f"工具入参不合法：{exc}", True
-            if secrets:
-                output = scrub(output, secrets)
+            if secret_list:
+                output = scrub(output, secret_list)
             yield tool_result(call["id"], output, is_error)
             messages.append(
                 {

@@ -183,6 +183,25 @@ def test_strip_task_card_from_parts_handles_cross_part_fence():
     assert any(part.get("kind") == "thinking" and part.get("text") == "思考" for part in cleaned)
 
 
+def test_scrub_block_cleans_title_and_item_text():
+    block = {
+        "action": "create",
+        "title": "token sk-secret",
+        "items": [
+            {"id": "t1", "text": "key sk-secret", "status": "pending"},
+            {"id": "t2", "text": "不涉及", "status": "completed"},
+        ],
+    }
+    cleaned = tc.scrub_block(block, ["sk-secret"])
+    assert cleaned["title"] == "token ***"
+    assert cleaned["items"][0]["text"] == "key ***"
+    assert cleaned["items"][0]["id"] == "t1"
+    assert cleaned["items"][1]["text"] == "不涉及"
+    # 不改原块；没有密钥时原样返回。
+    assert block["title"] == "token sk-secret"
+    assert tc.scrub_block(block, []) is block
+
+
 def test_parse_task_card_valid_create_and_update():
     block, error = tc.parse_task_card(
         fenced(

@@ -43,6 +43,10 @@ services:
       CODA_HOST: "0.0.0.0"
       CODA_PORT: "8010"
       CODA_UPDATE_REPO: "Sustainedg/Coda"
+      # 任务进度卡走 MCP 工具通道：声明了 MCP 能力的内核（Claude Code / Codex /
+      # CodeBuddy / Hermes / DeepSeek Harness）在运行中就能上报进度，前端即时显示。
+      # 设为 "0" 回退正文围栏通道（卡片只能等整轮结束才落库）。
+      CODA_TASK_CARD_MCP: "1"
       # 多用户部署：开启鉴权并配置首任管理员，或关闭自助注册。
       CODA_AUTH_ENABLED: "${CODA_AUTH_ENABLED:-true}"
       CODA_REGISTRATION_OPEN: "${CODA_REGISTRATION_OPEN:-true}"

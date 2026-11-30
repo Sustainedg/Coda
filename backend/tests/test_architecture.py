@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,18 +20,11 @@ APP_DIR = Path(__file__).resolve().parent.parent / "app"
 AGENTS_DIR = APP_DIR / "agents"
 BUILTIN_DIR = AGENTS_DIR / "builtin"
 
-#: 适配器（叶子层）不得依赖的上层 / 存储模块
-FORBIDDEN_APP_ROOTS = {
-    "api",
-    "runtime",
-    "db",
-    "models",
-    "schemas",
-    "security",
-    "settings",
-    "bootstrap",
-    "main",
-}
+#: 适配器（叶子层）允许直接依赖的 app 顶层模块白名单。
+#: 除 `agents/*` 外，只有两个明确声明为「叶子工具」的公共模块：
+#: `app.egress`（网络出口过滤）与 `app.credentials`（密钥擦除）。
+#: 白名单之外的 `app.*`（如 `app.collab` / `app.im` / `app.models`）一律视为反向依赖。
+ALLOWED_APP_ROOTS = {"agents", "egress", "credentials"}
 
 #: 规范化事件协议（AGENTS.md 铁律 5）。改这里就等于改协议，必须四处同步。
 DOCUMENTED_EVENTS = {
@@ -89,15 +83,15 @@ def _package_parts(path: Path) -> list[str]:
 
 
 def _forbidden_imports(path: Path) -> list[str]:
-    """返回该文件中违反「适配器不得反向依赖上层」的 import 语句。"""
+    """返回该文件中违反「适配器不得反向依赖非白名单模块」的 import 语句。"""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     package = _package_parts(path)
     violations: list[str] = []
 
     def check_absolute(module: str) -> None:
-        if module == "app" or module.startswith("app."):
-            head = module.split(".")[1] if "." in module else ""
-            if head in FORBIDDEN_APP_ROOTS:
+        if module.startswith("app."):
+            head = module.split(".")[1]
+            if head not in ALLOWED_APP_ROOTS:
                 violations.append(f"import {module}")
 
     for node in ast.walk(tree):
@@ -107,13 +101,19 @@ def _forbidden_imports(path: Path) -> list[str]:
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
             if node.level == 0:
+                if module == "app":
+                    # `from app import collab`：模块名本身是 app，必须看 names。
+                    for alias in node.names:
+                        if alias.name not in ALLOWED_APP_ROOTS:
+                            violations.append(f"from app import {alias.name}")
+                    continue
                 check_absolute(module)
                 continue
             # 相对导入：level=L 表示在当前包基础上向上回退 L-1 层。
             base = package[: len(package) - (node.level - 1)]
-            if not base:  # 指到了 app 顶层的兄弟模块（例如 `from ..models import X`）
+            if not base:  # 指到了 app 顶层的兄弟模块（例如 `from ...models import X`）
                 head = module.split(".")[0] if module else ""
-                if head in FORBIDDEN_APP_ROOTS:
+                if head not in ALLOWED_APP_ROOTS:
                     violations.append(f"from {'.' * node.level}{module} import ...")
     return violations
 
@@ -121,9 +121,30 @@ def _forbidden_imports(path: Path) -> list[str]:
 @pytest.mark.parametrize("path", _adapter_modules(), ids=lambda p: p.name)
 def test_adapters_do_not_depend_on_upper_layers(path: Path):
     assert _forbidden_imports(path) == [], (
-        f"{path.name} 反向依赖了上层模块：{_forbidden_imports(path)}。"
-        "适配器只能依赖 agents/*、标准库与 httpx（AGENTS.md 铁律 2）。"
+        f"{path.name} 反向依赖了非白名单模块：{_forbidden_imports(path)}。"
+        "适配器只能依赖 agents/*、app.egress / app.credentials、标准库与 httpx"
+        "（AGENTS.md 铁律 2）。"
     )
+
+
+def test_architecture_guard_rejects_non_whitelisted_app_imports(tmp_path, monkeypatch):
+    """白名单守卫本身要能抓住 app.collab / app.settings，别只靠黑名单漏过去。"""
+    arch = sys.modules[__name__]
+    monkeypatch.setattr(arch, "APP_DIR", tmp_path / "app")
+    package = tmp_path / "app" / "agents" / "builtin"
+    package.mkdir(parents=True)
+    sample = package / "sample.py"
+
+    sample.write_text("from ...collab import engine\n", encoding="utf-8")
+    assert arch._forbidden_imports(sample) == ["from ...collab import ..."]
+
+    sample.write_text("import app.settings\n", encoding="utf-8")
+    assert arch._forbidden_imports(sample) == ["import app.settings"]
+
+    sample.write_text("from ...egress import wrap_client\n", encoding="utf-8")
+    assert arch._forbidden_imports(sample) == []
+    sample.write_text("from ...credentials import scrub\n", encoding="utf-8")
+    assert arch._forbidden_imports(sample) == []
 
 
 def test_registry_knows_all_builtin_adapters():

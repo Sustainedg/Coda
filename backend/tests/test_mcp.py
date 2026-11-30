@@ -268,6 +268,27 @@ async def test_workspace_only_mount_does_not_create_an_isolated_home(
     assert list(payload["mcpServers"]) == ["assigned"]
 
 
+async def test_prepare_mcp_home_skips_auxiliary_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """起标题等辅助运行不挂 MCP：不查询分配、不写配置、不启动服务。"""
+    definition = _WorkspaceOnlyMcpRuntime()
+
+    async def fake_servers(_session, _profile, **_kwargs):
+        return [spec("assigned")]
+
+    monkeypatch.setattr(mcp_service, "mcp_servers_for_agent", fake_servers)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    ctx = context(workspace_dir=str(workspace), auxiliary=True)
+
+    warnings = await mcp_service.prepare_mcp_home(None, definition, None, None, ctx)
+
+    assert warnings == []
+    assert ctx.mcp_servers == []
+    assert not (workspace / ".gemini" / "settings.json").exists()
+
+
 # --- 接口与端到端 ------------------------------------------------------------
 
 

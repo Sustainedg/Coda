@@ -40,7 +40,9 @@
    禁止在 `runtime/`、`api/`、前端里为某个具体 `type_id` 写分支。
 2. **适配器是叶子节点。** 适配器**禁止** `import` 任何 `app.api.*`、`app.runtime.*`、`app.db.*`、`app.models`。
    它只能依赖 `agents/base.py`、`agents/events.py`、`agents/skills.py`、`agents/mcp.py`、
-   `agents/metering.py`、`agents/builtin/util.py`、标准库与 `httpx`。
+   `agents/metering.py`、`agents/builtin/util.py`、明确声明为叶子的 `app.egress` / `app.credentials`
+   （网络出口过滤 / 密钥擦除）、标准库与 `httpx`。**白名单之外的一切 `app.*` 都算反向依赖**，
+   例如 `app.collab`、`app.im`、`app.settings`、`app.security`（有架构守卫测试）。
 3. **适配器无状态、不碰数据库。** 一次运行所需的一切都从 `AgentContext` 取；解析过程的状态放进 `AgentRun.state`。
 4. **所有可配置项必须声明为 `ConfigField`。** 禁止在 React 里为某个智能体硬编码表单字段。
 5. **事件协议是框架与适配器之间唯一的方言。** 新增事件类型必须**同时**改：
@@ -150,9 +152,10 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 
 ### 3.1 规范化事件协议（`agents/events.py`）
 `run.started · message.delta · thinking.delta · tool.call · tool.result · usage · usage.raw · context.usage · context.window · context.compacted · session · log · error · run.finished`
-外加传输层自有的 `turn.started`（`runtime/service.start_run()` 在启动后台运行前同步发出，携带 run_id 与消息 id）
-与 `stream.closed`（`transport/sse.py` 收尾）。
-**适配器只能产出 `run.started` / `run.finished` 之外的 12 种**（这两个由运行层产出）；`turn.started`/`stream.closed` 由框架产出，适配器不得越权。
+外加传输层自有的 `turn.started`（`runtime/service.start_run()` 在启动后台运行前同步发出，携带 run_id 与消息 id）、
+`task_card`（卡片落库后推送 `payload.card` 快照，MCP 通道一轮可多次）与
+`stream.closed`（`transport/sse.py` 收尾）。
+**适配器只能产出 `run.started` / `run.finished` 之外的 12 种**（这两个由运行层产出）；`turn.started`/`task_card`/`stream.closed` 由框架产出，适配器不得越权。
 新增事件类型必须走铁律 5 的四步同步改动（**文档里有三处清单**：`docs/架构/architecture.md` 的事件表、
 `docs/架构/ai-coding-standard.md` §4.1 的事件表与本节的枚举；`backend/tests/test_docs_consistency.py`
 会校验三处与 `agents/events.py` 一致）。
@@ -191,9 +194,10 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 ### 3.5 `AgentContext` / `AgentRun`
 `AgentContext` 是框架→适配器的唯一输入（`agent_id/name`、`options`、`gateway_url`、`api_key`、
 `credentials`、`auth_style`、`model`、`system_prompt`、`workspace_dir`、`session_id`、`history`、
-`prompt`、`skills`、`mcp_servers`、`home_dir`、`task_card_mcp`、`network_mode` / `network_proxy`
+`prompt`、`skills`、`mcp_servers`、`home_dir`、`task_card_mcp`、`auxiliary`、`network_mode` / `network_proxy`
 （内核级网络设置为 `proxy` / `direct` 时的出口，见 `runtime/kernel_network.py`）），
-用 `ctx.option(key, default)` 取值。
+用 `ctx.option(key, default)` 取值。`auxiliary=True` 表示起标题这类辅助运行：适配器应跳过技能索引、
+MCP 连接与工具，只发一次普通补全。
 `task_card_mcp` 是框架给适配器的只读标记：本轮是否挂了平台内部任务进度卡 server，适配器据此
 只预允许 `mcp__coda-task-card__update_task_card` 这一个工具（不要放开整个 server）。
 `gateway_url` / `api_key` / `auth_style` 由框架从智能体引用的**网关**解密后注入（`runtime/gateway.py:bind_gateway`）；
@@ -257,6 +261,11 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
   `scan_skill_roots(self.skill_roots(), ...)`）、`skill_mount(ctx)`（返回 `None` 表示该内核不支持技能）
   与 `skill_invocation(tool_name, tool_input)`（把一次工具调用识别成技能调用时返回技能 slug，供
   「用量」页统计；默认不识别——「技能调用长什么样」是适配器的知识）。
+- 进程内内核（没有原生技能目录）用 `skill_prompt(ctx, skills_root=…)` 返回一段
+  `<available_skills>` 索引，框架在物化后追加进 `ctx.system_prompt`；适配器再自己提供一个只读的
+  `read_skill` 工具按需读取正文（渐进披露，不把全文塞上下文）。该钩子默认返回 `None`，CLI 内核不受影响。
+- **能力判定只看 `Capabilities.skills`**，不从「有没有声明技能根」推断：`skill_roots()` 只用于
+  扫描本机原生技能 / 安装到原生目录；进程内内核没有根，但照样可以加载分配到的技能。
 - `AgentContext.skills` / `AgentContext.home_dir`：框架注入的「本次运行生效的技能」与
   「物化好的隔离目录」（技能与 MCP 共用同一个「家」），适配器在 `build_invocation()` 里据此
   设置自己的配置目录环境变量。
@@ -282,6 +291,9 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 - `AgentContext.mcp_servers` / `AgentContext.home_dir`：框架解密后注入的「本次运行生效的服务器」与
   「物化好的隔离目录」。密钥只能写进配置物化的产物（`files` / `workspace_files`）。
 - 声明了 `Capabilities.mcp=True` 的适配器**必须**实现 `mcp_mount()`（有架构守卫测试）。
+  `mcp_mount()` 只声明「配置写到哪」；进程内内核不读配置文件，由适配器自己实现最小 MCP 客户端
+  （`openai-harness` 的 `harness_mcp.py`：stdio / Streamable HTTP / 旧 SSE，只做 `tools`），
+  框架仍负责把分配结果解密后放进 `ctx.mcp_servers`、擦除事件里的密钥。
 - **平台内置服务器**（`app/builtin_mcp.py` 的 `BUILTIN_SERVERS`）随平台分发：启动时为每个启用用户
   幂等播种一条（`builtin_key` 标记），连接方式由平台维护、接口拒绝修改、不能删除（不需要时停用）。
   用户只需填写业务参数；平台托管参数用 `BuiltinParam(managed=True, managed_source=…)` 声明来源
@@ -322,6 +334,8 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
    平台「技能市场」的安装目录是其中 `installable` 的一个，通常把 `.skillhub` 单独列一条、
    `source_kind=MARKET_SOURCE`），再用 `agents/skills.py` 的 `scan_skill_roots()` 实现 `discover_skills()`，
    标注来源（`user` / `project` / `plugin` / `system` / `market`），**只读、不得抛错**。
+   进程内内核没有原生技能目录：跳过 `skill_roots()` / `discover_skills()`，改为实现
+   `skill_prompt()` 并提供一个只读的 `read_skill` 工具（参考 `openai_harness.py`）。
 3. 实现 `skill_mount(ctx)`：声明隔离目录名、需要携带的配置文件、要关闭的内核自带技能，
    并在 `build_invocation()` 里把 `ctx.home_dir` 写进对应环境变量（如 `CLAUDE_CONFIG_DIR`）。
    隔离 HOME 时注意内核「跟着 HOME 走的数据」不止技能根：登录态、设备身份等必须留在真实
@@ -415,6 +429,8 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
    `files`（写进隔离配置目录，配 `home_dir` 环境变量使用）或 `workspace_files`（写进工作目录的项目级
    配置）；`home_name` 必须与 `skill_mount()` 一致。要「只认分配到的服务器」就同时关闭内核的其它来源
    （例如给内核加一个「只读这份配置」的命令行开关）。
+   进程内内核不读配置文件：`mcp_mount()` 只写一份不含密钥的清单（用于建家目录 / 排障），
+   真正的连接由适配器自己的客户端直接读 `ctx.mcp_servers`（参考 `harness_mcp.py`）。
 4. 加测试：参照 `backend/tests/test_mcp.py`（解析、物化、隔离变量、密钥只回掩码）。
 
 ---

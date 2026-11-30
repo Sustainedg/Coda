@@ -187,13 +187,29 @@ export function MobileChatPage() {
   const stickRef = useRef(true)
   const stickConversationRef = useRef<string | null>(null)
 
+  /** 卡片与消息分开比较：版本没变就不重渲染整张卡（轮询 / 运行中事件不会闪）。 */
+  const applyTaskCard = useCallback((next: TaskCard | null) => {
+    setTaskCard((prev) => (sameTaskCard(prev, next) ? prev : next))
+  }, [])
+
+  /**
+   * 服务端推送的卡片快照（`task_card` 传输层事件）：MCP 工具在运行中写卡、
+   * 围栏 / 内核快照在收尾落库后都会发。收到就更新，不用等整轮结束再拉详情。
+   */
+  const handleTaskCardEvent = useCallback(
+    (event: AgentEvent) => {
+      if (event.type !== 'task_card') return
+      const card = event.payload?.card
+      // payload.card 缺失多半是旧后端 / 坏事件：忽略，别把已有卡片清空。
+      if (card === undefined) return
+      applyTaskCard((card ?? null) as TaskCard | null)
+    },
+    [applyTaskCard],
+  )
+
   const applyDetail = useCallback((detail: ConversationDetail, resetLive: boolean) => {
     setMessages((prev) => (sameMessageList(prev, detail.messages) ? prev : detail.messages))
-    // 卡片与消息分开比较：版本没变就不重渲染整张卡（3 秒轮询不会闪）。
-    setTaskCard((prev) => {
-      const next = detail.task_card ?? null
-      return sameTaskCard(prev, next) ? prev : next
-    })
+    applyTaskCard(detail.task_card ?? null)
     setActive(detail.conversation)
     if (resetLive) {
       // 主动重开 / 刷新这条对话：旧的实时卡片先撤掉，若仍在运行则让订阅 effect 重新连一次。
@@ -215,7 +231,7 @@ export function MobileChatPage() {
     setRemoteRunning(Boolean(detail.active_run))
     // 最后一条是已完成的助手回复 = 用户正看着它，顺手标已读（桌面端的未读点据此消失）。
     markRead(detail)
-  }, [markRead])
+  }, [markRead, applyTaskCard])
 
   const open = useCallback(
     async (id: string) => {
@@ -390,7 +406,10 @@ export function MobileChatPage() {
     let cancelled = false
     void streamGet<AgentEvent>(
       `/api/conversations/${conversationId}/stream`,
-      (event) => setLive((prev) => (prev ? { ...prev, ...applyAgentEvent(prev, event) } : prev)),
+      (event) => {
+        handleTaskCardEvent(event)
+        setLive((prev) => (prev ? { ...prev, ...applyAgentEvent(prev, event) } : prev))
+      },
       controller.signal,
     )
       .catch((e) => {
@@ -420,7 +439,7 @@ export function MobileChatPage() {
         setLive(null)
       }
     }
-  }, [conversationId, activeRun?.id, busy, syncConversation, attachNonce])
+  }, [conversationId, activeRun?.id, busy, syncConversation, attachNonce, handleTaskCardEvent])
 
   const send = async (
     content: string,
@@ -511,6 +530,7 @@ export function MobileChatPage() {
               setAttachments((prev) => prev.filter((item) => !sent.has(item.rel_path)))
             }
           }
+          handleTaskCardEvent(event)
           setLive((prev) => (prev ? { ...prev, ...applyAgentEvent(prev, event) } : prev))
         },
         controller.signal,

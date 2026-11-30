@@ -1315,6 +1315,22 @@ def transfer_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     monkeypatch.setattr(skill_service, "skill_roots_for_type", fake_roots)
     monkeypatch.setattr(skill_service, "discover_catalog", fake_catalog)
+    # 能力判定看 Capabilities.skills（不再从「有没有技能根」推断）。这里的
+    # custom-cli 是测试替身，用临时根模拟「支持技能的内核」，所以显式打开能力，
+    # 并把能力内核集合收紧到这两个，避免真实注册表里的其它内核混进来。
+    from dataclasses import replace
+
+    from app.agents import get_agent
+
+    custom = get_agent("custom-cli")
+    monkeypatch.setattr(
+        custom, "capabilities", replace(custom.capabilities, skills=True)
+    )
+    monkeypatch.setattr(
+        skill_service,
+        "_skill_capable_type_ids",
+        lambda: ["custom-cli", "claude-code"],
+    )
     return tmp_path
 
 

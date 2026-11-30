@@ -86,6 +86,10 @@ export function applyAgentEvent(state: AgentStreamState, event: AgentEvent): Age
       // 内核原生压缩（如 Claude Code auto-compact）：服务端已同步发一条 log 提醒；
       // 上下文数字等轮询刷新即可（服务端已把快照口径按压缩后重置）。
       return state
+    case 'task_card':
+      // 卡片是对话级状态（页面自己维护），不混进实时气泡；页面在事件回调里
+      // 单独把 payload.card 写进 taskCard，这里保持 live 状态不变。
+      return state
     case 'log':
       return { ...state, logs: [...state.logs, event.text ?? ''] }
     case 'error':

@@ -141,7 +141,7 @@ HOST_PROJECT_DIR=/path/to/projects \
 | `CODA_ADMIN_USERNAME` | — | 首任管理员用户名（首启有效）|
 | `CODA_ADMIN_PASSWORD` | — | 首任管理员密码（首启有效）|
 | `CODA_RUN_TIMEOUT_SECONDS` | 不限时 | 运行超时护栏（普通对话默认不限时，可随时中断）|
-| `CODA_TASK_CARD_MCP` | `0` | 任务进度卡 MCP 通道灰度开关；`1` 时 MCP 内核用内置工具上报进度，`0` 时走正文围栏 |
+| `CODA_TASK_CARD_MCP` | `1`（docker compose 已启用；源码默认 `0`） | 任务进度卡 MCP 通道；`1` 时 MCP 内核用内置工具在运行中上报进度，`0` 时走正文围栏（卡片等整轮结束才落库） |
 | `CODA_SECRET_KEY` | 自动生成 | 密钥加密密钥；未设置时自动生成 `data/secret.key`（0600）|
 
 完整清单见 [`backend/.env.example`](./backend/.env.example) 与 [`docker/docker-compose.yml`](./docker/docker-compose.yml)。
@@ -174,7 +174,7 @@ HOST_PROJECT_DIR=/path/to/projects \
 | `codebuddy-cli` | CLI `codebuddy` | ✅ `--resume` | ✅ | 腾讯 CodeBuddy Code：内核详情里点「登录」出授权二维码（`--serve` API），支持**多账号存档与切换**；也支持环境变量凭据；自定义网关走 `models.json`（仅 OpenAI 兼容） |
 | `doubao-cli` | CLI `doubao` | ✅ `--resume` | ➖ 注入到 prompt | 豆包 CLI：扫码登录（无 API Key），内核详情里直接出二维码 |
 | `deepseek-harness` | CLI `dsh` | ✅ `--session-id` | ✅ 写入 `AGENTS.md` | DeepSeek Harness headless：JSON 事件、沙箱权限、技能与 MCP |
-| `openai-harness` | 进程内 API | ✅ | ✅ | 任意 OpenAI 兼容端点：OpenRouter、vLLM、Ollama…（不再出现在新建入口） |
+| `openai-harness` | 进程内 API | ✅ | ✅ | 任意 OpenAI 兼容端点：OpenRouter、vLLM、Ollama…；自带最小 MCP 客户端（stdio / HTTP / SSE）与技能索引 + `read_skill`（不再出现在新建入口） |
 | `custom-cli` | 任意 CLI 命令 | 可声明 | ➖ | **零代码**接入私有 CLI 智能体（不再出现在新建入口） |
 
 > `openai-harness` 与 `custom-cli` 是逃生舱模板：存量智能体照旧可编辑、可运行，
@@ -395,8 +395,7 @@ docs/
                               usage-gateway.md · 任务进度卡.md · 轨迹调试视图.md
                               上下文窗口与自动压缩.md · 内核接入说明
   说明/                       desktop.md · context-usage.md · kernel-icon-perf.md
-  计划任务/                   未完成的方案（对话成员、技能版本管理、Qwen 接入、协作设计、微信 iLink 接入、
-                              OpenAI 兼容内核接入 MCP 与技能）
+  计划任务/                   未完成的方案（对话成员、技能版本管理、Qwen 接入、协作设计、微信 iLink 接入）
 ```
 
 </details>

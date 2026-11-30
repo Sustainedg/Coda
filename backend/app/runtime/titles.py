@@ -340,6 +340,8 @@ async def _build_context(
         session_id=None,
         history=[],
         prompt=_prompt(user_text),
+        # 起标题只需要一句标题：不连 MCP、不注入技能索引、不发工具。
+        auxiliary=True,
     )
     # 技能与 MCP 照常按「严格仅分配」物化：哪怕只是一次起标题，也不要让内核读到本机
     # 未分配的个人 / 插件技能（铁律 13）。用独立作用域，别污染对话自己的隔离目录。

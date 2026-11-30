@@ -111,6 +111,10 @@ collab.engine.consume_turn()  ── 取就绪工单跑一步（max_parallel>1 �
 
 前端 `applyAgentEvent()`（`lib/agentStream.ts`）与后端 `consume_run()` 都只依赖这张表。
 
+> 框架自有三个**传输层**事件，不进入适配器事件协议：`turn.started`（启动一轮前同步发出）、
+> `task_card`（任务进度卡落库后推送 `payload.card` 快照，MCP 通道一轮可多次）、
+> `stream.closed`（SSE 收尾）。**适配器不允许产出这三个。**
+
 > 协作运行另有一层 `collab.*` 信封（`collab.run.started` / `collab.step.started` / `collab.step.event`
 > / `collab.step.finished` / `collab.ticket.created` / `collab.ticket.updated` / `collab.run.status`
 > / `collab.notice` / `collab.chat.started` / `collab.chat.event` / `collab.chat.finished`），
@@ -142,6 +146,7 @@ class AgentDefinition(ABC):
     def skill_roots() -> list[SkillRoot]         # 技能：本内核的技能根（路径 + 来源 + 是否可安装）
     def discover_skills() -> list[SkillSpec]     # 技能：扫描上面这些根（默认由框架 scan_skill_roots 完成）
     def skill_mount(ctx) -> SkillMount | None    # 技能：把分配到的技能物化到哪里
+    def skill_prompt(ctx, *, skills_root) -> str | None  # 进程内内核：把技能索引渲染成提示词
 
     def discover_mcp_servers() -> list[McpServerSpec]  # MCP：只读扫描本机已有的 MCP 配置
     def mcp_mount(ctx) -> McpMount | None              # MCP：把分配到的服务器写到哪里
@@ -161,6 +166,9 @@ class AgentDefinition(ABC):
 - `permission_modes / tools` → 供前端展示能力徽标，并按需渲染对应配置项。
 - `mcp=True` → 该内核支持 MCP：适配器**必须**实现 `discover_mcp_servers()` 与 `mcp_mount()`
   （有架构守卫测试）；框架据 `mcp_mount` 把智能体分配到的 MCP 服务器写进隔离目录。
+- `skills=True` → 该内核支持技能：适配器**必须**实现 `skill_mount()`（有架构守卫测试）。
+  能力判定只看这个声明，不从 `skill_roots()` 推断；进程内内核可以没有原生技能根，
+  通过 `skill_prompt()` + `read_skill` 工具加载分配到的技能。
 
 `resume_supported(ctx)` 是可选钩子：Codex 老版本没有 `exec resume`，适配器可以在
 选项里让用户切换成「回放 transcript」，框架会据此走另一条分支。
@@ -608,10 +616,21 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
   | Claude Code | 隔离目录的 `mcp.json` | `--mcp-config <file> --strict-mcp-config`（本机 / 项目的其它 MCP 一律不认） |
   | Codex | 隔离 `CODEX_HOME/config.toml` 的 `[mcp_servers.*]` | 先剥掉技能物化带过来的本机配置，再追加分配到的 |
   | Antigravity CLI | 暂未支持 | `agy mcp` 的本地落盘格式尚未确认，v1 不声明 MCP mount（宁可不支持，也不写假的配置面） |
+  | OpenAI 兼容内核（`openai-harness`） | 不读配置文件；隔离目录只写一份 `mcp-servers.json` 清单 | 进程内自研最小客户端（`harness_mcp.py`）直接连 `ctx.mcp_servers`：stdio / Streamable HTTP / 旧 SSE，只认本轮的分配结果 |
 
   技能与 MCP **共用同一个「家」**（`AgentContext.home_dir`）：同一个隔离目录里既有分配到的技能，
   也有分配到的 MCP 声明，每次运行重建，取消分配即立刻消失。（只把配置写进工作目录的内核
   没有这个家，框架不会凭空给它建一个空目录。）
+- **进程内内核（`openai-harness`）**：每次运行在 `definition.stream()` 里建一个 `McpPool`，
+  在第一次模型请求前并行连接所有服务器并汇总工具（`mcp__<slug>__<tool>`），运行结束 / 取消时
+  在 `finally` 里关闭连接、终止 stdio 子进程。单个服务器连接 / 握手失败只产出一条 `log` 告警，
+  不阻断对话；工具调用超时返回 `is_error` 结果，模型可以继续。入口 / 调用超时、每服务器工具数、
+  schema 与结果长度都有上限，MCP 的 `env` / `headers` 值、`Authorization` 里的
+  裸 token 片段与 URL query 值都不进提示词、事件或日志（`runner._run_secrets`
+  覆盖；`credentials.secret_variants` / `url_secret_values` 负责展开）。
+- **网络设置**：MCP 的 stdio 走 `kernel_net_env`，HTTP / SSE 与主 API 共用
+  `agents/builtin/util.py:kernel_http_client`，同样遵循内核的 `inherit` / `direct` / `proxy`
+  三种网络设置；出口过滤仍在 `wrap_client` 里统一执行。
 - **密钥只经 `app/security.py`**：`env` / `headers` 的值加密落库（键明文、值密文），接口只回键名与
   掩码，明文只在「解密后注入适配器」的一瞬间存在。编辑语义：**列出的键留空＝保持原值、删掉整行＝
   删除、新键必须给值**（`runtime/mcp.py:_merge_pairs`）。
@@ -644,6 +663,13 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
 - 落库复用 `apply_block(source="mcp")`：一轮可多次更新（不按 `last_run_id` 跳过），
   合并 / 三态 / 乐观锁语义与围栏完全相同。收尾时本轮 MCP 已写则忽略围栏，
   未写则围栏兜底；正文与 parts 的协议块**无条件剥离**。
+- **运行中即时展示**：内部接口写库成功后向 `ActiveRun.publish` 一条 `task_card`
+  传输层事件（`payload.card`）；围栏 / 内核快照在收尾落库后由
+  `runtime/service._publish_task_card()` 补发一次。前端在 SSE 回调里直接更新卡片，
+  不必等整轮结束再拉详情。
+- **文本擦除**：MCP 工具 / 内核任务桥接的卡片文本不经过 `runner.scrub_event`，
+  写入前用 `ActiveRun.secrets`（`runner.run_secrets(ctx)`）擦 `title` 与每项
+  `text`，防止模型把凭据值带进 `task_cards` 表与 SSE（铁律 6）。
 - **内核任务工具桥接**：CodeBuddy 的 `TaskCreate/TaskUpdate/TaskList` 由适配器归一成
   `AgentRun.task_card_block`，runner 复制到 `ActiveRun`；`consume_run` 在没有 MCP /
   合法围栏块时用 `source="kernel"` 应用。平台 `task_cards` 仍是唯一展示源，内核工具只是

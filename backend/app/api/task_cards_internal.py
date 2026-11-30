@@ -50,15 +50,7 @@ class TaskCardUpdateRequest(BaseModel):
 
 def _card_view(card: TaskCard) -> dict[str, Any]:
     """返回给工具的最新快照（与详情接口的卡片字段同口径）。"""
-    return {
-        "id": card.id,
-        "conversation_id": card.conversation_id,
-        "anchor_message_id": card.anchor_message_id,
-        "title": card.title,
-        "items": task_card_service.public_items(card.items or []),
-        "version": int(card.version or 1),
-        "updated_at": card.updated_at.isoformat() if card.updated_at else None,
-    }
+    return task_card_service.public_card(card)
 
 
 @router.post("/internal/task-cards/update", include_in_schema=False)
@@ -106,6 +98,10 @@ async def update_task_card(
     if block is None:
         raise HTTPException(status_code=422, detail=error or "任务卡内容不合法")
 
+    # MCP 工具入参不经过执行层的事件擦除：落库 / 推送前在这里补一次，
+    # 避免模型把凭据值写进标题或任务项，进而进数据库与 SSE。
+    block = task_card_service.scrub_block(block, run.secrets)
+
     card = await task_card_service.apply_block(
         binding.conversation_id,
         binding.anchor_message_id,
@@ -121,7 +117,19 @@ async def update_task_card(
             detail="进度未保存：请确认已用 action=create 建立计划；若是并发冲突可稍后重试",
         )
     task_card_mcp.mark_used(binding.context_id)
-    return {"ok": True, "card": _card_view(card)}
+    card_view = _card_view(card)
+    # 运行中的即时更新：把卡片快照推给当前 SSE 订阅者（本端 / 另一台设备重连）。
+    # 这是框架自有的**传输层事件**，与 ``turn.started`` 同类，不属于适配器事件协议；
+    # 前端收到后直接更新卡片，不必等整轮结束再拉详情。
+    run.publish(
+        {
+            "type": "task_card",
+            "conversation_id": binding.conversation_id,
+            "run_id": binding.run_id,
+            "payload": {"card": card_view},
+        }
+    )
+    return {"ok": True, "card": card_view}
 
 
 __all__ = ["router", "TaskCardUpdateRequest"]

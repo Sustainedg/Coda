@@ -1,8 +1,16 @@
 # 进程内 OpenAI 兼容内核接入 MCP 与技能 · 方案
 
-> 状态：**方案，尚未开工**。
+> 状态：**已实现（P1–P4，2026-11-30）**。本文保留为设计记录与验收清单。
 > 事实基线：Coda `main` 分支当前工作区（含未提交的内核网络 / 自定义内核改动）。
 > 代码是唯一事实来源；本文与代码冲突时以代码为准。
+>
+> 落地位置：`agents/builtin/harness_mcp.py`（最小 MCP 客户端）、
+> `agents/builtin/harness_skills.py`（技能索引 + `read_skill`）、
+> `agents/builtin/openai_harness.py`（能力声明 / mount / 工具循环）、
+> 框架侧 `agents/base.py`（`auxiliary` + `skill_prompt`）、`runtime/skills.py`
+> （能力判定 + 索引注入）、`runtime/runner.py`（`aclosing` + MCP 密钥擦除）、
+> `runtime/titles.py`（辅助运行）。测试：`tests/test_harness_mcp.py`、
+> `tests/test_harness_skills.py`、`tests/test_harness.py`。
 >
 > 相关文档：
 > - `docs/架构/architecture.md`（分层、工具循环、MCP 机制）

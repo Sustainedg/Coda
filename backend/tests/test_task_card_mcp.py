@@ -418,10 +418,50 @@ async def test_internal_route_creates_and_updates(client: httpx.AsyncClient, tmp
         assert response.json()["card"]["version"] == 2
         assert response.json()["card"]["items"][0]["done"] is True
 
+        # 每次写卡都向当前运行推一条 task_card 传输层事件：前端运行中即时更新。
+        card_events = [e for e in run.events if e.get("type") == "task_card"]
+        assert [e["payload"]["card"]["version"] for e in card_events] == [1, 2]
+        assert card_events[-1]["payload"]["card"]["items"][0]["done"] is True
+        assert card_events[-1]["conversation_id"] == conversation_id
+        assert card_events[-1]["run_id"] == run.id
+
         detail = (
             await client.get(f"/api/conversations/{conversation_id}")
         ).json()
         assert detail["task_card"]["version"] == 2
+    finally:
+        task_card_mcp.finish(context_id, "complete")
+        registry.finish(run)
+
+
+async def test_internal_route_scrubs_secrets_from_card(
+    client: httpx.AsyncClient, tmp_path
+):
+    """MCP 工具入参不经过事件擦除：写卡前必须把凭据值擦掉（铁律 6）。"""
+    conversation_id, context_id, token, run = await _bind(client, tmp_path)
+    run.secrets = ["sk-secret"]
+    try:
+        payload = {
+            "context_id": context_id,
+            "action": "create",
+            "title": "token sk-secret",
+            "items": [
+                {"id": "t1", "text": "key sk-secret", "done": False},
+                {"id": "t2", "text": "正常项", "done": False},
+            ],
+        }
+        response = await client.post(UPDATE_URL, json=payload, headers=_auth(token))
+        assert response.status_code == 200, response.text
+        card = response.json()["card"]
+        assert card["title"] == "token ***"
+        assert card["items"][0]["text"] == "key ***"
+
+        detail = (
+            await client.get(f"/api/conversations/{conversation_id}")
+        ).json()
+        assert "sk-secret" not in json.dumps(detail, ensure_ascii=False)
+        events = [e for e in run.events if e.get("type") == "task_card"]
+        assert "sk-secret" not in json.dumps(events, ensure_ascii=False)
     finally:
         task_card_mcp.finish(context_id, "complete")
         registry.finish(run)
@@ -791,6 +831,10 @@ async def test_consume_run_prefers_fence_over_kernel_block(
     assert card is not None
     assert card["title"] == "实现进度卡"  # 围栏块赢了
     assert [item["id"] for item in card["items"]] == ["t1", "t2"]
+    # 围栏收尾落库后也补发一次 task_card 事件（订阅者不必再拉详情）。
+    card_events = [e for e in prepared.run.events if e.get("type") == "task_card"]
+    assert len(card_events) == 1
+    assert card_events[0]["payload"]["card"]["title"] == "实现进度卡"
 
 
 async def test_consume_run_uses_kernel_block_as_fallback(
@@ -837,6 +881,9 @@ async def test_consume_run_uses_kernel_block_as_fallback(
     by_id = {item["id"]: item for item in card["items"]}
     assert by_id["t1"]["status"] == "in_progress" and by_id["t1"]["done"] is False
     assert by_id["t2"]["status"] == "completed" and by_id["t2"]["done"] is True
+    card_events = [e for e in prepared.run.events if e.get("type") == "task_card"]
+    assert len(card_events) == 1
+    assert card_events[0]["payload"]["card"]["title"] == "内核任务"
 
 
 # --- server：协议、凭据与错误 ---------------------------------------------------

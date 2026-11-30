@@ -345,7 +345,9 @@ async def _build_context(
     # 未分配的个人 / 插件技能（铁律 13）。用独立作用域，别污染对话自己的隔离目录。
     scope = f"{profile.id}-title"
     await prepare_skill_home(session, definition, profile, None, ctx, scope_id=scope)
-    await prepare_mcp_home(session, definition, profile, None, ctx, scope_id=scope)
+    await prepare_mcp_home(
+        session, definition, profile, None, ctx, scope_id=scope, include_memory=False
+    )
     return ctx
 
 

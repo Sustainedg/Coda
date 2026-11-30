@@ -1,12 +1,27 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useAuth } from './AuthGate'
 import { api, ApiError } from '../lib/api'
-import type { MemoryConfigItem, MemoryHealth } from '../lib/types'
+import type {
+  MemoryConfigItem,
+  MemoryEmbeddingStatus,
+  MemoryEmbeddingTest,
+  MemoryHealth,
+  MemoryStorageInfo,
+} from '../lib/types'
+import {
+  MEMORY_GROUPS,
+  memoryDraftValue,
+  memoryMetaFor,
+  memoryValueLabel,
+} from '../lib/memoryConfigMeta'
+import type { MemoryConfigGroupId } from '../lib/memoryConfigMeta'
 /**
  * 记忆系统设置（两端共用）：Basic Memory 的 `bm config` 外壳面板。
  *
  * 按 docs/计划任务/basic-memory-layering-plan.md §P3 的铁律实现：
- * - 只碰标准 key，按前缀动态分组（`semantic_embedding_*` 自动成组），上游新增字段自动出现；
+ * - 只碰标准 key，按 `memoryConfigMeta` 里的中文说明分组；未收录的新字段落到
+ *   「其它配置」且仍可编辑（上游新增字段不会丢）；
+ * - 每项都有中文名称、说明、建议值；高级项默认折叠，避免一屏 90 个英文 key；
  * - `source=env` 的值置灰只读（由环境变量控制）；
  * - 敏感键（api_key 等）只回掩码，保存时传回掩码＝保持原值；
  * - 修改后需重启 MCP 进程才生效（面板给出提示）；
@@ -15,11 +30,12 @@ import type { MemoryConfigItem, MemoryHealth } from '../lib/types'
  * 样式只用 `card` / `field` / `banner` 等两端样式表都有的原语类。
  */
 
-/** 分组的展示顺序：语义检索（embedding）优先，其余归「其它」。 */
-const GROUP_ORDER = [
-  { id: 'semantic', label: '语义检索（embedding）', prefix: 'semantic_' },
-  { id: 'other', label: '其它配置', prefix: '' },
-] as const
+/** 一项配置是否属于「高级」：单项标记，或整组都是高级。 */
+function isAdvancedItem(item: MemoryConfigItem): boolean {
+  const meta = memoryMetaFor(item.key)
+  if (meta.advanced) return true
+  return MEMORY_GROUPS.find((group) => group.id === meta.group)?.advanced === true
+}
 
 /** 敏感键的判断（与后端 _SECRET_MARKERS 同口径）。 */
 function isSecretKey(key: string): boolean {
@@ -50,29 +66,74 @@ export function MemorySettingsPanel() {
   const [notice, setNotice] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  /** 笔记存储位置：根目录 + 已有项目路径（只影响新建项目）。 */
+  const [storage, setStorage] = useState<MemoryStorageInfo | null>(null)
+  const [notesRootDraft, setNotesRootDraft] = useState('')
+  const [savingStorage, setSavingStorage] = useState(false)
+  /** 完整 bm doctor 自检很慢（20 秒+），只在用户点按钮时跑。 */
+  const [checkingHealth, setCheckingHealth] = useState(false)
+  /** 向量模型配置 + 真实向量化测试结果（按需检查）。 */
+  const [embedding, setEmbedding] = useState<MemoryEmbeddingStatus | null>(null)
+  const [embeddingTest, setEmbeddingTest] = useState<MemoryEmbeddingTest | null>(null)
+  const [checkingEmbedding, setCheckingEmbedding] = useState(false)
+  const [embeddingError, setEmbeddingError] = useState<string | null>(null)
+  /** 正在重建索引的项目名；null = 空闲。 */
+  const [reindexing, setReindexing] = useState<string | null>(null)
+  const [reindexLog, setReindexLog] = useState<{ text: string; level?: string }[]>([])
+  /** 高级配置默认折叠：一次展示 90 个英文 key 太劝退。 */
+  const [showAdvanced, setShowAdvanced] = useState(false)
   /** 一键安装：输出行（含 level）与进行中标记 */
   const [installLog, setInstallLog] = useState<{ text: string; level?: string }[]>([])
   const [installing, setInstalling] = useState(false)
 
-  const reload = useCallback(async () => {
+  /** 读取各项目索引状态；失败只影响「向量模型」卡片，不打断面板。 */
+  const loadEmbeddingStatus = useCallback(async (refresh = false) => {
+    try {
+      const status = await api.getMemoryEmbedding(refresh)
+      setEmbedding(status)
+      setEmbeddingError(null)
+    } catch (e) {
+      setEmbeddingError(describe(e))
+    }
+  }, [])
+
+  const reload = useCallback(async (refresh = false) => {
     setLoading(true)
     try {
-      const [config, h] = await Promise.all([api.listMemoryConfig(), api.getMemoryHealth()])
+      // 配置是面板的主内容，先单独拉：健康检查（bm doctor）可能因为初始化 / 网络
+      // 卡上几十秒，不能让它拖住整块面板一直停在「正在读取」。
+      const config = await api.listMemoryConfig(refresh)
       setItems(config.items ?? [])
-      // bm 未安装：两个接口都会回 installed=false + 安装命令 → 展示安装引导
+      // bm 未安装：接口回 installed=false + 安装命令 → 展示安装引导
       setInstallCommand(
         config.installed === false
-          ? config.install_command ?? h.install_command ?? 'uv tool install basic-memory'
+          ? config.install_command ?? 'uv tool install basic-memory'
           : null,
       )
-      setHealth(h)
       setError(null)
     } catch (e) {
       setError(describe(e))
     } finally {
       setLoading(false)
     }
-  }, [])
+    // 存储位置随后单独拉（只影响「笔记存储位置」卡片）。
+    try {
+      const info = await api.getMemoryStorage()
+      setStorage(info)
+      setNotesRootDraft(info.notes_root)
+    } catch (e) {
+      setError(describe(e))
+    }
+    // 健康检查随后单独拉；失败只影响「存储状态」卡片，不影响配置面板。
+    try {
+      const h = await api.getMemoryHealth()
+      setHealth(h)
+    } catch (e) {
+      setError(describe(e))
+    }
+    // 索引状态也在后台拉：首屏不被 7 秒的项目扫描拖住，状态到了自动出现。
+    void loadEmbeddingStatus(refresh)
+  }, [loadEmbeddingStatus])
 
   useEffect(() => {
     // 记忆系统是平台级配置（管理员专用）：成员不拉接口，避免必现的 403。
@@ -84,22 +145,44 @@ export function MemorySettingsPanel() {
   }, [reload, isAdmin])
 
   const groups = useMemo(() => {
-    const byGroup = new Map<string, MemoryConfigItem[]>()
+    const byGroup = new Map<MemoryConfigGroupId, MemoryConfigItem[]>()
     for (const item of items) {
-      const group = item.key.startsWith('semantic_') ? 'semantic' : 'other'
+      const group = memoryMetaFor(item.key).group
       const bucket = byGroup.get(group) ?? []
       bucket.push(item)
       byGroup.set(group, bucket)
     }
-    return GROUP_ORDER.filter((g) => (byGroup.get(g.id) ?? []).length > 0).map((g) => ({
-      ...g,
-      items: byGroup.get(g.id) ?? [],
-    }))
-  }, [items])
+    return MEMORY_GROUPS.map((group) => ({
+      ...group,
+      items: (byGroup.get(group.id) ?? []).filter(
+        (item) => showAdvanced || !isAdvancedItem(item),
+      ),
+    })).filter((group) => group.items.length > 0)
+  }, [items, showAdvanced])
+
+  const advancedCount = useMemo(
+    () => items.filter((item) => isAdvancedItem(item)).length,
+    [items],
+  )
+
+  /** 首屏先用配置项拼一个摘要；点「检查向量模型」后再用后端实测结果覆盖。 */
+  const embeddingSummary = useMemo(() => {
+    const values = new Map(items.map((item) => [item.key, item.value]))
+    const config = embedding?.config
+    return {
+      provider: config?.provider ?? values.get('semantic_embedding_provider') ?? '—',
+      model: config?.model ?? values.get('semantic_embedding_model') ?? '—',
+      apiBase: config?.api_base ?? values.get('semantic_embedding_api_base') ?? '',
+      apiKeySet:
+        config?.api_key_set ?? Boolean(values.get('semantic_embedding_api_key')),
+      dimensions: config?.dimensions ?? values.get('semantic_embedding_dimensions') ?? '',
+    }
+  }, [items, embedding])
 
   const startEdit = (item: MemoryConfigItem) => {
+    const meta = memoryMetaFor(item.key)
     setEditing(item.key)
-    setDraft(item.value ?? '')
+    setDraft(memoryDraftValue(meta, item.value))
     setError(null)
     setNotice(null)
   }
@@ -129,16 +212,29 @@ export function MemorySettingsPanel() {
     } finally {
       setInstalling(false)
       // 重新检测：成功 → installCommand 置空，自动切回正常面板
-      await reload()
+      await reload(true)
     }
   }, [reload])
 
   const save = async (key: string) => {
+    const meta = memoryMetaFor(key)
+    const value = draft.trim()
+    // 敏感项留空＝保持原值（界面回显的是掩码，空值不能当新密钥写进去）。
+    if (!value && isSecretKey(key)) {
+      setEditing(null)
+      return
+    }
     setSaving(true)
     try {
-      await api.setMemoryConfig(key, draft)
+      if (!value) {
+        // 文本 / 下拉留空＝恢复默认，比让 bm 校验空字符串更友好。
+        await api.unsetMemoryConfig(key)
+        setNotice(`「${meta.label}」已恢复默认。修改需重启记忆 MCP 进程后生效。`)
+      } else {
+        await api.setMemoryConfig(key, value)
+        setNotice(`已保存「${meta.label}」。修改需重启记忆 MCP 进程后生效。`)
+      }
       setEditing(null)
-      setNotice(`已保存「${key}」。修改需重启记忆 MCP 进程后生效。`)
       await reload()
     } catch (e) {
       setError(describe(e))
@@ -148,17 +244,116 @@ export function MemorySettingsPanel() {
   }
 
   const reset = async (key: string) => {
-    if (!confirm(`恢复「${key}」为默认值？`)) return
+    const meta = memoryMetaFor(key)
+    if (!confirm(`恢复「${meta.label}」为默认值？`)) return
     setSaving(true)
     try {
       await api.unsetMemoryConfig(key)
       setEditing(null)
-      setNotice(`已恢复「${key}」为默认值。修改需重启记忆 MCP 进程后生效。`)
+      setNotice(`「${meta.label}」已恢复默认。修改需重启记忆 MCP 进程后生效。`)
       await reload()
     } catch (e) {
       setError(describe(e))
     } finally {
       setSaving(false)
+    }
+  }
+
+  /** 保存笔记根目录：只影响之后新建的项目，已有项目不移动。 */
+  const saveNotesRoot = async () => {
+    setSavingStorage(true)
+    setError(null)
+    try {
+      const info = await api.setMemoryStorage(notesRootDraft.trim() || null)
+      setStorage(info)
+      setNotesRootDraft(info.notes_root)
+      setNotice('笔记根目录已保存：之后新建的共享库 / 独立库会放到这里，已有项目保持原位。')
+    } catch (e) {
+      setError(describe(e))
+    } finally {
+      setSavingStorage(false)
+    }
+  }
+
+  /** 检查向量模型：配置 / 项目索引状态 + 一次真实向量化（验证云端可用性）。 */
+  const checkEmbedding = async () => {
+    setCheckingEmbedding(true)
+    setError(null)
+    try {
+      const [statusResult, testResult] = await Promise.allSettled([
+        api.getMemoryEmbedding(true),
+        api.testMemoryEmbedding(),
+      ])
+      if (statusResult.status === 'fulfilled') setEmbedding(statusResult.value)
+      else setError(describe(statusResult.reason))
+      if (testResult.status === 'fulfilled') setEmbeddingTest(testResult.value)
+      else setError(describe(testResult.reason))
+    } finally {
+      setCheckingEmbedding(false)
+    }
+  }
+
+  /** 重建一个项目的向量索引（会调用云端 embedding，可能产生费用）。 */
+  const reindexProject = async (project: string) => {
+    if (
+      !confirm(
+        `重建「${project}」的向量索引？会把该项目所有笔记重新向量化，可能调用云端接口并产生费用。`,
+      )
+    ) {
+      return
+    }
+    setReindexing(project)
+    setReindexLog([])
+    setError(null)
+    setNotice(null)
+    try {
+      await api.reindexMemory(project, (event) => {
+        if (event.type === 'output' && event.text) {
+          setReindexLog((prev) => [...prev, { text: event.text!, level: event.level }])
+        }
+        if (event.type === 'finished') {
+          if (event.ok) setNotice(`「${project}」索引重建完成`)
+          else setError(event.error ?? '索引重建失败：请查看输出')
+        }
+      })
+    } catch (e) {
+      setError(describe(e))
+    } finally {
+      setReindexing(null)
+      // 重新拉一次真实索引状态（跳过缓存）
+      await loadEmbeddingStatus(true)
+    }
+  }
+
+  /** 用户主动点「运行健康检查」时才跑 bm doctor，避免首屏被 20 秒自检拖住。 */
+  const runDeepCheck = async () => {
+    setCheckingHealth(true)
+    setError(null)
+    setNotice(null)
+    try {
+      const detail = await api.getMemoryHealth(true)
+      setHealth(detail)
+      setNotice('健康检查完成')
+    } catch (e) {
+      setError(describe(e))
+    } finally {
+      setCheckingHealth(false)
+    }
+  }
+
+  const resetNotesRoot = async () => {
+    if (!confirm('恢复默认笔记根目录？只影响之后新建的项目，已有项目不会移动。')) return
+    setSavingStorage(true)
+    setError(null)
+    try {
+      const info = await api.setMemoryStorage(null)
+      setStorage(info)
+      setNotesRootDraft(info.notes_root)
+      setNotice(`已恢复默认笔记根目录：${info.default_notes_root}`)
+    } catch (e) {
+      setError(describe(e))
+    } finally {
+      setSavingStorage(false)
     }
   }
 
@@ -276,9 +471,79 @@ export function MemorySettingsPanel() {
       {error && <div className="banner err">{error}</div>}
       {notice && <div className="banner ok">{notice}</div>}
 
+      {/* 笔记存储位置：本体固定，笔记根可配；只影响新建项目 */}
+      {storage && (
+        <section className="card">
+          <div className="card-title">笔记存储位置</div>
+          <p className="dim small" style={{ marginTop: -4 }}>
+            知识库本体（配置、索引、模型缓存）固定在 <code className="mono-sm">~/.basic-memory</code>；
+            这里只管理笔记文件。新建的共享库 / 独立库会放到下面的根目录，已有项目保持原位、不会自动搬迁。
+          </p>
+          <div className="field">
+            <label className="field-label">笔记根目录</label>
+            <div className="row wrap" style={{ gap: 8 }}>
+              <input
+                className="input mono"
+                style={{ flex: 1, minWidth: 220 }}
+                value={notesRootDraft}
+                onChange={(e) => setNotesRootDraft(e.target.value)}
+                placeholder={storage.default_notes_root}
+                disabled={savingStorage}
+              />
+              <button
+                className="btn primary"
+                onClick={() => void saveNotesRoot()}
+                disabled={savingStorage}
+              >
+                {savingStorage ? '保存中…' : '保存'}
+              </button>
+              {storage.customized && (
+                <button
+                  className="btn"
+                  onClick={() => void resetNotesRoot()}
+                  disabled={savingStorage}
+                >
+                  恢复默认
+                </button>
+              )}
+            </div>
+            <span className="field-help">
+              默认：<code className="mono-sm">{storage.default_notes_root}</code>；
+              共享库放在 <code className="mono-sm">shared/</code>，
+              独立库放在 <code className="mono-sm">agents/agent-&lt;id8&gt;/</code>。
+              根目录不能与 <code className="mono-sm">.basic-memory</code> 或已有项目路径重叠。
+            </span>
+          </div>
+          {storage.projects.length > 0 && (
+            <div className="field">
+              <label className="field-label">已有项目（保持原位）</label>
+              <div className="stack" style={{ gap: 4 }}>
+                {storage.projects.map((project) => (
+                  <div key={project.name} className="row wrap" style={{ gap: 8 }}>
+                    <span className="pill">{project.name}</span>
+                    <span className="mono-sm dim" style={{ wordBreak: 'break-all' }}>
+                      {project.path || '（未记录路径）'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* 存储状态 + 健康检查 */}
       <section className="card">
-        <div className="card-title">存储状态</div>
+        <div className="row" style={{ gap: 10, justifyContent: 'space-between' }}>
+          <div className="card-title">存储状态</div>
+          <button
+            className="btn sm"
+            onClick={() => void runDeepCheck()}
+            disabled={checkingHealth}
+          >
+            {checkingHealth ? '检查中…' : '运行健康检查'}
+          </button>
+        </div>
         {health ? (
           <div className="grid">
             <div className="card" style={{ gap: 4 }}>
@@ -297,63 +562,297 @@ export function MemorySettingsPanel() {
             </div>
           </div>
         ) : (
-          <p className="dim small">健康检查不可用。</p>
+          <p className="dim small">
+            <span className="spin">◌</span> 正在读取存储状态…
+          </p>
         )}
-        <details style={{ marginTop: 8 }}>
-          <summary className="dim small">bm doctor 输出</summary>
-          <pre className="mono-sm" style={{ whiteSpace: 'pre-wrap', margin: '8px 0 0' }}>
-            {health?.doctor ?? ''}
-          </pre>
-        </details>
+        {health?.doctor && (
+          <details style={{ marginTop: 8 }}>
+            <summary className="dim small">bm doctor 输出</summary>
+            <pre className="mono-sm" style={{ whiteSpace: 'pre-wrap', margin: '8px 0 0' }}>
+              {health.doctor}
+            </pre>
+          </details>
+        )}
+        <p className="dim small" style={{ marginTop: 8 }}>
+          首屏只做轻量检查；点右上角按钮运行 bm doctor（默认跳过 embedding 自检，约 5~6 秒）。
+        </p>
       </section>
+
+      {/* 向量模型：配置摘要 + 按需真实探测，避免“填了云端模型但不知道有没有生效” */}
+      <section className="card">
+        <div className="row" style={{ gap: 10, justifyContent: 'space-between' }}>
+          <div className="card-title">向量模型</div>
+          <button
+            className="btn sm"
+            onClick={() => void checkEmbedding()}
+            disabled={checkingEmbedding}
+          >
+            {checkingEmbedding ? '检查中…' : '检查向量模型'}
+          </button>
+        </div>
+        <p className="dim small" style={{ marginTop: -4 }}>
+          提供商、模型、API 地址、API 密钥都在下方「语义检索（embedding）」分组里编辑。
+          新笔记写入 / 文件变化会自动增量索引；只有更换提供商、模型、维度或 API 地址后，
+          旧向量不会自动重算，才需要重建索引（也可以直接在下方项目行点按钮）。
+        </p>
+        {embeddingSummary.provider.trim().toLowerCase() !== 'fastembed' &&
+          embeddingSummary.provider !== '—' &&
+          !embeddingSummary.apiKeySet && (
+            <div className="banner err" style={{ marginTop: 10 }}>
+              当前是云端提供商，但 API 密钥还没配置。请到下方「语义检索（embedding）」分组填写
+              「嵌入 API 密钥」。
+            </div>
+          )}
+        {embeddingSummary.apiBase
+          .trim()
+          .replace(/\/+$/, '')
+          .toLowerCase()
+          .endsWith('/embeddings') && (
+          <div className="banner err" style={{ marginTop: 10 }}>
+            API 地址不要带 /embeddings：这里只需要填到 /v1 为止，客户端会自动拼上
+            /embeddings，否则会请求成 /embeddings/embeddings 并返回 404。
+          </div>
+        )}
+        <div className="grid">
+          <div className="card" style={{ gap: 4 }}>
+            <span className="card-section-title">提供商</span>
+            <span className="mono-sm">{embeddingSummary.provider}</span>
+          </div>
+          <div className="card" style={{ gap: 4 }}>
+            <span className="card-section-title">模型</span>
+            <span className="mono-sm" style={{ wordBreak: 'break-all' }}>
+              {embeddingSummary.model}
+            </span>
+          </div>
+          <div className="card" style={{ gap: 4 }}>
+            <span className="card-section-title">API 地址</span>
+            <span className="mono-sm" style={{ wordBreak: 'break-all' }}>
+              {embeddingSummary.apiBase || '官方默认'}
+            </span>
+          </div>
+          <div className="card" style={{ gap: 4 }}>
+            <span className="card-section-title">API 密钥</span>
+            <span>{embeddingSummary.apiKeySet ? '已配置（掩码）' : '未配置'}</span>
+          </div>
+          <div className="card" style={{ gap: 4 }}>
+            <span className="card-section-title">维度</span>
+            <span>{embeddingSummary.dimensions || '使用模型默认值'}</span>
+          </div>
+        </div>
+        {embedding?.config.error && (
+          <div className="banner err" style={{ marginTop: 10 }}>
+            {embedding.config.error}
+          </div>
+        )}
+        {embeddingTest &&
+          (embeddingTest.ok ? (
+            <div className="banner ok" style={{ marginTop: 10 }}>
+              实测通过：{embeddingTest.model ?? embeddingSummary.model} ·{' '}
+              {embeddingTest.dimensions ?? '—'} 维 · {embeddingTest.elapsed_ms ?? '—'} ms
+            </div>
+          ) : (
+            <div className="banner err" style={{ marginTop: 10 }}>
+              <div>测试失败：{embeddingTest.error ?? '未知错误'}</div>
+              {embeddingTest.hint && <div className="small">{embeddingTest.hint}</div>}
+              {embeddingTest.endpoint && (
+                <div className="mono-sm" style={{ wordBreak: 'break-all' }}>
+                  实际请求：{embeddingTest.endpoint}
+                </div>
+              )}
+            </div>
+          ))}
+        <div className="field" style={{ marginTop: 10 }}>
+          <div className="row" style={{ gap: 10, justifyContent: 'space-between' }}>
+            <label className="field-label">项目索引状态</label>
+            <button
+              className="btn sm ghost"
+              onClick={() => void loadEmbeddingStatus(true)}
+              disabled={checkingEmbedding || reindexing !== null}
+            >
+              刷新状态
+            </button>
+          </div>
+          {embeddingError && <div className="banner err">{embeddingError}</div>}
+          {!embedding && !embeddingError && (
+            <span className="dim small">
+              <span className="spin">◌</span> 正在读取各项目索引状态…
+            </span>
+          )}
+          {embedding && (
+            <div className="stack" style={{ gap: 6 }}>
+              {embedding.projects.length === 0 && (
+                <span className="dim small">还没有项目。</span>
+              )}
+              {embedding.projects.map((project) => {
+                const chunks = project.total_chunks ?? 0
+                const embeddings = project.total_embeddings ?? 0
+                const needsRebuild =
+                  project.reindex_recommended || (chunks > 0 && embeddings < chunks)
+                return (
+                  <div key={project.name} className="stack" style={{ gap: 4 }}>
+                    <div className="row wrap" style={{ gap: 8, alignItems: 'center' }}>
+                      <span className="pill">{project.name}</span>
+                      {project.error ? (
+                        <span className="dim small" style={{ color: 'var(--danger, #e5484d)' }}>
+                          {project.error}
+                        </span>
+                      ) : (
+                        <span className="dim small">
+                          {project.provider ?? '—'} · {project.model ?? '—'} ·{' '}
+                          {project.dimensions ?? '默认'} 维；向量 {embeddings} / 块 {chunks}
+                        </span>
+                      )}
+                      {!project.error && (
+                        <button
+                          className="btn sm"
+                          onClick={() => void reindexProject(project.name)}
+                          disabled={reindexing !== null}
+                        >
+                          {reindexing === project.name
+                            ? '索引中…'
+                            : chunks === 0
+                              ? '建立索引'
+                              : needsRebuild
+                                ? '重建索引'
+                                : '重新索引'}
+                        </button>
+                      )}
+                    </div>
+                    {!project.error && (
+                      <span className="dim small">
+                        {project.reindex_recommended
+                          ? `建议重建索引：${project.reindex_reason ?? '当前配置与已存向量不一致'}。`
+                          : chunks === 0
+                            ? '当前项目没有可索引内容（0 块）；检查项目路径下是否有 Markdown 笔记。'
+                            : '索引与当前模型一致，无需重建。'}
+                      </span>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+          {reindexLog.length > 0 && (
+            <pre
+              className="mono-sm"
+              style={{
+                whiteSpace: 'pre-wrap',
+                margin: '8px 0 0',
+                maxHeight: 220,
+                overflow: 'auto',
+                background: 'var(--bg-hover, rgba(128,128,128,.1))',
+                padding: 10,
+                borderRadius: 8,
+              }}
+            >
+              {reindexLog.map((line, index) => (
+                <span
+                  key={index}
+                  style={line.level === 'error' ? { color: 'var(--danger, #e5484d)' } : undefined}
+                >
+                  {line.text}
+                  {'\n'}
+                </span>
+              ))}
+              {reindexing && <span className="spin">◌</span>}
+            </pre>
+          )}
+        </div>
+      </section>
+
+      {/* 高级配置开关：默认只看常用的十几项，避免 90 个英文 key 劝退 */}
+      {advancedCount > 0 && (
+        <div className="row wrap" style={{ gap: 8, alignItems: 'center' }}>
+          <button className="btn sm" onClick={() => setShowAdvanced((value) => !value)}>
+            {showAdvanced ? '隐藏高级配置' : `显示高级配置（${advancedCount}）`}
+          </button>
+          <button
+            className="btn sm ghost"
+            onClick={() => void reload(true)}
+            disabled={loading}
+          >
+            刷新配置
+          </button>
+          <span className="dim small">高级项改错可能影响记忆库，不确定就保持默认。</span>
+        </div>
+      )}
 
       {/* 配置分组 */}
       {groups.map((group) => (
         <section className="card" key={group.id}>
           <div className="card-title">{group.label}</div>
-          <p className="dim small" style={{ marginTop: -4 }}>
-            {group.id === 'semantic'
-              ? '语义检索的模型与参数。切换 embedding 提供商后需重建索引（bm reindex --embeddings）。'
-              : 'Basic Memory 的其余标准配置项。'}
-          </p>
+          <p className="dim small" style={{ marginTop: -4 }}>{group.description}</p>
           <div className="stack" style={{ gap: 6 }}>
             {group.items.map((item) => {
+              const meta = memoryMetaFor(item.key)
               const secret = isSecretKey(item.key)
               const readOnly = item.source === 'env'
               const isEditing = editing === item.key
+              const display = memoryValueLabel(meta, item.value)
+              const hasOptions = Boolean(meta.options?.length)
               return (
                 <div
                   key={item.key}
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'minmax(180px, 1fr) minmax(200px, 2fr) auto',
-                    gap: 8,
+                    gridTemplateColumns: 'minmax(0, 1.5fr) minmax(0, 1fr) auto',
+                    gap: 10,
                     alignItems: 'center',
-                    padding: '6px 0',
+                    padding: '8px 0',
                     borderBottom: '1px solid var(--border, rgba(128,128,128,.15))',
                   }}
                 >
-                  <span className="mono-sm" style={{ wordBreak: 'break-all' }}>
-                    {item.key}
-                    {secret && <span className="pill" style={{ marginLeft: 6 }}>敏感</span>}
-                    {readOnly && <span className="pill" style={{ marginLeft: 6 }}>环境变量</span>}
-                  </span>
+                  <div className="stack" style={{ gap: 2 }}>
+                    <span style={{ fontWeight: 600 }}>
+                      {meta.label}
+                      {secret && <span className="pill" style={{ marginLeft: 6 }}>敏感</span>}
+                      {readOnly && <span className="pill" style={{ marginLeft: 6 }}>环境变量</span>}
+                    </span>
+                    <span className="mono-sm dim" style={{ wordBreak: 'break-all' }}>
+                      {item.key}
+                    </span>
+                    <span className="dim small">{meta.description}</span>
+                    {meta.suggestion && (
+                      <span className="dim small">建议：{meta.suggestion}</span>
+                    )}
+                  </div>
                   {isEditing && !readOnly ? (
-                    <input
-                      className="input mono"
-                      autoFocus
-                      type={secret ? 'password' : 'text'}
-                      value={draft}
-                      placeholder={secret ? '留空＝保持原值' : '未设置'}
-                      onChange={(e) => setDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') void save(item.key)
-                        if (e.key === 'Escape') setEditing(null)
-                      }}
-                    />
+                    hasOptions ? (
+                      <select
+                        className="input"
+                        autoFocus
+                        value={draft}
+                        onChange={(e) => setDraft(e.target.value)}
+                      >
+                        <option value="">默认（未设置）</option>
+                        {draft &&
+                          !meta.options?.some((option) => option.value === draft) && (
+                            <option value={draft}>{draft}（当前值）</option>
+                          )}
+                        {meta.options?.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        className="input mono"
+                        autoFocus
+                        type={secret ? 'password' : 'text'}
+                        value={draft}
+                        placeholder={secret ? '留空＝保持原值' : '留空＝恢复默认'}
+                        onChange={(e) => setDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void save(item.key)
+                          if (e.key === 'Escape') setEditing(null)
+                        }}
+                      />
+                    )
                   ) : (
                     <span className="mono-sm" style={{ wordBreak: 'break-all' }}>
-                      {item.value ?? <span className="dim">（未设置）</span>}
+                      {display ?? <span className="dim">（未设置）</span>}
                     </span>
                   )}
                   <span className="row" style={{ gap: 6 }}>

@@ -11,13 +11,16 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlmodel import select
 
 from . import __version__, collab
 from .agents import all_agents
 from .im import im_manager
 from .api import api_router
+from .models import AgentProfile
 from .bootstrap import (
     active_admin,
+    backfill_agent_memory,
     backfill_ownership,
     ensure_default_agent,
     migrate_legacy_runtime_ids,
@@ -26,9 +29,11 @@ from .bootstrap import (
 )
 from . import model_catalog
 from .db import SessionLocal, init_db
+from .runtime import agent_memory
 from .runtime import availability as availability_service
 from .runtime import custom_kernels
 from .runtime import mcp as mcp_service
+from .runtime import memory_settings
 from .runtime import skills as skill_service
 from .settings import get_settings
 from .transport.gzip import SSEExemptGZipMiddleware
@@ -104,6 +109,8 @@ async def lifespan(app: FastAPI):
         admin = await seed_initial_admin(session) or await active_admin(session)
         if admin is not None:
             await backfill_ownership(session, admin)
+        # 老部署把「知识库」藏在手工 MCP 分配里：升级后迁到智能体字段，只跑一次。
+        await backfill_agent_memory(session)
         # 内置 MCP 服务器：每个用户各一条「图片生成」「系统管理」，开箱即用；
         # 业务参数由用户在「MCP」页填写。
         builtin_mcp = await mcp_service.ensure_builtin_servers_for_all(session)
@@ -116,14 +123,35 @@ async def lifespan(app: FastAPI):
         recovered = await collab.recover_interrupted(session)
         if recovered:
             logger.info("协作：%s 次运行因重启被标记为 interrupted", recovered)
+        # 共享知识库用常驻 HTTP MCP：有智能体启用就先在后台预热，第一轮也不用等冷启动。
+        shared_memory_enabled = (
+            await session.execute(
+                select(AgentProfile.id)
+                .where(
+                    AgentProfile.memory_enabled == True,  # noqa: E712
+                    AgentProfile.memory_mode == "shared",
+                    AgentProfile.deleted_at.is_(None),
+                )
+                .limit(1)
+            )
+        ).first() is not None
     logger.info("%s %s 已就绪 — 数据目录 %s", settings.app_name, __version__, settings.data_dir)
     # 运行时可用性（内核装没装、什么版本）是缓存 + 定时检测的，绝不放在请求路径上：
     # 探测要起一次 `内核 --version` 子进程，同步跑会冻住整个事件循环。
     detector = asyncio.create_task(availability_service.scheduler())
     # 模型目录（参考价）：后台拉一次；失败保留磁盘快照，不影响任何请求。
     catalog_task = asyncio.create_task(model_catalog.refresh_from_network())
+    # 记忆系统配置缓存预热：`bm config list` 要起一次 Python 解释器（~1.5s），
+    # 启动时先跑一遍，第一次打开设置面板也能秒开。
+    memory_config_task = asyncio.create_task(memory_settings.warm_config_cache())
     # IM 连接：只连「启用了、凭据齐全」的那些；连不上不影响服务启动（状态显示在设置页）。
     im_task = asyncio.create_task(_start_im())
+    # 共享知识库 HTTP MCP 预热：不阻塞启动，失败静默（用到时会重试 / 回落 stdio）。
+    memory_task = (
+        asyncio.create_task(agent_memory.warm_shared()) if shared_memory_enabled else None
+    )
+    # 启用知识库的智能体项目补登记：修早期漏登记 / config 有但索引层没有的项目。
+    memory_projects_task = asyncio.create_task(agent_memory.ensure_enabled_projects())
     try:
         yield
     finally:
@@ -134,6 +162,20 @@ async def lifespan(app: FastAPI):
             catalog_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await catalog_task
+        if memory_config_task is not None and not memory_config_task.done():
+            memory_config_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await memory_config_task
+        if memory_projects_task is not None and not memory_projects_task.done():
+            memory_projects_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await memory_projects_task
+        if memory_task is not None and not memory_task.done():
+            memory_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await memory_task
+        with contextlib.suppress(Exception):
+            await agent_memory.shutdown()
         await im_manager.stop_all()
         if not im_task.done():
             im_task.cancel()

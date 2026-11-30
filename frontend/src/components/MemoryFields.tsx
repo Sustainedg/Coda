@@ -47,21 +47,109 @@ function MemoryField({ label, value, placeholder, onChange, flat = false }: Memo
   )
 }
 
+export type KnowledgeBaseMode = 'shared' | 'private'
+
+type KnowledgeBaseFieldsProps = {
+  enabled: boolean
+  mode: KnowledgeBaseMode
+  onEnabledChange: (value: boolean) => void
+  onModeChange: (value: KnowledgeBaseMode) => void
+  /** 当前内核是否声明了 MCP 能力；false 时不能启用 */
+  mcpSupported: boolean
+  /** 移动端表单：不占 span-2 */
+  flat?: boolean
+}
+
+/** 知识库启用 + 共享 / 独立模式（新建 / 编辑两处表单共用）。 */
+function KnowledgeBaseFields({
+  enabled,
+  mode,
+  onEnabledChange,
+  onModeChange,
+  mcpSupported,
+  flat = false,
+}: KnowledgeBaseFieldsProps) {
+  return (
+    <div className={`field${flat ? '' : ' span-2'}`}>
+      <label className="field-label">
+        知识库（Basic Memory）
+        {!mcpSupported && <span className="pill" style={{ marginLeft: 6 }}>当前内核不支持 MCP</span>}
+      </label>
+      <label className="row" style={{ gap: 8, alignItems: 'center' }}>
+        <input
+          type="checkbox"
+          checked={enabled}
+          disabled={!mcpSupported}
+          onChange={(e) => onEnabledChange(e.target.checked)}
+        />
+        <span>启用平台知识库</span>
+      </label>
+      <span className="field-help">
+        开启后平台会自动把 Basic Memory 的 MCP 工具挂到该智能体（无需再去 MCP 页手动添加）：
+        跨对话保存事实、偏好与资料，回答历史问题前先检索。关闭则完全不挂载。
+      </span>
+      {enabled && (
+        <div className="stack" style={{ gap: 6, marginTop: 8 }}>
+          <label className="row" style={{ gap: 8, alignItems: 'flex-start' }}>
+            <input
+              type="radio"
+              name="kb-mode"
+              checked={mode === 'shared'}
+              onChange={() => onModeChange('shared')}
+            />
+            <span>
+              共享记忆
+              <span className="dim small" style={{ display: 'block' }}>
+                所有开启共享的智能体读写同一个知识库（agent-shared），适合团队约定与共享资料。
+              </span>
+            </span>
+          </label>
+          <label className="row" style={{ gap: 8, alignItems: 'flex-start' }}>
+            <input
+              type="radio"
+              name="kb-mode"
+              checked={mode === 'private'}
+              onChange={() => onModeChange('private')}
+            />
+            <span>
+              独立记忆
+              <span className="dim small" style={{ display: 'block' }}>
+                该智能体单独一个知识库，别的智能体看不到，适合分工隔离与私有上下文。
+              </span>
+            </span>
+          </label>
+        </div>
+      )}
+    </div>
+  )
+}
+
 type MemoryFieldsProps = {
   coreMemory: string
   userPreferences: string
   onCoreMemoryChange: (value: string) => void
   onUserPreferencesChange: (value: string) => void
+  /** 知识库：不传则不展示这一块（保持旧调用方兼容）。 */
+  memoryEnabled?: boolean
+  memoryMode?: KnowledgeBaseMode
+  onMemoryEnabledChange?: (value: boolean) => void
+  onMemoryModeChange?: (value: KnowledgeBaseMode) => void
+  mcpSupported?: boolean
   /** 移动端表单不用 form-grid 栅格：传 true 时字段不占 span-2 */
   flat?: boolean
 }
 
-/** 核心记忆 + 用户偏好两个字段（新建 / 编辑两处表单共用）。 */
+/** 核心记忆 + 用户偏好 + 知识库（新建 / 编辑两处表单共用）。 */
 export function MemoryFields({
   coreMemory,
   userPreferences,
   onCoreMemoryChange,
   onUserPreferencesChange,
+  memoryEnabled = false,
+  memoryMode = 'shared',
+  onMemoryEnabledChange,
+  onMemoryModeChange,
+  mcpSupported = true,
   flat = false,
 }: MemoryFieldsProps) {
   return (
@@ -80,6 +168,16 @@ export function MemoryFields({
         onChange={onUserPreferencesChange}
         flat={flat}
       />
+      {onMemoryEnabledChange && onMemoryModeChange && (
+        <KnowledgeBaseFields
+          enabled={memoryEnabled}
+          mode={memoryMode}
+          onEnabledChange={onMemoryEnabledChange}
+          onModeChange={onMemoryModeChange}
+          mcpSupported={mcpSupported}
+          flat={flat}
+        />
+      )}
     </>
   )
 }

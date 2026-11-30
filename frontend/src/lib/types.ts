@@ -339,6 +339,10 @@ export interface AgentProfile {
   user_preferences: string
   /** 核心记忆：跨对话记住的重要事实（空串 = 没有；注入见后端 app.persona） */
   core_memory: string
+  /** 是否启用平台知识库（Basic Memory MCP）：关闭 = 不挂载 */
+  memory_enabled: boolean
+  /** 知识库模式：shared = 共享项目；private = 本智能体独立项目 */
+  memory_mode: 'shared' | 'private'
   type_id: string
   gateway_id?: string | null
   /** 指定的内核账号槽位（多账号内核、官方链路）；空 = 跟随内核当前登录的账号 */
@@ -542,6 +546,8 @@ export interface MemoryConfigItem {
 /** 记忆系统健康检查 + 存储概览。bm 未安装时只回 installed/message/install_command。 */
 export interface MemoryHealth {
   installed: boolean
+  /** 本次是否跑了完整的 bm doctor（false = 轻量检查，doctor 字段为空） */
+  deep?: boolean
   doctor?: string
   database_path?: string | null
   database_size?: number
@@ -549,6 +555,71 @@ export interface MemoryHealth {
   /** 未安装时的说明与安装命令 */
   message?: string
   install_command?: string
+}
+
+/** 知识库笔记存储位置：当前根目录 + 已有项目实际路径。 */
+export interface MemoryStorageInfo {
+  /** 当前生效的根目录（设置值或默认值） */
+  notes_root: string
+  /** 默认根目录（点「恢复默认」会回到这里） */
+  default_notes_root: string
+  /** 是否设置过自定义根目录 */
+  customized: boolean
+  /** 已有项目（路径只读；不会随根目录设置移动） */
+  projects: { name: string; path: string }[]
+}
+
+/** 向量模型当前配置（密钥只给掩码预览）。 */
+export interface MemoryEmbeddingConfig {
+  provider?: string | null
+  model?: string | null
+  /** 提供商不是 fastembed/openai/litellm 时的可读错误 */
+  error?: string | null
+  api_base?: string | null
+  api_key_preview?: string | null
+  api_key_set: boolean
+  dimensions?: number | null
+  document_prefix_set?: boolean
+  query_prefix_set?: boolean
+  batch_size?: number | null
+  request_concurrency?: number | null
+}
+
+/** 某个项目当前的向量索引状态。 */
+export interface MemoryEmbeddingProject {
+  name: string
+  provider?: string | null
+  model?: string | null
+  dimensions?: number | null
+  total_embeddings?: number | null
+  total_chunks?: number | null
+  /** true = 当前配置与已存向量不一致，需要重建索引 */
+  reindex_recommended?: boolean
+  reindex_reason?: string | null
+  semantic_search_enabled?: boolean
+  vector_runtime_available?: boolean
+  error?: string
+}
+
+export interface MemoryEmbeddingStatus {
+  config: MemoryEmbeddingConfig
+  projects: MemoryEmbeddingProject[]
+}
+
+/** 真实向量化探测结果。 */
+export interface MemoryEmbeddingTest {
+  ok: boolean
+  provider?: string
+  model?: string
+  dimensions?: number
+  identity?: string
+  api_base?: string | null
+  /** 实际请求的 embeddings 地址（已去掉 query / 凭据信息） */
+  endpoint?: string | null
+  elapsed_ms?: number
+  error?: string
+  /** 针对常见错误（如 404）给出的排查提示 */
+  hint?: string
 }
 
 /** 一键安装 Basic Memory 的流式事件（output=安装输出一行，finished=收尾成败）。 */

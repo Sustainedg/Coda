@@ -654,6 +654,19 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
 - 前端 `MessageView` 按工具名前缀隐藏内部工具轨迹（否则同一轮会同时出现工具卡与
   任务卡）；只影响展示，不改事件与落库。
 
+**知识库 MCP（平台内部能力）**：智能体的 `memory_enabled` / `memory_mode` 是平台级字段
+（不是内核 ConfigField，换内核记忆归属不变）。启用后 `prepare_mcp_home` 会滤掉手工分配的旧
+Basic Memory 条目，并追加一条内部 server（slug `basic-memory`）：
+
+- `shared`：共享库，可见 `main` + `agent-shared`（复数约束补丁缺失时回落单项目
+  `agent-shared`），优先用平台内常驻 streamable-http 进程，避免每轮重启 `bm mcp` 的冷启动；
+- `private`：每个智能体一个项目 `agent-<id8>`，走 stdio，按进程环境约束隔离；
+- 项目注册以 `config.json` 为权威，`runtime/memory_settings.ensure_project` 会抢救
+  「数据库有、config 没有」的半截项目；
+- 提示词由 `app/knowledge_base.notice` 注入，明确项目名、工具名与调用约定。
+
+详见 [`功能文档/记忆系统.md`](../功能文档/记忆系统.md) §3.4–§3.7。
+
 **平台内置的通用服务器**：`scripts/mcp/image_mcp_server.py` 是随平台分发的一个「图片生成」MCP
 服务器（stdio、纯标准库）——把 OpenAI 兼容网关的生图接口包成一个 `generate_image` 工具：
 不传参考图走 `POST /v1/images/generations`（文生图）；传 `image` / `images` 则走
@@ -733,7 +746,8 @@ custom_kernels(id="ck-…", name, vendor, description, gateway_id→gateways, de
                # 用户自建 OpenAI 兼容内核：没有可执行文件，是 OpenAICompatibleHarness 的命名实例；
                # 地址 / 密钥 / 模型白名单都落在随行创建的 kind="custom" 网关上
 agent_profiles(id, name, avatar, avatar_preset, avatar_file, tagline, description, system_prompt,
-               core_memory, user_preferences, type_id, gateway_id→gateways, model, account_id,
+               core_memory, user_preferences, memory_enabled, memory_mode, type_id,
+               gateway_id→gateways, model, account_id,
                options JSON, enabled, is_default, group_name, deleted_at, owner_id)
                -- account_id = 多账号内核的账号槽位（只在官方默认链路生效，见 §4.1）
                -- is_default = 当前用户的默认智能体（同一 owner_id 下至多一个）
@@ -744,6 +758,9 @@ agent_profiles(id, name, avatar, avatar_preset, avatar_file, tagline, descriptio
                -- core_memory / user_preferences 是「核心记忆 / 用户偏好」：跨对话的长效事实，
                -- 由 app.persona.compose_system_prompt 拼进 system prompt 最前方（协作与 IM 同样生效），
                -- 现为手动编辑，未来会有程序化写入方（见 docs/说明/agent-core-memory.md）
+               -- memory_enabled / memory_mode = 平台知识库（Basic Memory）：运行时由
+               -- runtime/agent_memory.py 自动挂 MCP，shared 用项目 agent-shared、
+               -- private 用 agent-<id8>；提示词声明见 app/knowledge_base.py
 credentials(id, name, description, value_encrypted, created_at, updated_at, deleted_at, owner_id)
 agent_credentials(agent_profile_id→agent_profiles, credential_id→credentials，复合主键 + position)
 conversations(id, title, agent_profile_id→agent_profiles, session_id, workspace_dir, model, archived,

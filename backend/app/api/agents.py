@@ -5,9 +5,11 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Coroutine
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
@@ -15,7 +17,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from .. import avatars
+from .. import avatars, knowledge_base
 from ..agents import AgentContext, AgentDefinition, get_agent as get_definition
 from ..agents.base import Availability
 from ..credentials import CredentialError
@@ -27,7 +29,6 @@ from ..models import (
     AgentMcpServer,
     AgentProfile,
     AgentSkill,
-    Conversation,
     Credential,
     CustomKernel,
     Gateway,
@@ -36,10 +37,12 @@ from ..models import (
     User,
 )
 from ..persona import MAX_MEMORY_CHARS
+from ..runtime import agent_memory
 from ..runtime import availability as availability_service
 from ..runtime import credentials as credential_service
 from ..runtime import kernel_network
 from ..runtime import mcp as mcp_service
+from ..runtime import memory_settings as memory_service
 from ..runtime import skills as skill_service
 from ..runtime.gateway import bind_gateway
 from ..schemas import (
@@ -60,6 +63,17 @@ router = APIRouter(prefix="/agents", tags=["agents"])
 
 logger = logging.getLogger(__name__)
 
+#: 不阻塞响应的后台任务集合。asyncio 只对任务持弱引用，不保存引用可能被提前回收；
+#: 任务结束后自动移出，避免集合无限增长。
+_background_tasks: set[asyncio.Task[None]] = set()
+
+
+def _spawn_background(coro: Coroutine[Any, Any, None]) -> None:
+    """启动后台任务并保留引用（用于保存后的知识库预热等一次性动作）。"""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
 
 def _warn_memory_length(profile: AgentProfile) -> None:
     """记忆超软上限只提醒不拦截：记忆每轮占上下文，写得越长历史窗口越小。
@@ -77,6 +91,31 @@ def _warn_memory_length(profile: AgentProfile) -> None:
                 len(value),
                 MAX_MEMORY_CHARS,
             )
+
+
+def _validate_memory_capability(definition: AgentDefinition) -> None:
+    """知识库靠 MCP 挂载：内核不支持 MCP 时不能开启，否则模型根本看不到工具。"""
+    if not definition.capabilities.mcp:
+        raise HTTPException(
+            status_code=422,
+            detail=f"内核「{definition.name}」不支持 MCP，无法启用知识库；请换一个支持 MCP 的内核",
+        )
+
+
+async def _ensure_memory_project(profile: AgentProfile) -> None:
+    """启用 / 切换模式时把项目准备好，失败直接回 422（别让用户以为已经生效）。"""
+    try:
+        await agent_memory.ensure_project(profile)
+    except memory_service.MemoryNotInstalledError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"记忆系统尚未安装，无法启用知识库：{exc}",
+        ) from None
+    except memory_service.MemorySettingsError as exc:
+        raise HTTPException(status_code=422, detail=f"知识库项目准备失败：{exc}") from None
+    if knowledge_base.memory_mode(profile) == "shared":
+        # 共享库用常驻 HTTP MCP：保存后立刻后台预热，第一次对话也不用等冷启动。
+        _spawn_background(agent_memory.warm_shared())
 
 
 def _availability(profile: AgentProfile, statuses: dict[str, Availability]) -> Availability | None:
@@ -198,6 +237,8 @@ async def _to_read(
         # 记忆就被静默清空（方案 §2.1 的事故链条）。
         user_preferences=profile.user_preferences or "",
         core_memory=profile.core_memory or "",
+        memory_enabled=bool(profile.memory_enabled),
+        memory_mode=knowledge_base.memory_mode(profile),
         type_id=profile.type_id,
         gateway_id=profile.gateway_id,
         account_id=profile.account_id,
@@ -364,6 +405,8 @@ async def create_agent(
     # 不传 = 不用内置头像包（界面按 id 稳定兜底一张），只有真的带了编号才校验形状。
     if payload.avatar_preset is not None and not avatars.is_valid_preset(payload.avatar_preset):
         raise HTTPException(status_code=422, detail="头像包编号不合法")
+    if payload.memory_enabled:
+        _validate_memory_capability(definition)
     profile = AgentProfile(
         name=payload.name,
         type_id=payload.type_id,
@@ -374,6 +417,8 @@ async def create_agent(
         system_prompt=payload.system_prompt or "",
         user_preferences=payload.user_preferences or "",
         core_memory=payload.core_memory or "",
+        memory_enabled=payload.memory_enabled,
+        memory_mode=payload.memory_mode,
         gateway_id=gateway_id,
         account_id=account_id,
         model=payload.model,
@@ -384,6 +429,9 @@ async def create_agent(
         group_name=(payload.group_name or "").strip()[:60],
         owner_id=target_owner,
     )
+    if profile.memory_enabled:
+        # 项目名只依赖 profile.id + mode，构造后就能建；建失败不落库。
+        await _ensure_memory_project(profile)
     session.add(profile)
     if profile.is_default:
         await _clear_other_defaults(profile.id, session, target_owner)
@@ -424,6 +472,8 @@ async def update_agent(
     require_owned(profile, user)
     data = payload.model_dump(exclude_unset=True)
     type_changed = bool(data.get("type_id")) and data["type_id"] != profile.type_id
+    was_memory_enabled = bool(profile.memory_enabled)
+    was_memory_mode = knowledge_base.memory_mode(profile)
     try:
         definition = get_definition(data.get("type_id") or profile.type_id)
     except KeyError as exc:
@@ -494,6 +544,15 @@ async def update_agent(
             "avatar_preset",
         }:
             setattr(profile, field, value)
+    if profile.memory_enabled and not definition.capabilities.mcp:
+        # 换到不支持 MCP 的内核：静默关掉知识库，别让一次换内核被 422 卡住。
+        profile.memory_enabled = False
+        profile.memory_mode = "shared"
+    if profile.memory_enabled and (
+        not was_memory_enabled or knowledge_base.memory_mode(profile) != was_memory_mode
+    ):
+        _validate_memory_capability(definition)
+        await _ensure_memory_project(profile)
     if data.get("type_id"):
         # 换内核后，原来分配的技能 / 内核专属 MCP 可能不属于新型号，直接丢弃并在响应里体现。
         await _drop_incompatible_skills(profile, session)
@@ -705,6 +764,9 @@ async def duplicate_agent(
         # 记忆跟人走：副本是「同一个智能体的拷贝」，人格与记忆都该完整带过去。
         user_preferences=profile.user_preferences or "",
         core_memory=profile.core_memory or "",
+        # 知识库设置跟着智能体走：共享模式继续共享；独立模式由克隆体的新 id 自动开新项目。
+        memory_enabled=bool(profile.memory_enabled),
+        memory_mode=knowledge_base.memory_mode(profile),
         gateway_id=gateway_id,
         model=profile.model,
         options=dict(profile.options or {}),
@@ -715,6 +777,12 @@ async def duplicate_agent(
     session.add(clone)
     await session.commit()
     await session.refresh(clone)
+    if knowledge_base.memory_enabled(clone):
+        try:
+            await _ensure_memory_project(clone)
+        except HTTPException as exc:
+            # 复制本身不该被记忆系统不可用卡住；运行时还会再兜底一次并给出提示。
+            logger.warning("复制智能体时知识库项目未就绪：%s", exc.detail)
     links = (
         await session.execute(
             select(AgentSkill)

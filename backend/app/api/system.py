@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlmodel import select
 
 from datetime import datetime, timezone
@@ -28,6 +28,13 @@ from ..transport.sse import sse_stream
 from .auth import current_user, owner_id_for, require_admin, require_owned_strict
 
 router = APIRouter(tags=["system"])
+
+#: SSE 响应头：禁止缓存与反向代理缓冲，保持长连接。本文件的长任务接口共用一份。
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "X-Accel-Buffering": "no",
+    "Connection": "keep-alive",
+}
 
 
 class ProxySettings(BaseModel):
@@ -242,6 +249,18 @@ class MemoryConfigSetBody(BaseModel):
     value: str
 
 
+class MemoryStorageSettings(BaseModel):
+    """知识库笔记根目录；空值 = 恢复默认（只影响新建项目）。"""
+
+    notes_root: str | None = Field(default=None, max_length=1000)
+
+
+class MemoryReindexBody(BaseModel):
+    """重建某个项目的向量索引。"""
+
+    project: str = Field(min_length=1, max_length=200)
+
+
 def _not_installed_response() -> dict:
     """bm 未安装时的统一响应：不是错误，而是「待安装」状态（前端展示安装引导）。"""
     return {
@@ -254,16 +273,18 @@ def _not_installed_response() -> dict:
 
 @router.get("/system/memory/config")
 async def get_memory_config(
+    refresh: bool = False,
     admin: Annotated[User, Depends(require_admin)] = None,
 ) -> dict:
     """列出记忆系统的全部配置（`bm config list` 的外壳）。
 
+    默认命中 5 分钟进程内缓存（面板秒开）；``?refresh=true`` 强制重跑 bm。
     敏感键（api_key 等）只回掩码；`source` 标记值来自文件还是环境变量
     （env 来源只读，界面要置灰）。bm 未安装时返回 ``installed: false``，
     由界面展示安装引导而不是报错。仅管理员。
     """
     try:
-        items = await memory_service.list_config()
+        items = await memory_service.list_config(force=refresh)
     except memory_service.MemoryNotInstalledError:
         return _not_installed_response()
     except memory_service.MemorySettingsError as exc:
@@ -302,22 +323,101 @@ async def unset_memory_config(
     return {"item": {"key": item.key, "value": item.value, "source": item.source}}
 
 
-@router.get("/system/memory/health")
-async def get_memory_health(
+@router.get("/system/memory/storage")
+async def get_memory_storage(
     admin: Annotated[User, Depends(require_admin)] = None,
 ) -> dict:
-    """记忆系统健康检查 + 存储概览（`bm doctor` 的外壳）。
+    """知识库笔记存储位置：当前根目录 + 已有项目实际路径。仅管理员。"""
+    return await memory_service.storage_view()
 
-    bm 未安装时返回 ``installed: false`` + 安装命令，界面展示安装引导。仅管理员。
-    """
+
+@router.put("/system/memory/storage")
+async def set_memory_storage(
+    payload: MemoryStorageSettings,
+    admin: Annotated[User, Depends(require_admin)] = None,
+) -> dict:
+    """保存笔记根目录（只影响新建项目；已有项目保持原位）。仅管理员。"""
     try:
-        check = await memory_service.doctor()
-        stats = await memory_service.storage_stats()
+        return await memory_service.set_notes_root(payload.notes_root)
+    except memory_service.MemorySettingsError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@router.get("/system/memory/embedding")
+async def get_memory_embedding(
+    refresh: bool = False,
+    admin: Annotated[User, Depends(require_admin)] = None,
+) -> dict:
+    """当前向量模型配置 + 各项目是否已按该模型重建索引。仅管理员。"""
+    try:
+        return await memory_service.embedding_status(force=refresh)
     except memory_service.MemoryNotInstalledError:
         return _not_installed_response()
     except memory_service.MemorySettingsError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
-    return {"installed": True, "doctor": check["output"], **stats}
+
+
+@router.post("/system/memory/embedding/test")
+async def test_memory_embedding(
+    admin: Annotated[User, Depends(require_admin)] = None,
+) -> dict:
+    """用当前配置真实向量化一次，验证云端模型 / 密钥 / 地址是否可用。仅管理员。"""
+    try:
+        return await memory_service.test_embedding_model()
+    except memory_service.MemoryNotInstalledError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    except memory_service.MemorySettingsError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+async def _reindex_events(project: str) -> AsyncIterator[dict[str, Any]]:
+    """把重建索引输出包装成 SSE 事件源（与安装输出同一形状）。"""
+    try:
+        async for line in memory_service.stream_reindex(project):
+            yield {"type": "output", "text": line}
+        yield {"type": "finished", "ok": True}
+    except memory_service.MemorySettingsError as exc:
+        yield {"type": "output", "text": str(exc), "level": "error"}
+        yield {"type": "finished", "ok": False, "error": str(exc)}
+
+
+@router.post("/system/memory/reindex")
+async def reindex_memory(
+    payload: MemoryReindexBody,
+    admin: Annotated[User, Depends(require_admin)] = None,
+) -> StreamingResponse:
+    """重建指定项目的向量索引（`bm reindex --embeddings`），输出流式回显。仅管理员。"""
+    return StreamingResponse(
+        sse_stream(_reindex_events(payload.project)),
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )
+
+
+@router.get("/system/memory/health")
+async def get_memory_health(
+    deep: bool = False,
+    self_test: bool = False,
+    admin: Annotated[User, Depends(require_admin)] = None,
+) -> dict:
+    """记忆系统健康检查 + 存储概览。
+
+    默认只做**轻量检查**（文件存在性 + config.json 项目数，毫秒级）；``?deep=true``
+    才跑 `bm doctor`，默认跳过 embedding 自检（5~6 秒）；``?deep=true&self_test=true``
+    才跑完整自检（20 秒+，可能因索引 / 模型忙而超时）。
+    bm 未安装时返回 ``installed: false`` + 安装命令，界面展示安装引导。仅管理员。
+    """
+    try:
+        if deep:
+            check = await memory_service.doctor(self_test=self_test)
+            stats = await memory_service.storage_stats()
+            return {"installed": True, "doctor": check["output"], "deep": True, **stats}
+        stats = await memory_service.quick_health()
+        return {"installed": True, "deep": False, **stats}
+    except memory_service.MemoryNotInstalledError:
+        return _not_installed_response()
+    except memory_service.MemorySettingsError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
 
 
 async def _install_events() -> AsyncIterator[dict[str, Any]]:
@@ -338,7 +438,7 @@ async def install_memory() -> StreamingResponse:
     return StreamingResponse(
         sse_stream(_install_events()),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+        headers=_SSE_HEADERS,
     )
 
 @router.get("/system/overview")

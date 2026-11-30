@@ -1,4 +1,4 @@
-"""人格拼装：核心记忆 + 用户偏好 + 人格 + 凭据说明，全平台只此一份。
+"""人格拼装：核心记忆 + 用户偏好 + 知识库说明 + 人格 + 凭据说明，全平台只此一份。
 
 对话域（``runtime/service.py``）、协作域（``collab/execution.py``）与上下文估算
 （``api/conversations.py`` / ``api/system.py``）都调这里的 :func:`compose_system_prompt`，
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from .credentials import with_notice
+from .knowledge_base import notice as knowledge_base_notice
 from .models import AgentProfile
 
 #: 记忆字段的软上限（每字段）：超限**不拦截保存**，只在保存接口打一条警告
@@ -29,7 +30,7 @@ def compose_system_prompt(
     profile: AgentProfile | None,
     credentials: dict[str, str] | None,
 ) -> str | None:
-    """按「核心记忆 → 用户偏好 → 人格 → 凭据说明」的顺序拼出完整 system prompt。
+    """按「核心记忆 → 用户偏好 → 知识库 → 人格 → 凭据说明」的顺序拼出完整 system prompt。
 
     * 空字段整块省略；全空且无凭据时返回 ``None``（与旧 ``with_notice`` 的空语义一致，
       保证无记忆智能体的产物与替换前逐字节相同）；
@@ -47,6 +48,10 @@ def compose_system_prompt(
         blocks.append(f"{_MEMORY_HEADER}\n{core}")
     if preferences:
         blocks.append(f"{_PREFERENCES_HEADER}\n{preferences}")
+    # 知识库启用时明确告诉模型「有这个系统、该用工具读写」；未启用时整块省略。
+    knowledge_base = knowledge_base_notice(profile)
+    if knowledge_base:
+        blocks.append(knowledge_base)
     persona = with_notice(profile.system_prompt or None, credentials)
     if persona:
         blocks.append(persona)

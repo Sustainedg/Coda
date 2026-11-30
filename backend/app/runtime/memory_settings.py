@@ -2,26 +2,36 @@
 
 设计原则（见 docs/计划任务/basic-memory-layering-plan.md §P3）：
 
-* **外壳模式，不碰 basic-memory 源码**：所有读写都通过 `bm config list/get/set/unset`
-  子进程完成，`uv tool upgrade basic-memory` 之后依然零痛；
+* **外壳模式，不碰 basic-memory 源码**：配置读写都通过 `bm config list/get/set/unset`
+  子进程完成；项目注册在必要时直接修复 `config.json`（MCP 解析项目的权威来源）；
 * **只认标准 key**：按前缀动态发现字段（`semantic_embedding_*` 等），上游新增
   字段自动出现，改名 / 删除的字段读不到就隐藏，不硬编码清单；
 * **敏感字段脱敏**：`api_key` 一类只回掩码，明文永不下发；
 * **改完要重启**：`bm` 的 MCP 进程只在启动时读配置，界面提供「保存并重启」提示。
 
-为什么在 runtime 层而不是适配器：Basic Memory 是平台级共享的记忆基础设施
-（MCP 服务器条目在「MCP」页统一编目），不属于任何一个内核适配器的知识。
+为什么在 runtime 层而不是适配器：Basic Memory 是平台级共享的记忆基础设施，
+不属于任何一个内核适配器的知识；智能体是否挂载由平台知识库字段统一决定。
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import shutil
+import sqlite3
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+
+from sqlmodel import select
+
+from ..db import SessionLocal
+from ..models import PlatformSetting
+from ..settings import get_settings
+from . import kernel_network
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +41,109 @@ _SECRET_MARKERS = ("api_key", "token", "secret", "password")
 #: 子进程超时（秒）：bm config 是本地命令，正常秒回；卡住说明环境有问题。
 _TIMEOUT_SECONDS = 30
 
+#: `bm doctor` 的超时：它要做一次沙箱写入 + 索引 + 检索自检（embedding 很吃 CPU），
+#: 实测能跑 25 秒；和秒回的配置命令共用 30 秒会偶发误判超时。
+_DOCTOR_TIMEOUT_SECONDS = 120
+
 #: 安装超时（秒）：uv 要下载包，比本地命令慢得多，给足网络时间。
 _INSTALL_TIMEOUT_SECONDS = 600
+
+#: 部署侧的安装期代理环境变量（与 docker/entrypoint.sh 同口径）。
+_INSTALL_PROXY_ENV = "CODA_INSTALL_PROXY"
+
+#: 向量模型在线探测超时（云端接口慢时也给足，但不要无限等）。
+_EMBEDDING_TEST_TIMEOUT_SECONDS = 90
+
+#: Basic Memory 官方支持的嵌入提供商（这是枚举值，不是中文描述）。
+_EMBEDDING_PROVIDERS = ("fastembed", "openai", "litellm")
+
+#: 在 bm 自己的 Python 解释器里跑：用 bm 的配置与 provider 工厂做一次真实向量化。
+#: 只输出「是否成功 / 模型 / 维度 / 耗时」，不返回向量内容；异常只回一行可读信息。
+_EMBEDDING_PROBE_SCRIPT = """
+import asyncio, json, time
+from urllib.parse import urlsplit, urlunsplit
+
+def _safe_url(value):
+    if not value:
+        return None
+    try:
+        parts = urlsplit(str(value))
+        host = parts.netloc.rsplit("@", 1)[-1]
+        return urlunsplit((parts.scheme, host, parts.path, "", ""))
+    except Exception:
+        return None
+
+try:
+    from basic_memory.config import ConfigManager
+    from basic_memory.repository.embedding_provider_factory import (
+        configured_embedding_provider_identity,
+        create_embedding_provider,
+    )
+    config = ConfigManager().load_config()
+    provider_name = (config.semantic_embedding_provider or "").strip().lower()
+    api_base = config.semantic_embedding_api_base
+    endpoint = None
+    if provider_name == "openai":
+        try:
+            from basic_memory.repository.openai_provider import effective_openai_base_url
+            api_base = effective_openai_base_url(api_base) or "https://api.openai.com/v1"
+        except Exception:
+            api_base = api_base or "https://api.openai.com/v1"
+        endpoint = api_base.rstrip("/") + "/embeddings"
+    elif provider_name == "litellm":
+        endpoint = api_base
+    provider = create_embedding_provider(config)
+    started = time.time()
+
+    async def _probe():
+        vector = await provider.embed_query("coda embedding probe")
+        return len(vector)
+
+    dimensions = asyncio.run(_probe())
+    print(json.dumps({
+        "ok": True,
+        "provider": provider_name,
+        "model": getattr(provider, "model_name", config.semantic_embedding_model),
+        "dimensions": dimensions,
+        "identity": configured_embedding_provider_identity(config),
+        "api_base": _safe_url(api_base),
+        "endpoint": _safe_url(endpoint),
+        "elapsed_ms": int((time.time() - started) * 1000),
+    }, ensure_ascii=False))
+except Exception as exc:
+    text = f"{type(exc).__name__}: {exc}"
+    data = {
+        "ok": False,
+        "provider": locals().get("provider_name"),
+        "model": locals().get("config").semantic_embedding_model
+        if locals().get("config") is not None else None,
+        "api_base": _safe_url(locals().get("api_base")),
+        "endpoint": _safe_url(locals().get("endpoint")),
+        "error": text,
+    }
+    lowered = text.lower()
+    if "404" in text or "notfound" in type(exc).__name__.lower():
+        data["hint"] = (
+            "404 通常是 API 地址不对：应填到 OpenAI 兼容前缀为止，不要带 /embeddings；"
+            "常见前缀是 /v1，但部分厂商在 /compatible-mode/v1（如阿里云百炼 / 千问 MaaS）。"
+            "也可能是模型名不存在，或服务商不支持 OpenAI embeddings 协议。"
+        )
+    elif "405" in text:
+        data["hint"] = (
+            "405 通常表示该地址不接收 embeddings POST 请求：检查 API 地址是否填到 /v1、"
+            "是否误填了网页地址或完整 /embeddings 路径。"
+        )
+    elif "401" in text or "authentication" in lowered:
+        data["hint"] = "401 表示 API 密钥无效或未带鉴权头，请检查密钥是否复制完整。"
+    elif "403" in text or "permission" in lowered:
+        data["hint"] = "403 表示密钥没有该模型的调用权限，或账号未开通对应服务。"
+    elif "400" in text:
+        data["hint"] = (
+            "400 常见于模型名 / 维度 / 请求参数不被服务商接受；"
+            "检查 model 名称，或清空「向量维度」使用服务商默认值。"
+        )
+    print(json.dumps(data, ensure_ascii=False))
+"""
 
 
 class MemorySettingsError(RuntimeError):
@@ -54,6 +165,33 @@ class MemoryConfigItem:
     key: str
     value: str | None
     source: str
+
+
+#: `bm config list` 的进程内缓存：起一次 Python 解释器要 1.5 秒左右，面板每次打开
+#: 都重跑太慢；平台自己的写操作会立刻失效，外部 CLI 改动最多延迟这个 TTL。
+_CONFIG_CACHE_TTL_SECONDS = 300.0
+_config_cache: tuple[float, list[MemoryConfigItem]] | None = None
+
+#: 向量状态缓存：`bm project info` 每个项目要起一次 Python（约 6 秒），面板自动刷新
+#: 不能每次都跑；写配置 / 重建索引后主动失效。
+_EMBEDDING_STATUS_CACHE_TTL_SECONDS = 60.0
+_embedding_status_cache: tuple[float, dict] | None = None
+
+#: 重建索引的超时（大库可能要几分钟）。
+_REINDEX_TIMEOUT_SECONDS = 1800
+
+
+def invalidate_config_cache() -> None:
+    """清空配置缓存（写配置 / 安装 / 手动刷新时调用）。"""
+    global _config_cache, _embedding_status_cache
+    _config_cache = None
+    _embedding_status_cache = None
+
+
+def invalidate_embedding_status_cache() -> None:
+    """清空向量状态缓存（写配置 / 重建索引后调用）。"""
+    global _embedding_status_cache
+    _embedding_status_cache = None
 
 
 def bm_candidates() -> list[str]:
@@ -102,6 +240,442 @@ def find_bm() -> str:
     )
 
 
+def bm_home() -> Path | None:
+    """bm 的「用户主目录」：从可执行文件位置反推，保证它用对 ``~/.basic-memory``。
+
+    服务可能被不同进程管理器拉起（例如面板启动时 ``HOME`` 变成 ``/root``），而
+    bm 早就装在 ``/app/data/home/.local`` 下。此时若沿用服务的 HOME，bm 会打开
+    一个空库 —— ``bm doctor`` 首次初始化时还要准备 embedding 模型，网络不通就
+    长时间卡住（面板一直停在「正在读取」）。从 bm 所在路径反推 HOME 就能保持一致。
+    """
+    try:
+        bm: str | None = find_bm()
+    except MemoryNotInstalledError:
+        bm = None
+    if bm:
+        parts = Path(bm).parts
+        if ".local" in parts:
+            index = parts.index(".local")
+            if index > 0:
+                return Path(*parts[:index])
+    # 还没装 bm（或装在非常规位置）：容器部署统一落在数据卷的 HOME 下。
+    standard = Path("/app/data/home")
+    return standard if standard.is_dir() else None
+
+
+def bm_config_dir() -> Path:
+    """bm 的配置目录：显式 ``BASIC_MEMORY_CONFIG_DIR`` 优先，其次跟随 bm 的 HOME。"""
+    explicit = (os.environ.get("BASIC_MEMORY_CONFIG_DIR") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    base = bm_home() or Path(os.environ.get("HOME") or "~").expanduser()
+    return base / ".basic-memory"
+
+
+#: 平台设置键：知识库笔记根目录（只影响新建项目；已有项目保持原位）。
+NOTES_ROOT_SETTING = "memory_notes_root"
+
+
+def default_notes_root() -> Path:
+    """默认笔记根目录：bm HOME 下 ``memory/notes``（容器里是数据卷，不随部署丢）。"""
+    base = bm_home() or Path(get_settings().data_dir)
+    return base / "memory" / "notes"
+
+
+def notes_path(root: Path, name: str) -> Path:
+    """项目名 → 笔记目录（共享 / 独立分开放，避免平铺到 HOME 根）。"""
+    if name == "agent-shared":
+        return root / "shared"
+    if name.startswith("agent-"):
+        return root / "agents" / name
+    return root / "projects" / name
+
+
+def project_directory(name: str) -> Path:
+    """默认根目录下的项目路径（同步便捷版；实际运行走配置过的根）。"""
+    return notes_path(default_notes_root(), name)
+
+
+def _overlaps(a: Path, b: Path) -> bool:
+    return a == b or a in b.parents or b in a.parents
+
+
+def validate_notes_root(path: Path) -> Path:
+    """校验「笔记根目录」：绝对路径、可写、不与本体 / 已有项目目录重叠。"""
+    path = path.expanduser()
+    if not path.is_absolute():
+        raise MemorySettingsError("笔记根目录必须是绝对路径")
+    resolved = path.resolve()
+    state = bm_config_dir().resolve()
+    if _overlaps(resolved, state):
+        raise MemorySettingsError("笔记根目录不能与知识库本体目录 .basic-memory 重叠")
+    for name, raw in _config_projects().items():
+        if not raw:
+            continue
+        if _overlaps(resolved, Path(raw).expanduser().resolve()):
+            raise MemorySettingsError(
+                f"笔记根目录与已有项目「{name}」的路径重叠；"
+                "已有项目保持原位，请换一个根目录"
+            )
+    try:
+        resolved.mkdir(parents=True, exist_ok=True)
+        probe = resolved / ".coda-write-test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as exc:
+        raise MemorySettingsError(f"笔记根目录不可写：{exc}") from None
+    return resolved
+
+
+async def read_notes_root() -> str | None:
+    """读平台设置里的笔记根目录；没设 / 读不到时返回 None（走默认）。"""
+    try:
+        async with SessionLocal() as session:
+            row = (
+                await session.execute(
+                    select(PlatformSetting).where(
+                        PlatformSetting.key == NOTES_ROOT_SETTING
+                    )
+                )
+            ).scalar_one_or_none()
+            return (row.value or None) if row else None
+    except Exception:  # noqa: BLE001 - 测试 / 数据库未就绪时按默认目录处理
+        logger.debug("读取知识库笔记根目录失败，使用默认值", exc_info=True)
+        return None
+
+
+async def effective_notes_root() -> Path:
+    """当前生效的笔记根目录（设置值优先，空 = 默认）。"""
+    raw = await read_notes_root()
+    if raw:
+        return Path(raw).expanduser()
+    return default_notes_root()
+
+
+async def set_notes_root(value: str | None) -> dict:
+    """保存 / 清除笔记根目录；返回最新存储视图。空值 = 恢复默认。"""
+    text = (value or "").strip()
+    stored: str | None = None
+    if text:
+        stored = str(validate_notes_root(Path(text)))
+    async with SessionLocal() as session:
+        row = (
+            await session.execute(
+                select(PlatformSetting).where(PlatformSetting.key == NOTES_ROOT_SETTING)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            session.add(PlatformSetting(key=NOTES_ROOT_SETTING, value=stored))
+        else:
+            row.value = stored
+            row.updated_at = datetime.now(timezone.utc)
+        await session.commit()
+    logger.info("知识库笔记根目录已更新为 %s", stored or default_notes_root())
+    return await storage_view()
+
+
+async def storage_view() -> dict:
+    """记忆系统存储视图：笔记根目录 + 已有项目实际路径（只读）。"""
+    raw = await read_notes_root()
+    effective = Path(raw).expanduser() if raw else default_notes_root()
+    projects = [
+        {"name": name, "path": path}
+        for name, path in sorted(_config_projects().items())
+    ]
+    return {
+        "notes_root": str(effective),
+        "default_notes_root": str(default_notes_root()),
+        "customized": bool(raw),
+        "projects": projects,
+    }
+
+
+def _config_file() -> Path:
+    return bm_config_dir() / "config.json"
+
+
+def _config_projects() -> dict[str, str]:
+    """读 `config.json` 的 ``projects``（MCP 解析项目的真正来源）。
+
+    注意：`bm project list` 只能证明「索引 / 数据库层」见过项目；MCP 启动时读的是
+    ``config.json``。两者可能失配（config 写入失败、并发覆盖、手工删条目），
+    所以项目是否可用必须以这个文件为准，不能只看 `bm project list`。
+    """
+    try:
+        data = json.loads(_config_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    projects = data.get("projects") if isinstance(data, dict) else None
+    if not isinstance(projects, dict):
+        return {}
+    out: dict[str, str] = {}
+    for name, entry in projects.items():
+        if isinstance(entry, dict):
+            out[str(name)] = str(entry.get("path") or "")
+        elif isinstance(entry, str):  # 兼容极老版本的 name → path 写法
+            out[str(name)] = entry
+    return out
+
+
+@contextlib.contextmanager
+def _config_lock(path: Path):
+    """跨进程串行化 config.json 的读改写（避免并发启用智能体时互相覆盖）。"""
+    lock_path = path.with_name(path.name + ".lock")
+    with open(lock_path, "a+", encoding="utf-8") as handle:
+        locked = False
+        try:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            locked = True
+        except (ImportError, OSError) as exc:
+            # Windows 没有 fcntl / 文件系统不支持锁：退化为无锁更新（平台单实例足够）。
+            logger.debug("config.json 文件锁不可用，继续无锁更新：%s", exc)
+        try:
+            yield
+        finally:
+            if locked:
+                with contextlib.suppress(OSError):
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _database_backend() -> str:
+    try:
+        data = json.loads(_config_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "sqlite"
+    return str(data.get("database_backend") or "sqlite") if isinstance(data, dict) else "sqlite"
+
+
+def _project_path_from_db(name: str) -> str | None:
+    """从 memory.db 只读地捞一个项目的历史路径（config 缺失时抢救用）。
+
+    不要在 `bm` 命令之后做这件事：它的启动会以 config.json 为准对账数据库，
+    把「数据库有、config 没有」的半截项目行直接删掉，原路径就再也找不回来了。
+    """
+    if _database_backend() != "sqlite":
+        return None
+    db_path = bm_config_dir() / "memory.db"
+    if not db_path.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT path FROM project WHERE name = ?", (name,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    return str(row[0]) if row and row[0] else None
+
+
+def _project_in_db(name: str) -> bool:
+    """config 有该项目时，索引层（memory.db）是否也有对应行。
+
+    非 SQLite 后端无法只读判断，返回 True，避免误触发对账。
+    """
+    if _database_backend() != "sqlite":
+        return True
+    db_path = bm_config_dir() / "memory.db"
+    if not db_path.exists():
+        return False
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT 1 FROM project WHERE name = ?", (name,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return True
+    return row is not None
+
+
+def _repair_config_project(name: str, path: Path) -> bool:
+    """把项目补写进 config.json（保留其它项目），返回是否成功。
+
+    用于「数据库里已有项目、config.json 没写进来」的状态：`bm project add` 在旧版本会
+    以“已存在”拒绝，导致 MCP 永远解析不到项目。这里以原子替换方式补齐条目。
+    """
+    config_file = _config_file()
+    if not config_file.exists():
+        return False
+    try:
+        with _config_lock(config_file):
+            if name in _config_projects():
+                return True
+            data = json.loads(config_file.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return False
+            projects = data.get("projects")
+            if not isinstance(projects, dict):
+                projects = {}
+                data["projects"] = projects
+            projects[name] = {
+                "path": str(path),
+                "mode": "local",
+                "workspace_id": None,
+                "local_sync_path": None,
+                "bisync_initialized": False,
+                "last_sync": None,
+            }
+            tmp = config_file.with_name(config_file.name + ".tmp")
+            tmp.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            with contextlib.suppress(OSError):
+                os.chmod(tmp, 0o600)
+            os.replace(tmp, config_file)
+            return True
+    except (OSError, ValueError):
+        logger.warning("写入 Basic Memory config.json 失败（项目 %s）", name, exc_info=True)
+        return False
+
+
+@contextlib.asynccontextmanager
+async def _project_guard():
+    """项目创建期的跨进程锁：把「查 config → bm project add → 补 config」串起来。
+
+    多个智能体同时启用 / 多个实例共用同一个 bm HOME 时，并发 add 会各写各的
+    config 快照（后写覆盖先写），留下「数据库里有、config 没有」的半截项目。
+    """
+    config_dir = bm_config_dir()
+    config_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = config_dir / "projects.lock"
+
+    def _acquire():
+        handle = open(lock_path, "a+", encoding="utf-8")
+        try:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except (ImportError, OSError) as exc:
+            logger.debug("项目文件锁不可用，继续无锁创建：%s", exc)
+        return handle
+
+    handle = await asyncio.to_thread(_acquire)
+    try:
+        yield
+    finally:
+        def _release():
+            try:
+                with contextlib.suppress(ImportError, OSError):
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                handle.close()
+
+        await asyncio.to_thread(_release)
+
+
+#: 本部署的 basic-memory 是否带 ``--projects`` 复数约束补丁（进程内只探测一次）。
+_plural_constraint: bool | None = None
+
+
+async def supports_plural_project_constraint() -> bool:
+    """探测当前 bm 是否支持 ``--projects``（本部署的 P2 补丁）。
+
+    补丁缺失时不能把复数约束写进 MCP 环境变量 —— 上游会忽略它，agent 就会看到
+    所有项目（包括别的智能体的私有库）。探测到不支持时由调用方回落到单项目约束。
+    """
+    global _plural_constraint
+    if _plural_constraint is None:
+        try:
+            raw = await _run(["mcp", "--help"], timeout=15)
+        except MemorySettingsError:
+            _plural_constraint = False
+        else:
+            _plural_constraint = "--projects" in raw
+    return _plural_constraint
+
+
+async def list_projects() -> list[dict]:
+    """`bm project list --json` 的项目列表。"""
+    raw = await _run(["project", "list", "--json"], timeout=60)
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        items = data.get("projects")
+    else:
+        items = data
+    return [item for item in (items or []) if isinstance(item, dict)]
+
+
+async def ensure_project(name: str) -> Path:
+    """确保项目写进 config.json（MCP 解析项目的权威来源）。
+
+    先查 config；没有再按「数据库里的历史路径 → 平台固定目录」顺序选路径并**直接补
+    config.json**。不先跑 `bm project list` / `bm project add`：它们启动时会以 config
+    为准对账数据库，把「数据库有、config 没有」的半截项目行删掉，原路径就找不回来了。
+    补完 config 后，bm 下次启动会按 config 重建数据库行并索引目录。
+    """
+    async with _project_guard():
+        existing = _config_projects()
+        if name in existing:
+            if not _project_in_db(name):
+                # config 里有、索引层没有：用 bm 自己的对账命令补建 project 行。
+                # config 是权威源，这一步只会把配置里的项目补进数据库。
+                try:
+                    await list_projects()
+                    logger.info("记忆知识库：项目 %s 已补登记到索引层", name)
+                except MemorySettingsError as exc:
+                    logger.warning("记忆知识库：项目 %s 补登记失败：%s", name, exc)
+            return Path(existing[name] or project_directory(name)).expanduser()
+
+        # 抢救数据库里记录的原路径（只读 DB，不触发 bm 的对账/删除）。
+        db_path = _project_path_from_db(name)
+        path = (
+            Path(db_path).expanduser()
+            if db_path
+            else notes_path(await effective_notes_root(), name)
+        )
+        path.mkdir(parents=True, exist_ok=True)
+
+        if _repair_config_project(name, path):
+            if db_path:
+                logger.warning(
+                    "记忆知识库：项目 %s 只在数据库里有记录，已按原路径补写 config.json", name
+                )
+            else:
+                logger.info("记忆知识库：已创建项目 %s（%s）", name, path)
+            return path
+
+        # config 写不进去（例如只读挂载）：最后再尝试 bm 自己的命令。
+        try:
+            await _run(["project", "add", name, str(path)], timeout=120)
+        except MemorySettingsError as exc:
+            raise MemorySettingsError(
+                f"无法把项目「{name}」写入 Basic Memory 的 config.json：{exc}；"
+                "请检查 config.json 的读写权限后重试"
+            ) from exc
+        projects = _config_projects()
+        if name in projects:
+            return Path(projects[name] or path).expanduser()
+        raise MemorySettingsError(
+            f"项目「{name}」在 bm 命令执行后仍不在 config.json 里，知识库无法挂载"
+        )
+
+
+def _bm_env() -> dict[str, str]:
+    """bm 子进程环境：把 HOME 对齐到 bm 的安装位置（显式换库配置优先）。
+
+    ``BASIC_MEMORY_CONFIG_DIR`` 是 basic-memory 官方的「换库」开关；部署若已显式
+    指定，就尊重它，不再改 HOME。
+    """
+    env = {**os.environ}
+    # 管理命令（config / project / doctor）不是 MCP 服务：MCP 的项目约束
+    # 不应该影响它们，否则 `bm project info <其它项目>` 会被误判成 Project not found。
+    env.pop("BASIC_MEMORY_MCP_PROJECT", None)
+    env.pop("BASIC_MEMORY_MCP_PROJECTS", None)
+    if (env.get("BASIC_MEMORY_CONFIG_DIR") or "").strip():
+        return env
+    home = bm_home()
+    if home is not None:
+        env["HOME"] = str(home)
+    return env
+
+
 # --- 一键安装 ---------------------------------------------------------------------
 
 
@@ -128,14 +702,53 @@ def _find_uv() -> str:
     )
 
 
+async def _proxy_for_install() -> str | None:
+    """一键安装要走的代理地址（没有则 None）。
+
+    安装是平台级动作（不属于任何内核），所以只认「设置 · 网络代理」里的全局代理。
+    优先级与容器启动脚本一致：全局代理 > 显式 HTTP(S)_PROXY（已在服务环境里，直接继承）
+    > 部署侧的 ``CODA_INSTALL_PROXY``。读设置失败按无代理处理：一次安装不该因为
+    代理设置读不到而中止。
+    """
+    proxy: str | None = None
+    try:
+        async with SessionLocal() as session:
+            proxy = await kernel_network.global_proxy_url(session)
+    except Exception:  # noqa: BLE001 - 测试 / 数据库未就绪时按无代理处理
+        logger.debug("读取记忆系统安装代理失败，按无代理处理", exc_info=True)
+    if proxy:
+        return proxy
+    # 服务环境里已经有标准代理变量时，让继承来的值生效，不再叠加 CODA_INSTALL_PROXY。
+    if any(os.environ.get(key) for key in kernel_network.PROXY_ENV_KEYS):
+        return None
+    return (os.environ.get(_INSTALL_PROXY_ENV) or "").strip() or None
+
+
+async def _install_env() -> dict[str, str]:
+    """一键安装子进程的环境：继承服务环境、对齐 HOME，并按需注入网络代理。"""
+    env = {**os.environ}
+    # 装到 bm 的 HOME（容器里是 /app/data/home）而不是进程管理器给的服务 HOME，
+    # 否则 uv 会把 bm 装到 /root/.local，容器重建或换启动方式就找不到了。
+    home = bm_home()
+    if home is not None:
+        env["HOME"] = str(home)
+    proxy = await _proxy_for_install()
+    if proxy:
+        # 安装类命令连 git 配置一起写：uv 解析依赖时可能走 git。
+        kernel_network.set_proxy_env(env, proxy)
+        logger.info("记忆系统一键安装使用网络代理")
+    return env
+
+
 async def install_basic_memory() -> AsyncIterator[str]:
     """用受控子进程执行 `uv tool install basic-memory`，逐行产出安装输出。
 
     结束时再探测一次 bm：安装成功（能找到 bm）即返回 ``installed: true``，
     调用方据此刷新面板。子进程合并 stderr 到 stdout、超时受限（铁律 10），
-    命令与参数都是常量，不存在注入面。
+    命令与参数都是常量，不存在注入面。设了网络代理时安装命令也走代理。
     """
     uv = _find_uv()
+    env = await _install_env()
     try:
         process = await asyncio.create_subprocess_exec(
             uv,
@@ -144,6 +757,7 @@ async def install_basic_memory() -> AsyncIterator[str]:
             "basic-memory",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
+            env=env,
         )
     except OSError as exc:
         raise MemorySettingsError(f"无法启动 uv 命令：{exc}") from exc
@@ -185,10 +799,11 @@ async def install_basic_memory() -> AsyncIterator[str]:
             "uv 已装完，但平台进程仍找不到 bm —— 可能 PATH 不含 uv 的安装目录。"
             f"可给服务设 CODA_BM_PATH 显式指定（{exc}）"
         ) from exc
+    invalidate_config_cache()
     yield "installed: true"
 
 
-async def _run(args: list[str]) -> str:
+async def _run(args: list[str], *, timeout: int = _TIMEOUT_SECONDS) -> str:
     """跑一条 `bm` 子命令并返回 stdout；未安装/失败时抛中文错误。"""
     bm = find_bm()
     try:
@@ -197,15 +812,16 @@ async def _run(args: list[str]) -> str:
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=_bm_env(),
         )
     except OSError as exc:
         raise MemorySettingsError(f"无法启动 bm 命令：{exc}") from exc
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=_TIMEOUT_SECONDS)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         process.kill()
         await process.wait()
-        raise MemorySettingsError(f"bm {' '.join(args)} 超时（>{_TIMEOUT_SECONDS}s）") from None
+        raise MemorySettingsError(f"bm {' '.join(args)} 超时（>{timeout}s）") from None
     if process.returncode != 0:
         detail = (
             stderr.decode("utf-8", "replace").strip()
@@ -235,8 +851,18 @@ def _normalize(value: str) -> str | None:
     return value
 
 
-async def list_config() -> list[MemoryConfigItem]:
-    """`bm config list --json` 的解析结果（值已归一、敏感项已脱敏）。"""
+async def list_config(*, force: bool = False) -> list[MemoryConfigItem]:
+    """`bm config list --json` 的解析结果（值已归一、敏感项已脱敏）。
+
+    ``force=False`` 时命中 5 分钟进程内缓存；``force=True``（写操作 / 手动刷新）
+    一定会重新起子进程。
+    """
+    global _config_cache
+    now = asyncio.get_running_loop().time()
+    if not force and _config_cache is not None:
+        cached_at, cached_items = _config_cache
+        if now - cached_at <= _CONFIG_CACHE_TTL_SECONDS:
+            return list(cached_items)
     raw = await _run(["config", "list", "--json"])
     try:
         items = json.loads(raw)
@@ -254,16 +880,17 @@ async def list_config() -> list[MemoryConfigItem]:
         if _is_secret(key):
             value = _mask(value)
         result.append(MemoryConfigItem(key=key, value=value, source=source))
-    return result
+    _config_cache = (now, result)
+    return list(result)
 
 
-async def get_config(key: str) -> MemoryConfigItem:
+async def get_config(key: str, *, force: bool = False) -> MemoryConfigItem:
     """读单个配置；敏感键只回掩码。
 
     `bm config get` 的输出是人类可读格式（不适合程序解析）；list 已经带了全量值，
     这里直接在 list 结果里查，不重复起子进程。
     """
-    for item in await list_config():
+    for item in await list_config(force=force):
         if item.key == key:
             return item
     return MemoryConfigItem(key=key, value=None, source="file")
@@ -271,43 +898,317 @@ async def get_config(key: str) -> MemoryConfigItem:
 
 async def set_config(key: str, value: str) -> MemoryConfigItem:
     """写单个配置（走 Pydantic 校验，非法值会被 bm 拒绝并抛中文错误）。"""
+    if key == "semantic_embedding_provider":
+        value = value.strip().lower()
+        if value not in _EMBEDDING_PROVIDERS:
+            raise MemorySettingsError(
+                "嵌入提供商必须是 fastembed / openai / litellm 三者之一；"
+                "云端 API 请填 openai 或 litellm，不要填「云端 api」这类中文描述"
+            )
     # 敏感键只在「真的换了新值」时才写：界面回显的是掩码，原样写回去会污染配置。
-    current = await get_config(key)
-    if _is_secret(key) and value and set(value) <= {"•"}:
-        return current
+    if _is_secret(key):
+        current = await get_config(key, force=True)
+        if value and set(value) <= {"•"}:
+            return current
     await _run(["config", "set", key, value])
-    logger.info(f"bm config set {key}（记忆系统设置已更新）")
-    return await get_config(key)
+    invalidate_config_cache()
+    logger.info("bm config set %s（记忆系统设置已更新）", key)
+    return await get_config(key, force=True)
 
 
 async def unset_config(key: str) -> MemoryConfigItem:
     """恢复单个配置为默认值。"""
     await _run(["config", "unset", key])
-    logger.info(f"bm config unset {key}（记忆系统设置已恢复默认）")
-    return await get_config(key)
+    invalidate_config_cache()
+    logger.info("bm config unset %s（记忆系统设置已恢复默认）", key)
+    return await get_config(key, force=True)
 
 
-async def doctor() -> dict:
-    """`bm doctor` 的健康检查（返回原始输出，界面直接展示）。"""
-    raw = await _run(["doctor"])
+async def warm_config_cache() -> None:
+    """服务启动后在后台预热配置缓存，第一次打开面板也能秒开。"""
+    try:
+        await list_config(force=True)
+    except MemorySettingsError:
+        # 未安装 / bm 环境异常：面板会走安装引导，预热失败不影响服务。
+        logger.debug("记忆系统配置缓存预热跳过", exc_info=True)
+    except Exception:  # noqa: BLE001 - 预热失败不能影响服务启动
+        logger.warning("记忆系统配置缓存预热异常", exc_info=True)
+
+
+async def doctor(*, self_test: bool = True) -> dict:
+    """`bm doctor` 的健康检查（返回原始输出，界面直接展示）。
+
+    ``self_test=False`` 走 ``--skip-self-test``：跳过 embedding 索引 / 检索自检，
+    实测从 20~25 秒降到 5~6 秒，界面按需检查时默认用它，避免 120 秒超时。
+    """
+    args = ["doctor"]
+    if not self_test:
+        args.append("--skip-self-test")
+    raw = await _run(args, timeout=_DOCTOR_TIMEOUT_SECONDS)
     return {"output": raw.strip()}
 
 
 async def storage_stats() -> dict:
-    """记忆库存储概览：项目数 / 数据库路径 / 大小。"""
-    config_dir = Path("/app/data/home/.basic-memory")
-    db_path = config_dir / "memory.db"
-    stats: dict = {
+    """记忆库存储概览：项目数 / 数据库路径 / 大小（不跑 bm 子进程，毫秒级）。"""
+    db_path = bm_config_dir() / "memory.db"
+    size = 0
+    if db_path.exists():
+        with contextlib.suppress(OSError):
+            size = db_path.stat().st_size
+    return {
         "database_path": str(db_path) if db_path.exists() else None,
-        "database_size": db_path.stat().st_size if db_path.exists() else 0,
+        "database_size": size,
+        # 以 config.json 的项目注册为准，避免 `bm project list` 的 1~2 秒启动成本。
+        "project_count": len(_config_projects()),
     }
+
+
+async def quick_health() -> dict:
+    """面板首屏用的轻量健康检查：只做文件系统 / config.json 读取。"""
+    find_bm()  # 未安装时抛 MemoryNotInstalledError，由接口层转成安装引导
+    return await storage_stats()
+
+
+def bm_python() -> str:
+    """bm 所在 venv 的 Python 解释器（用来跑 bm 自己的 embedding provider）。"""
+    bm = Path(find_bm()).resolve()
+    name = "python.exe" if os.name == "nt" else "python"
+    candidate = bm.parent / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
     try:
-        raw = await _run(["project", "list", "--json"])
-        projects = json.loads(raw) or []
-        stats["project_count"] = len(projects)
-    except (MemorySettingsError, json.JSONDecodeError):
-        stats["project_count"] = None
-    return stats
+        first = bm.read_text(encoding="utf-8").splitlines()[0]
+    except (OSError, IndexError):
+        first = ""
+    if first.startswith("#!"):
+        parts = first[2:].strip().split()
+        if parts:
+            found = (
+                shutil.which(parts[1])
+                if os.path.basename(parts[0]) == "env" and len(parts) > 1
+                else parts[0]
+            )
+            if found and Path(found).is_file():
+                return found
+    raise MemorySettingsError("找不到 Basic Memory 的 Python 解释器，无法测试向量模型")
+
+
+def _last_json_line(raw: str) -> dict | None:
+    """从子进程输出里取最后一行 JSON（bm 可能把日志写到 stdout/stderr）。"""
+    for line in reversed(raw.splitlines()):
+        text = line.strip()
+        if not text.startswith("{"):
+            continue
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+async def test_embedding_model() -> dict:
+    """用 bm 自己的配置做一次真实向量化，验证云端模型 / 密钥 / 地址是否可用。
+
+    返回 ``{ok, provider, model, dimensions, identity, elapsed_ms}`` 或
+    ``{ok: false, error}``；只返回维度与耗时，绝不返回向量内容或密钥。
+    """
+    python = bm_python()
+    env = _bm_env()
+    env.setdefault("NO_COLOR", "1")
+    proxy = await _proxy_for_install()
+    if proxy:
+        # 云端向量接口同样走「设置 · 网络代理」。
+        kernel_network.set_proxy_env(env, proxy)
+    try:
+        process = await asyncio.create_subprocess_exec(
+            python,
+            "-c",
+            _EMBEDDING_PROBE_SCRIPT,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+    except OSError as exc:
+        raise MemorySettingsError(f"无法启动 Basic Memory 的 Python：{exc}") from exc
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            process.communicate(), timeout=_EMBEDDING_TEST_TIMEOUT_SECONDS
+        )
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        raise MemorySettingsError(
+            f"向量模型测试超时（>{_EMBEDDING_TEST_TIMEOUT_SECONDS}s）："
+            "检查 API 地址、网络代理与密钥是否正确"
+        ) from None
+    if process.returncode != 0:
+        detail = (
+            stderr.decode("utf-8", "replace").strip()
+            or stdout.decode("utf-8", "replace").strip()
+        )
+        last = detail.splitlines()[-1] if detail else f"退出码 {process.returncode}"
+        raise MemorySettingsError(f"向量模型测试失败：{last}")
+    data = _last_json_line(stdout.decode("utf-8", "replace"))
+    if data is None:
+        raise MemorySettingsError("向量模型测试没有返回可解析的结果")
+    error = str(data.get("error") or "")
+    if "Unsupported semantic embedding provider" in error:
+        data["error"] = (
+            "嵌入提供商不支持：必须是 fastembed / openai / litellm 三者之一；"
+            "云端 API 请填 openai 或 litellm，不要填「云端 api」这类中文描述"
+        )
+    return data
+
+
+async def stream_reindex(project: str) -> AsyncIterator[str]:
+    """重建一个项目的向量索引（`bm reindex --embeddings --project <name>`）。
+
+    逐行产出输出，供接口用 SSE 回显；完成后清掉向量状态缓存。
+    命令与参数均来自受控列表，项目名会先对照 config.json，不存在直接拒绝。
+    """
+    name = (project or "").strip()
+    if not name or name not in _config_projects():
+        raise MemorySettingsError(f"项目不存在：{project}")
+    await ensure_project(name)
+    bm = find_bm()
+    try:
+        process = await asyncio.create_subprocess_exec(
+            bm,
+            "reindex",
+            "--embeddings",
+            "--project",
+            name,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=_bm_env(),
+        )
+    except OSError as exc:
+        raise MemorySettingsError(f"无法启动 bm reindex：{exc}") from exc
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _REINDEX_TIMEOUT_SECONDS
+    timed_out = False
+    try:
+        assert process.stdout is not None
+        while True:
+            if loop.time() > deadline:
+                timed_out = True
+                break
+            try:
+                raw = await asyncio.wait_for(process.stdout.readline(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            if not raw:
+                break
+            text = raw.decode("utf-8", "replace").rstrip()
+            if text:
+                yield text
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    if timed_out:
+        raise MemorySettingsError(
+            f"重建索引超时（>{_REINDEX_TIMEOUT_SECONDS}s）："
+            "可稍后重试，或在服务器手动执行 bm reindex --embeddings"
+        )
+    if process.returncode != 0:
+        raise MemorySettingsError(f"重建索引失败（退出码 {process.returncode}）：请查看上方输出")
+    invalidate_embedding_status_cache()
+    yield "索引重建完成"
+
+
+def _int_or_none(value: str | None) -> int | None:
+    try:
+        return int(value) if value else None
+    except ValueError:
+        return None
+
+
+async def embedding_status(*, force: bool = False) -> dict:
+    """当前向量配置 + 各项目索引状态（是否已按当前模型重建索引）。"""
+    global _embedding_status_cache
+    now = asyncio.get_running_loop().time()
+    if not force and _embedding_status_cache is not None:
+        cached_at, cached = _embedding_status_cache
+        if now - cached_at <= _EMBEDDING_STATUS_CACHE_TTL_SECONDS:
+            return cached
+    items = {item.key: item for item in await list_config()}
+
+    def value(key: str) -> str | None:
+        item = items.get(key)
+        return item.value if item is not None else None
+
+    provider_raw = value("semantic_embedding_provider")
+    provider = (provider_raw or "").strip().lower()
+    config_error = None
+    if provider and provider not in _EMBEDDING_PROVIDERS:
+        config_error = (
+            f"嵌入提供商「{provider_raw}」不支持；必须是 fastembed / openai / litellm。"
+            "云端 API 请填 openai 或 litellm，不要填中文描述。"
+        )
+    config = {
+        "provider": provider_raw,
+        "model": value("semantic_embedding_model"),
+        "error": config_error,
+        "api_base": value("semantic_embedding_api_base"),
+        "api_key_preview": value("semantic_embedding_api_key"),
+        "api_key_set": bool(value("semantic_embedding_api_key")),
+        "dimensions": _int_or_none(value("semantic_embedding_dimensions")),
+        "document_prefix_set": bool(value("semantic_embedding_document_prefix")),
+        "query_prefix_set": bool(value("semantic_embedding_query_prefix")),
+        "batch_size": _int_or_none(value("semantic_embedding_batch_size")),
+        "request_concurrency": _int_or_none(
+            value("semantic_embedding_request_concurrency")
+        ),
+    }
+    if config_error:
+        # 提供商本身不合法时，project info 必然失败；直接返回配置错误。
+        result = {"config": config, "projects": []}
+        _embedding_status_cache = (now, result)
+        return result
+
+    names = list(_config_projects())
+    if any(not _project_in_db(name) for name in names):
+        # 配置里有、数据库没有：先跑一次 bm 的项目对账，再查 project info。
+        try:
+            await list_projects()
+        except MemorySettingsError as exc:
+            logger.warning("知识库项目对账失败：%s", exc)
+
+    async def inspect_project(name: str) -> dict:
+        try:
+            raw = await _run(["project", "info", name, "--json"], timeout=60)
+            data = json.loads(raw)
+        except (MemorySettingsError, json.JSONDecodeError) as exc:
+            message = str(exc)
+            if "Project not found" in message:
+                message = (
+                    f"项目「{name}」未在 Basic Memory 中登记（可能在 config.json 里，"
+                    "但索引层还没有；也可能是项目已删除）"
+                )
+            return {"name": name, "error": message}
+        status = data.get("embedding_status") if isinstance(data, dict) else None
+        if not isinstance(status, dict):
+            status = {}
+        return {
+            "name": name,
+            "provider": status.get("embedding_provider"),
+            "model": status.get("embedding_model"),
+            "dimensions": status.get("embedding_dimensions"),
+            "total_embeddings": status.get("total_embeddings"),
+            "total_chunks": status.get("total_chunks"),
+            "reindex_recommended": bool(status.get("reindex_recommended")),
+            "reindex_reason": status.get("reindex_reason"),
+            "semantic_search_enabled": bool(status.get("semantic_search_enabled")),
+            "vector_runtime_available": bool(status.get("vector_runtime_available")),
+        }
+
+    projects = await asyncio.gather(*(inspect_project(name) for name in names))
+    result = {"config": config, "projects": list(projects)}
+    _embedding_status_cache = (now, result)
+    return result
 
 
 def items_view(items: list[MemoryConfigItem]) -> list[dict]:
@@ -320,13 +1221,35 @@ def items_view(items: list[MemoryConfigItem]) -> list[dict]:
 __all__ = [
     "MemoryConfigItem",
     "MemorySettingsError",
+    "NOTES_ROOT_SETTING",
+    "bm_config_dir",
+    "bm_home",
+    "bm_python",
+    "default_notes_root",
     "doctor",
+    "effective_notes_root",
+    "embedding_status",
+    "ensure_project",
     "find_bm",
     "get_config",
     "install_basic_memory",
+    "invalidate_config_cache",
+    "invalidate_embedding_status_cache",
     "items_view",
     "list_config",
+    "list_projects",
+    "notes_path",
+    "project_directory",
+    "quick_health",
+    "read_notes_root",
     "set_config",
+    "set_notes_root",
     "storage_stats",
+    "storage_view",
+    "stream_reindex",
+    "supports_plural_project_constraint",
+    "test_embedding_model",
     "unset_config",
+    "validate_notes_root",
+    "warm_config_cache",
 ]

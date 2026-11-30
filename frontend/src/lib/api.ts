@@ -12,7 +12,10 @@ import type {
   McpServerDetail, McpServerPayload, Overview, ProvisionEvent, RuntimeAuth, RuntimeLatest, Skill, UpdateEvent, UpdateStatus,
   MemoryConfigItem,
   MemoryHealth,
+  MemoryEmbeddingStatus,
+  MemoryEmbeddingTest,
   MemoryInstallEvent,
+  MemoryStorageInfo,
   ProvisionJobInfo,
   MarketInstallInput,
   MarketInstallResult,
@@ -476,9 +479,9 @@ export const api = {
   rescanMcpServers: () => request<McpRescanResult>('/api/mcp-servers/rescan', { method: 'POST' }),
 
   /** 记忆系统（Basic Memory）设置：`bm config` 的外壳（管理员）。 */
-  listMemoryConfig: () =>
+  listMemoryConfig: (refresh = false) =>
     request<{ installed: boolean; items: MemoryConfigItem[]; message?: string; install_command?: string }>(
-      '/api/system/memory/config',
+      `/api/system/memory/config${refresh ? '?refresh=true' : ''}`,
     ),
   setMemoryConfig: (key: string, value: string) =>
     request<{ item: MemoryConfigItem }>(`/api/system/memory/config/${encodeURIComponent(key)}`, {
@@ -489,13 +492,41 @@ export const api = {
     request<{ item: MemoryConfigItem }>(`/api/system/memory/config/${encodeURIComponent(key)}`, {
       method: 'DELETE',
     }).then((r) => r.item),
-  getMemoryHealth: () => request<MemoryHealth>('/api/system/memory/health'),
+  getMemoryHealth: (deep = false) =>
+    request<MemoryHealth>(`/api/system/memory/health${deep ? '?deep=true' : ''}`),
   /** 一键安装 Basic Memory：受控子进程跑 uv tool install，输出流式回显。 */
   installMemory: (
     onEvent: (event: MemoryInstallEvent) => void,
     signal?: AbortSignal,
   ) =>
     streamPost<MemoryInstallEvent>('/api/system/memory/install', {}, onEvent, signal),
+  /** 知识库笔记存储位置（只影响新建项目）。 */
+  getMemoryStorage: () => request<MemoryStorageInfo>('/api/system/memory/storage'),
+  setMemoryStorage: (notesRoot: string | null) =>
+    request<MemoryStorageInfo>('/api/system/memory/storage', {
+      method: 'PUT',
+      body: JSON.stringify({ notes_root: notesRoot }),
+    }),
+  /** 向量模型配置 + 各项目索引状态（默认命中 60 秒缓存）。 */
+  getMemoryEmbedding: (refresh = false) =>
+    request<MemoryEmbeddingStatus>(
+      `/api/system/memory/embedding${refresh ? '?refresh=true' : ''}`,
+    ),
+  /** 用当前配置真实向量化一次，验证云端模型是否可用。 */
+  testMemoryEmbedding: () =>
+    request<MemoryEmbeddingTest>('/api/system/memory/embedding/test', { method: 'POST' }),
+  /** 重建某个项目的向量索引，输出流式回显。 */
+  reindexMemory: (
+    project: string,
+    onEvent: (event: MemoryInstallEvent) => void,
+    signal?: AbortSignal,
+  ) =>
+    streamPost<MemoryInstallEvent>(
+      '/api/system/memory/reindex',
+      { project },
+      onEvent,
+      signal,
+    ),
 
   /** 技能市场（SkillHub）：浏览 / 安装到技能中心 / 整体卸载。 */
   listMarketSkills: (params?: {

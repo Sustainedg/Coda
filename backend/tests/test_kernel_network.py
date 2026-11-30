@@ -76,6 +76,9 @@ def test_apply_to_run_env_respects_proxy_and_direct(monkeypatch):
     kernel_network.apply_to_run_env(env, "proxy", "socks5://127.0.0.1:1080")
     assert env["HTTP_PROXY"] == "socks5://127.0.0.1:1080"
     assert env["ALL_PROXY"] == "socks5://127.0.0.1:1080"
+    # 本地回环（记忆库 HTTP MCP）必须直连，不能被代理转发
+    assert "127.0.0.1" in env["NO_PROXY"]
+    assert "localhost" in env["no_proxy"]
 
 
 def test_apply_to_run_env_never_bypasses_egress(monkeypatch):

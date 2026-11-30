@@ -8,6 +8,7 @@ import {
 } from '../components/CredentialEditor'
 import { DynamicForm } from '../components/DynamicForm'
 import { MemoryFields } from '../components/MemoryFields'
+import type { KnowledgeBaseMode } from '../components/MemoryFields'
 import { ModelPicker } from '../components/ModelPicker'
 import { AgentAccountField } from '../components/AgentAccountField'
 import { AgentAvatar } from '../components/AgentAvatar'
@@ -260,6 +261,9 @@ function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => v
   // 核心记忆 / 用户偏好：创建时就能写（人格之外的长期注入，见 components/MemoryFields）。
   const [coreMemory, setCoreMemory] = useState('')
   const [userPreferences, setUserPreferences] = useState('')
+  // 平台知识库：默认关闭；选了不支持 MCP 的内核时强制关掉（UI 也禁用开关）。
+  const [memoryEnabled, setMemoryEnabled] = useState(false)
+  const [memoryMode, setMemoryMode] = useState<KnowledgeBaseMode>('shared')
   // emoji 头像已下线：新智能体直接领一张随机头像包图片。
   const [avatarPreset] = useState(() => randomAvatarPreset())
   // 官方链路统一显示为「官方默认」（等于平台不接管路由），因此这里归一化成空值。
@@ -281,6 +285,7 @@ function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => v
     setGatewayId(selected.preferred_gateway_id ?? '')
     setAccountId('')
     setModel('')
+    if (!selected.capabilities.mcp) setMemoryEnabled(false)
   }, [selected, typeId])
 
   const gatewayChoices = useMemo(() => gatewaysFor(selected, gateways), [selected, gateways])
@@ -306,6 +311,8 @@ function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => v
         system_prompt: systemPrompt,
         user_preferences: userPreferences,
         core_memory: coreMemory,
+        memory_enabled: memoryEnabled,
+        memory_mode: memoryMode,
         gateway_id: gatewayId || null,
         account_id: gatewayId ? null : accountId || null,
         model: model.trim() || null,
@@ -474,6 +481,11 @@ function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => v
           userPreferences={userPreferences}
           onCoreMemoryChange={setCoreMemory}
           onUserPreferencesChange={setUserPreferences}
+          memoryEnabled={memoryEnabled}
+          memoryMode={memoryMode}
+          onMemoryEnabledChange={setMemoryEnabled}
+          onMemoryModeChange={setMemoryMode}
+          mcpSupported={selected?.capabilities.mcp ?? false}
         />
       </div>
 
@@ -540,6 +552,9 @@ function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () 
   // 记忆两字段从 AgentProfileRead 初始化：后端读取接口必须回传（漏了会被整包 PATCH 清空）。
   const [coreMemory, setCoreMemory] = useState(agent.core_memory ?? '')
   const [userPreferences, setUserPreferences] = useState(agent.user_preferences ?? '')
+  // 平台知识库：老库默认关闭；从 AgentProfileRead 回传，未带字段时按关闭处理。
+  const [memoryEnabled, setMemoryEnabled] = useState(Boolean(agent.memory_enabled))
+  const [memoryMode, setMemoryMode] = useState<KnowledgeBaseMode>(agent.memory_mode ?? 'shared')
   // 官方链路统一显示为「官方默认」（等于平台不接管路由），因此这里归一化成空值。
   const [gatewayId, setGatewayId] = useState(
     agent.gateway_kind !== 'official' ? agent.gateway_id ?? '' : '',
@@ -595,6 +610,8 @@ function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () 
     setGatewayId(next.preferred_gateway_id ?? '')
     setAccountId('')
     setModel('')
+    // 新内核不支持 MCP：知识库开关必须关掉，否则后端会把它静默禁用。
+    if (!next.capabilities.mcp) setMemoryEnabled(false)
   }
 
   const gatewayChoices = useMemo(() => gatewaysFor(selected, gateways), [selected, gateways])
@@ -623,6 +640,8 @@ function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () 
         // 记忆是整包 PATCH 的一部分：不带上就会把后端已有的记忆清成空串。
         user_preferences: userPreferences,
         core_memory: coreMemory,
+        memory_enabled: memoryEnabled,
+        memory_mode: memoryMode,
         gateway_id: gatewayId || null,
         account_id: gatewayId ? null : accountId || null,
         model: model.trim() || null,
@@ -823,6 +842,11 @@ function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () 
           userPreferences={userPreferences}
           onCoreMemoryChange={setCoreMemory}
           onUserPreferencesChange={setUserPreferences}
+          memoryEnabled={memoryEnabled}
+          memoryMode={memoryMode}
+          onMemoryEnabledChange={setMemoryEnabled}
+          onMemoryModeChange={setMemoryMode}
+          mcpSupported={selected?.capabilities.mcp ?? false}
         />
 
         <div className="field span-2">

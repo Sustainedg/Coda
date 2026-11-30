@@ -16,12 +16,13 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from .. import knowledge_base
 from ..agents import AgentContext, AgentDefinition, all_agents
 from ..agents.mcp import (
     MCP_TRANSPORTS,
@@ -43,6 +44,7 @@ from ..builtin_mcp import (
 from ..models import AgentMcpServer, AgentProfile, McpServer, User
 from ..security import decrypt, encrypt, mask
 from ..settings import get_settings
+from . import agent_memory, memory_settings
 from .isolation import ensure_home, home_for, note_fresh_home, safe_relative
 
 logger = logging.getLogger("coda")
@@ -1075,6 +1077,7 @@ async def prepare_mcp_home(
     scope_id: str | None = None,
     override_ids: list[str] | None = None,
     task_card_context_id: str | None = None,
+    include_memory: bool = True,
 ) -> list[str]:
     """把分配到的 MCP 服务器写进该内核的隔离目录，并把结果写回 ``ctx``。
 
@@ -1083,9 +1086,32 @@ async def prepare_mcp_home(
     ``task_card_context_id`` 非空时追加平台内部的任务卡 server（只对声明了
     ``Capabilities.mcp`` 的内核生效）。运行配置只写进隔离目录；「MCP」页里那条
     只是不可分配的展示项，不参与这里的物化。
+    ``include_memory=False`` 用于起标题这类一次性内部调用：不需要知识库，也不该为它
+    起一个 bm 子进程 / 查项目。
     返回需要提示给用户的说明/告警（由运行层作为 ``log`` 事件暴露）。
     """
     ctx.mcp_servers = await mcp_servers_for_agent(session, profile, override_ids=override_ids)
+    warnings: list[str] = []
+    # 平台知识库：智能体开了就按模式自动挂一条 Basic Memory MCP，无需在 MCP 页分配。
+    if include_memory and profile is not None and knowledge_base.memory_enabled(profile):
+        if not definition.capabilities.mcp:
+            warnings.append(
+                f"「{profile.name}」启用了知识库，但内核 {definition.name} 不支持 MCP，本轮未挂载。"
+            )
+        else:
+            try:
+                await agent_memory.ensure_project(profile)
+                memory = await agent_memory.memory_spec(profile)
+            except memory_settings.MemoryNotInstalledError as exc:
+                warnings.append(f"知识库未挂载：{exc}")
+            except memory_settings.MemorySettingsError as exc:
+                warnings.append(f"知识库项目准备失败，本轮未挂载：{exc}")
+            else:
+                # 旧部署可能手工分配过 Basic Memory；平台知识库启用时以平台这份为准。
+                ctx.mcp_servers = [
+                    spec for spec in ctx.mcp_servers if not agent_memory.is_memory_spec(spec)
+                ]
+                ctx.mcp_servers.append(memory)
     internal_task_card = bool(task_card_context_id) and definition.capabilities.mcp
     if internal_task_card:
         # 用户若恰好建了同名服务器，内部能力优先（配置里的键会互相覆盖）。
@@ -1099,13 +1125,21 @@ async def prepare_mcp_home(
             ctx.mcp_servers = [
                 spec for spec in ctx.mcp_servers if spec.slug != INTERNAL_TASK_CARD_SLUG
             ]
-        return []
+        if (
+            include_memory
+            and profile is not None
+            and knowledge_base.memory_enabled(profile)
+            and definition.capabilities.mcp
+        ):
+            warnings.append("内核没有可写入的 MCP 配置位置，知识库本轮未挂载。")
+        return warnings
     # 内置服务器已分配但参数没填：提前提示，别等模型调用工具时才撞墙。
     # 只有真的分配了服务器才查库（没分配时不必多一次 SELECT，运行链路保持轻）；
     # 单测会以 ``None`` 会话 / 资料直接调这个函数（只验证物化计划），这里也跳过提示。
-    warnings: list[str] = []
     if ctx.mcp_servers and session is not None and profile is not None:
-        warnings = await builtin_param_warnings(session, profile, override_ids=override_ids)
+        warnings.extend(
+            await builtin_param_warnings(session, profile, override_ids=override_ids)
+        )
     # 只有当配置真的要写进「内核隔离配置目录」时才建这个家：技能与 MCP 共用同一个目录，
     # 技能物化（prepare_skill_home）已经定过目录时以它为准。只写工作目录的内核
     # （例如 Gemini CLI）不需要这个目录，凭空建一个空目录会被 note_fresh_home

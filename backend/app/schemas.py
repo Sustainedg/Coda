@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -158,6 +158,9 @@ class AgentProfileCreate(BaseModel):
     #: 软上限由保存接口警告，不在 schema 上拦截（与「只提醒不代办」的决策一致）。
     user_preferences: str = ""
     core_memory: str = ""
+    #: 平台知识库：关闭 = 不挂 Basic Memory；shared = 共享项目，private = 独立项目。
+    memory_enabled: bool = False
+    memory_mode: Literal["shared", "private"] = "shared"
     gateway_id: str | None = None
     #: 多账号内核的账号槽位；只在「官方默认」链路生效（自定义网关不依赖内核登录态）
     account_id: str | None = None
@@ -186,6 +189,9 @@ class AgentProfileUpdate(BaseModel):
     #: 不加 ``max_length``：软上限由保存接口打警告，schema 拦截会 422、与决策矛盾。
     user_preferences: str | None = None
     core_memory: str | None = None
+    #: 平台知识库开关与模式；``None`` = 不改。
+    memory_enabled: bool | None = None
+    memory_mode: Literal["shared", "private"] | None = None
     gateway_id: str | None = None
     #: 多账号内核的账号槽位；传 null 表示跟随内核当前登录的账号
     account_id: str | None = None
@@ -235,6 +241,9 @@ class AgentProfileRead(BaseModel):
     #: 用户偏好 / 核心记忆：跨对话注入的文本（见 app.persona），空串 = 没有。
     user_preferences: str = ""
     core_memory: str = ""
+    #: 平台知识库：是否启用，以及共享 / 独立模式（见 app.knowledge_base）。
+    memory_enabled: bool = False
+    memory_mode: Literal["shared", "private"] = "shared"
     type_id: str
     gateway_id: str | None = None
     #: 指定使用的内核账号槽位；空 = 跟随内核当前登录的账号

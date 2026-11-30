@@ -90,10 +90,26 @@ async def resolve_for_type(type_id: str) -> NetworkConfig:
         return await resolve(session, type_id)
 
 
+#: 走代理时必须直连的本地地址：HTTP MCP（常驻记忆库）等本地服务不能被代理转发。
+_LOCAL_NO_PROXY = ("127.0.0.1", "localhost", "::1")
+
+
+def _ensure_local_bypass(env: dict[str, str]) -> None:
+    for key in ("NO_PROXY", "no_proxy"):
+        current = [item.strip() for item in (env.get(key) or "").split(",") if item.strip()]
+        existing = {item.lower() for item in current}
+        for host in _LOCAL_NO_PROXY:
+            if host.lower() not in existing:
+                current.append(host)
+        env[key] = ",".join(current)
+
+
 def set_proxy_env(env: dict[str, str], proxy: str, *, include_git: bool = True) -> None:
     """把代理写进子进程环境变量（安装类命令默认连 git 配置一起写）。"""
     for key in PROXY_ENV_KEYS:
         env[key] = proxy
+    # 本地回环服务（记忆库 HTTP MCP、平台内部接口）不能走代理。
+    _ensure_local_bypass(env)
     if include_git:
         env["GIT_CONFIG_COUNT"] = "1"
         env["GIT_CONFIG_KEY_0"] = "http.proxy"

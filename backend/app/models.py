@@ -59,6 +59,10 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         # 「用户偏好 / 核心记忆」是后加的：老行一律按空串补上（= 没有记忆，行为与升级前一致）。
         "user_preferences": "TEXT NOT NULL DEFAULT ''",
         "core_memory": "TEXT NOT NULL DEFAULT ''",
+        # 「知识库」是后加的：老行默认关闭（与升级前一致）；启动时会把既有手工
+        # Basic Memory MCP 分配迁移成这里的两列（见 bootstrap.backfill_agent_memory）。
+        "memory_enabled": "BOOLEAN NOT NULL DEFAULT 0",
+        "memory_mode": "VARCHAR(16) NOT NULL DEFAULT 'shared'",
     },
     # 「技能市场页地址」这一列是后加的：老行一律按空串补上（来源仍复用已有的 source_kind）。
     # owner_id 是「按用户隔离技能库」后加的：老行留空 = 全平台共享（内核自带 / 宿主机技能）；
@@ -296,6 +300,11 @@ class AgentProfile(SQLModel, table=True):
     #: 核心记忆：跨对话记住的重要事实（手动维护；后续演进为 AI 自动总结）。与
     #: ``user_preferences`` 同一块注入，只是语义不同——「记事」与「记用户的习惯」。
     core_memory: str = Field(default="", sa_column=Column(Text, nullable=False))
+    #: 是否挂载平台记忆知识库（Basic Memory MCP）。平台级语义，不属于某个内核的
+    #: ConfigField：换内核时记忆归属不变（见 ``app.knowledge_base``）。
+    memory_enabled: bool = Field(default=False, sa_column=Column(Boolean, nullable=False))
+    #: 知识库模式：shared（共享项目 agent-shared）/ private（本智能体独立项目）。
+    memory_mode: str = Field(default="shared", sa_column=Column(String(16), nullable=False))
     #: 适配器 id（claude-code / codex / antigravity-cli / deepseek-harness / openai-harness / custom-cli …）
     type_id: str = Field(sa_column=Column(String(64), nullable=False, index=True))
     #: 使用的自定义网关；为空（或指向官方链路）表示「官方默认」——平台不接管路由，

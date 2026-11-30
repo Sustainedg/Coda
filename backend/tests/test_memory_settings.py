@@ -5,7 +5,9 @@
 """
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
 from pathlib import Path
 from unittest.mock import patch
 
@@ -64,7 +66,7 @@ async def test_set_secret_with_mask_keeps_original():
 
 @pytest.mark.asyncio
 async def test_doctor_returns_output():
-    result = await ms.doctor()
+    result = await ms.doctor(self_test=False)
     assert "output" in result
     assert result["output"].strip()
 
@@ -104,14 +106,388 @@ def test_bm_candidates_honor_explicit_env():
         assert "/some/home/.local/share/uv/tools/basic-memory/bin/bm" in candidates
 
 
+# --- bm 的运行环境：HOME 必须对齐到 bm 的安装位置 --------------------------------
+
+
+def test_bm_home_follows_installed_location(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """bm 装在 <home>/.local 下时，从路径反推 home（服务 HOME 不一致也能用对库）。"""
+    bm = tmp_path / ".local" / "bin" / "bm"
+    bm.parent.mkdir(parents=True)
+    bm.write_text("#!/bin/sh\n")
+    bm.chmod(0o755)
+    monkeypatch.setattr(ms, "find_bm", lambda: str(bm))
+    monkeypatch.delenv("BASIC_MEMORY_CONFIG_DIR", raising=False)
+
+    assert ms.bm_home() == tmp_path
+    assert ms.bm_config_dir() == tmp_path / ".basic-memory"
+
+
+def test_bm_env_aligns_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """服务 HOME 是 /root 时，bm 子进程仍用 bm 所在 HOME，避免打开空库卡住。"""
+    bm = tmp_path / ".local" / "bin" / "bm"
+    monkeypatch.setattr(ms, "find_bm", lambda: str(bm))
+    monkeypatch.setenv("HOME", "/root")
+    monkeypatch.delenv("BASIC_MEMORY_CONFIG_DIR", raising=False)
+
+    assert ms._bm_env()["HOME"] == str(tmp_path)
+
+
+def test_bm_env_strips_mcp_project_constraints(monkeypatch: pytest.MonkeyPatch):
+    """管理命令（project info / doctor）不能被服务环境里的 MCP 项目约束影响。"""
+    monkeypatch.setattr(ms, "find_bm", lambda: "/app/data/home/.local/bin/bm")
+    monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT", "agent-shared")
+    monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECTS", "main,agent-shared")
+    env = ms._bm_env()
+    assert "BASIC_MEMORY_MCP_PROJECT" not in env
+    assert "BASIC_MEMORY_MCP_PROJECTS" not in env
+
+
+def test_bm_env_respects_explicit_config_dir(monkeypatch: pytest.MonkeyPatch):
+    """显式 BASIC_MEMORY_CONFIG_DIR 是换库开关：此时不抢 HOME。"""
+    monkeypatch.setattr(ms, "find_bm", lambda: "/app/data/home/.local/bin/bm")
+    monkeypatch.setenv("HOME", "/root")
+    monkeypatch.setenv("BASIC_MEMORY_CONFIG_DIR", "/custom/memory")
+
+    assert ms._bm_env()["HOME"] == "/root"
+    assert ms.bm_config_dir() == Path("/custom/memory")
+
+
+@pytest.mark.asyncio
+async def test_doctor_uses_long_timeout(monkeypatch: pytest.MonkeyPatch):
+    """doctor 要做索引 / 检索自检（实测可到 25s），不能沿用配置命令的 30s 超时。"""
+    calls: dict = {}
+
+    async def fake_run(args, *, timeout=ms._TIMEOUT_SECONDS):
+        calls["args"] = args
+        calls["timeout"] = timeout
+        return "ok"
+
+    monkeypatch.setattr(ms, "_run", fake_run)
+    assert (await ms.doctor())["output"] == "ok"
+    assert calls["args"] == ["doctor"]
+    assert calls["timeout"] == ms._DOCTOR_TIMEOUT_SECONDS
+    assert calls["timeout"] > ms._TIMEOUT_SECONDS
+    # 面板按需检查默认跳过 embedding 自检，避免 120 秒超时。
+    assert (await ms.doctor(self_test=False))["output"] == "ok"
+    assert calls["args"] == ["doctor", "--skip-self-test"]
+
+
+@pytest.mark.asyncio
+async def test_run_injects_bm_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """所有 bm 子命令（config / doctor / project）都带对齐后的 HOME。"""
+    bm = tmp_path / ".local" / "bin" / "bm"
+    monkeypatch.setattr(ms, "find_bm", lambda: str(bm))
+    monkeypatch.setenv("HOME", "/root")
+    monkeypatch.delenv("BASIC_MEMORY_CONFIG_DIR", raising=False)
+    captured: dict = {}
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self):
+            return b"ok", b""
+
+    async def fake_exec(*args, **kwargs):
+        captured.update(kwargs)
+        return FakeProcess()
+
+    monkeypatch.setattr(ms.asyncio, "create_subprocess_exec", fake_exec)
+    assert await ms._run(["doctor"]) == "ok"
+    assert captured["env"]["HOME"] == str(tmp_path)
+
+
+# --- 配置缓存 / 轻量健康检查 ------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_list_config_cache_avoids_repeated_subprocess(monkeypatch: pytest.MonkeyPatch):
+    """TTL 内重复读配置命中缓存；force=True 才重新起 bm。"""
+    ms.invalidate_config_cache()
+    calls = 0
+    payload = json.dumps([{"key": "auto_update", "value": "True", "source": "file"}])
+
+    async def fake_run(args, *, timeout=ms._TIMEOUT_SECONDS):
+        nonlocal calls
+        calls += 1
+        return payload
+
+    monkeypatch.setattr(ms, "_run", fake_run)
+    first = await ms.list_config()
+    second = await ms.list_config()
+    assert calls == 1
+    assert first == second
+    await ms.list_config(force=True)
+    assert calls == 2
+    ms.invalidate_config_cache()
+
+
+@pytest.mark.asyncio
+async def test_quick_health_does_not_run_doctor(monkeypatch: pytest.MonkeyPatch):
+    """首屏健康检查只读文件与 config.json，绝不触发 bm doctor。"""
+    monkeypatch.setattr(ms, "find_bm", lambda: "/fake/bm")
+
+    async def stats() -> dict:
+        return {"database_path": "/tmp/memory.db", "database_size": 1, "project_count": 2}
+
+    async def doctor() -> dict:
+        raise AssertionError("首屏健康检查不应调用 bm doctor")
+
+    monkeypatch.setattr(ms, "storage_stats", stats)
+    monkeypatch.setattr(ms, "doctor", doctor)
+    assert await ms.quick_health() == {
+        "database_path": "/tmp/memory.db",
+        "database_size": 1,
+        "project_count": 2,
+    }
+
+
+@pytest.mark.asyncio
+async def test_set_embedding_provider_rejects_chinese_description(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """提供商是枚举值：填「云端 api」这种中文描述必须在保存时拒绝。"""
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("非法提供商不该落到 bm 子进程")
+
+    monkeypatch.setattr(ms, "_run", boom)
+    with pytest.raises(ms.MemorySettingsError, match="fastembed / openai / litellm"):
+        await ms.set_config("semantic_embedding_provider", "云端 api")
+
+
+@pytest.mark.asyncio
+async def test_embedding_status_reports_invalid_provider(monkeypatch: pytest.MonkeyPatch):
+    """配置里已有非法提供商时，直接给可读错误，不必再跑 project info。"""
+    items = [ms.MemoryConfigItem("semantic_embedding_provider", "云端 api", "file")]
+
+    async def fake_list_config(*, force: bool = False):
+        return items
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("提供商非法时不该再跑 project info")
+
+    monkeypatch.setattr(ms, "list_config", fake_list_config)
+    monkeypatch.setattr(ms, "_run", boom)
+    status = await ms.embedding_status(force=True)
+    assert "不支持" in status["config"]["error"]
+    assert status["projects"] == []
+
+
+@pytest.mark.asyncio
+async def test_embedding_status_parses_config_and_project(monkeypatch: pytest.MonkeyPatch):
+    """向量状态：配置摘要来自 bm config，项目状态来自 project info 的 embedding_status。"""
+    items = [
+        ms.MemoryConfigItem("semantic_embedding_provider", "openai", "file"),
+        ms.MemoryConfigItem("semantic_embedding_model", "text-embedding-3-small", "file"),
+        ms.MemoryConfigItem("semantic_embedding_api_base", "https://api.example/v1", "file"),
+        ms.MemoryConfigItem("semantic_embedding_api_key", "sk-…masked", "file"),
+        ms.MemoryConfigItem("semantic_embedding_dimensions", "1536", "file"),
+    ]
+
+    async def fake_list_config(*, force: bool = False):
+        return items
+
+    async def fake_run(args, *, timeout=ms._TIMEOUT_SECONDS):
+        return json.dumps(
+            {
+                "embedding_status": {
+                    "embedding_provider": "openai",
+                    "embedding_model": "text-embedding-3-small",
+                    "embedding_dimensions": 1536,
+                    "total_embeddings": 10,
+                    "total_chunks": 12,
+                    "reindex_recommended": True,
+                    "reindex_reason": "model changed",
+                    "semantic_search_enabled": True,
+                    "vector_runtime_available": True,
+                }
+            }
+        )
+
+    monkeypatch.setattr(ms, "list_config", fake_list_config)
+    monkeypatch.setattr(ms, "_config_projects", lambda: {"main": "/tmp/main"})
+    monkeypatch.setattr(ms, "_project_in_db", lambda name: True)
+    monkeypatch.setattr(ms, "_run", fake_run)
+    status = await ms.embedding_status(force=True)
+    assert status["config"]["provider"] == "openai"
+    assert status["config"]["api_key_set"] is True
+    assert status["config"]["dimensions"] == 1536
+    project = status["projects"][0]
+    assert project["name"] == "main"
+    assert project["reindex_recommended"] is True
+    assert project["reindex_reason"] == "model changed"
+
+
+@pytest.mark.asyncio
+async def test_embedding_probe_parses_last_json_line(monkeypatch: pytest.MonkeyPatch):
+    """探测子进程即使先输出日志，也应取最后一行 JSON。"""
+    monkeypatch.setattr(ms, "bm_python", lambda: "/fake/python")
+    monkeypatch.setattr(ms, "_bm_env", lambda: {})
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self):
+            return (
+                b"log line\n{\"ok\": true, \"model\": \"m\", \"dimensions\": 3}\n",
+                b"",
+            )
+
+        def kill(self):
+            return None
+
+        async def wait(self):
+            return 0
+
+    async def fake_exec(*args, **kwargs):
+        return FakeProcess()
+
+    monkeypatch.setattr(ms.asyncio, "create_subprocess_exec", fake_exec)
+    result = await ms.test_embedding_model()
+    assert result["ok"] is True
+    assert result["dimensions"] == 3
+
+
+# --- 项目注册：以 config.json 为准（MCP 解析项目的来源） --------------------------
+
+
+def _write_config(tmp_path: Path, projects: dict) -> Path:
+    config_dir = tmp_path / ".basic-memory"
+    config_dir.mkdir()
+    (config_dir / "config.json").write_text(
+        json.dumps({"projects": projects}, ensure_ascii=False), encoding="utf-8"
+    )
+    return config_dir
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_reads_config_not_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """项目已在 config.json：直接返回路径，不再起 bm 子进程。"""
+    config_dir = _write_config(
+        tmp_path, {"agent-shared": {"path": str(tmp_path / "shared-notes")}}
+    )
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: config_dir)
+    # 索引层已有该项目，避免触发对账子进程
+    monkeypatch.setattr(ms, "_project_in_db", lambda name: True)
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("config 已有项目，不该再跑 bm project add")
+
+    monkeypatch.setattr(ms, "_run", boom)
+    path = await ms.ensure_project("agent-shared")
+    assert path == tmp_path / "shared-notes"
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_repairs_db_only_project(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """数据库已有项目但 config.json 没写：按 DB 里的原路径补 config（不新建空目录）。"""
+    config_dir = _write_config(tmp_path, {"main": {"path": str(tmp_path / "main")}})
+    original = tmp_path / "original-agent-notes"
+    con = sqlite3.connect(config_dir / "memory.db")
+    con.execute("CREATE TABLE project (name TEXT, path TEXT)")
+    con.execute("INSERT INTO project VALUES (?, ?)", ("agent-x", str(original)))
+    con.commit()
+    con.close()
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: config_dir)
+    monkeypatch.setattr(
+        ms, "project_directory", lambda name: tmp_path / "memory-projects" / name
+    )
+
+    path = await ms.ensure_project("agent-x")
+
+    assert path == original, "必须复用数据库里的历史路径，不能指向新的空目录"
+    data = json.loads((config_dir / "config.json").read_text(encoding="utf-8"))
+    assert data["projects"]["agent-x"]["path"] == str(original)
+    assert data["projects"]["main"]["path"] == str(tmp_path / "main"), "不能冲掉已有项目"
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_writes_config_before_bm_add(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """新项目直接补 config.json（bm 下次启动会按它对账建库），不依赖 bm 子进程。"""
+    config_dir = _write_config(tmp_path, {})
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: config_dir)
+    monkeypatch.setattr(
+        ms, "project_directory", lambda name: tmp_path / "memory-projects" / name
+    )
+
+    async def root() -> Path:
+        return tmp_path / "notes"
+
+    monkeypatch.setattr(ms, "effective_notes_root", root)
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("直接写 config 成功时不该再跑 bm project add")
+
+    monkeypatch.setattr(ms, "_run", boom)
+    path = await ms.ensure_project("agent-new")
+
+    data = json.loads((config_dir / "config.json").read_text(encoding="utf-8"))
+    assert data["projects"]["agent-new"]["path"] == str(path)
+
+
+def test_notes_path_layout_and_default_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """共享库 / 独立库分到 shared/ 与 agents/ 子目录；默认根在 bm HOME 下。"""
+    root = tmp_path / "notes"
+    assert ms.notes_path(root, "agent-shared") == root / "shared"
+    assert ms.notes_path(root, "agent-8cafe430") == root / "agents" / "agent-8cafe430"
+    assert ms.notes_path(root, "custom") == root / "projects" / "custom"
+
+    monkeypatch.setattr(ms, "bm_home", lambda: tmp_path / "home")
+    assert ms.default_notes_root() == tmp_path / "home" / "memory" / "notes"
+
+
+def test_validate_notes_root_rejects_overlap_with_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    state = tmp_path / ".basic-memory"
+    state.mkdir()
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: state)
+    monkeypatch.setattr(ms, "_config_projects", lambda: {})
+
+    for bad in (state, state / "notes", tmp_path):
+        with pytest.raises(ms.MemorySettingsError, match="重叠"):
+            ms.validate_notes_root(bad)
+
+
+def test_validate_notes_root_rejects_relative_path(tmp_path: Path):
+    with pytest.raises(ms.MemorySettingsError, match="绝对路径"):
+        ms.validate_notes_root(Path("relative/notes"))
+
+
+@pytest.mark.asyncio
+async def test_ensure_project_uses_configured_notes_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """新项目落到配置的笔记根目录下；已有项目仍走 config 里的原路径。"""
+    config_dir = _write_config(tmp_path, {})
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: config_dir)
+    root = tmp_path / "custom-notes"
+
+    async def effective() -> Path:
+        return root
+
+    monkeypatch.setattr(ms, "effective_notes_root", effective)
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("写 config 成功时不该跑 bm project add")
+
+    monkeypatch.setattr(ms, "_run", boom)
+    path = await ms.ensure_project("agent-8cafe430")
+    assert path == root / "agents" / "agent-8cafe430"
+    data = json.loads((config_dir / "config.json").read_text(encoding="utf-8"))
+    assert data["projects"]["agent-8cafe430"]["path"] == str(path)
+
+
 # --- 一键安装 ---------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_install_stream_yields_lines_then_installed(monkeypatch: pytest.MonkeyPatch):
     """安装流：逐行产出输出，最后以 installed: true 收尾（uv 正常成功的路径）。"""
-    import asyncio as _asyncio
-
     lines = [b"Resolved 1 package", b"Installed basic-memory", b""]
 
     class FakeProcess:
@@ -147,6 +523,49 @@ async def test_install_stream_yields_lines_then_installed(monkeypatch: pytest.Mo
         got.append(line)
     assert got[:2] == ["Resolved 1 package", "Installed basic-memory"]
     assert got[-1] == "installed: true"
+
+
+@pytest.mark.asyncio
+async def test_install_uses_configured_proxy(monkeypatch: pytest.MonkeyPatch):
+    """设置里配了网络代理：一键安装的子进程必须带上代理环境变量。"""
+    captured: dict = {}
+
+    class FakeProcess:
+        returncode = 0
+        stdout = None
+
+        def __init__(self) -> None:
+            self.stdout = _FakeReader()
+
+        def kill(self) -> None: ...
+        async def wait(self) -> int:
+            return 0
+
+    class _FakeReader:
+        async def readline(self) -> bytes:
+            return b""
+
+    async def fake_exec(*args, **kwargs):
+        captured.update(kwargs)
+        return FakeProcess()
+
+    async def fake_proxy() -> str:
+        return "http://127.0.0.1:7890"
+
+    monkeypatch.setattr(ms.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(ms, "_find_uv", lambda: "/fake/uv")
+    monkeypatch.setattr(ms, "_proxy_for_install", fake_proxy)
+    monkeypatch.setattr(ms, "find_bm", lambda: "/fake/bm")
+
+    async for _ in ms.install_basic_memory():
+        pass
+
+    env = captured["env"]
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        assert env[key] == "http://127.0.0.1:7890"
+    # 安装命令可能走 git，git 配置也要带上代理
+    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_VALUE_0"] == "http://127.0.0.1:7890"
 
 
 @pytest.mark.asyncio

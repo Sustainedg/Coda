@@ -15,7 +15,21 @@ import { waitForHealth } from './health';
 import { spawnBackend, watchBackendRestart, type BackendHandle } from './backend';
 import { ensurePythonRuntime } from './pythonRuntime';
 import { bootstrapBundledBackend } from './bootstrap';
-import { ensureLayout, dataDir, installLogPath, pythonRuntimeDir } from './paths';
+import {
+  ensureLayout,
+  dataDir,
+  dataDirSource,
+  defaultDataDir,
+  prepareDataDir,
+  saveDataDir,
+  installLogPath,
+  pythonRuntimeDir,
+} from './paths';
+import {
+  createLocalSessionToken,
+  isTrustedLocalSender,
+  registerSessionIpc,
+} from './session';
 import { bundledNodeBinDir, bundledNodeVersion } from './runtimeEnv';
 import {
   checkForUpdatesManually,
@@ -173,6 +187,123 @@ function desktopChromeScript(): string {
 })();`;
 }
 
+/** `child` 是否等于 `parent` 或位于其内部（用于拒绝「目录选进自己里面」）。 */
+function isSameOrInside(parent: string, child: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/** 把旧数据目录的**内容**复制进一个已存在且为空的目录。 */
+async function copyDirContents(source: string, target: string): Promise<void> {
+  for (const entry of fs.readdirSync(source)) {
+    await fs.promises.cp(path.join(source, entry), path.join(target, entry), {
+      recursive: true,
+      force: false,
+      errorOnExist: true,
+    });
+  }
+}
+
+/**
+ * 「设置 → 桌面 → 数据目录」的 IPC。
+ *
+ * 只接受本机页面（远程 UI 即使跑在壳里也拿不到本机路径，更不能改它）。
+ * `change` 会：选目录 → 校验空目录可写 → 停后端 → 按用户选择复制旧数据 →
+ * 写 desktop-settings.json → 整个应用重启。复制失败则重启回旧目录，避免半途状态。
+ */
+function registerDataDirIpc(): void {
+  ipcMain.handle('desktop-data-dir:get', (event) => {
+    if (!isTrustedLocalSender(event, backendPort)) return { error: '不允许的页面' };
+    return {
+      current: dataDir(),
+      default: defaultDataDir(),
+      source: dataDirSource(),
+      envOverride: Boolean((process.env.CODA_DATA_DIR ?? '').trim()),
+    };
+  });
+
+  ipcMain.handle('desktop-data-dir:open', async (event) => {
+    if (!isTrustedLocalSender(event, backendPort)) return { error: '不允许的页面' };
+    const error = await shell.openPath(dataDir());
+    return error ? { error } : { ok: true };
+  });
+
+  ipcMain.handle('desktop-data-dir:change', async (event) => {
+    if (!isTrustedLocalSender(event, backendPort)) return { error: '不允许的页面' };
+    if ((process.env.CODA_DATA_DIR ?? '').trim()) {
+      return { error: '当前数据目录由环境变量 CODA_DATA_DIR 指定，请修改环境变量后再试。' };
+    }
+    const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+    const options = {
+      title: '选择数据目录',
+      buttonLabel: '使用此目录',
+      properties: ['openDirectory', 'createDirectory'] as const,
+    };
+    const picked = win
+      ? await dialog.showOpenDialog(win, { ...options, properties: [...options.properties] })
+      : await dialog.showOpenDialog({ ...options, properties: [...options.properties] });
+    if (picked.canceled || picked.filePaths.length === 0) return { canceled: true };
+
+    const target = path.resolve(picked.filePaths[0]);
+    const current = dataDir();
+    if (target === current) return { error: '新目录与当前数据目录相同。' };
+    if (isSameOrInside(current, target) || isSameOrInside(target, current)) {
+      return { error: '新目录不能是当前数据目录的子目录或父目录。' };
+    }
+    try {
+      prepareDataDir(target);
+      const leftovers = fs
+        .readdirSync(target)
+        .filter((name) => !name.startsWith('.write-probe-'));
+      if (leftovers.length > 0) {
+        return { error: '请选择一个空目录，避免覆盖已有文件。' };
+      }
+    } catch (err) {
+      return { error: (err as Error).message };
+    }
+
+    const message = {
+      type: 'question' as const,
+      title: '更改数据目录',
+      message: '要把现有数据迁移到新目录吗？',
+      detail:
+        `当前目录：${current}\n新目录：${target}\n\n` +
+        '迁移会复制数据库、工作区、附件和内核隔离配置，完成后应用自动重启。\n' +
+        '如果选择「仅切换目录」，旧数据会留在原位置，新目录从空白开始。',
+      buttons: ['迁移并重启', '仅切换目录', '取消'],
+      defaultId: 0,
+      cancelId: 2,
+      noLink: true,
+    };
+    const choice = win
+      ? await dialog.showMessageBox(win, message)
+      : await dialog.showMessageBox(message);
+    if (choice.response === 2) return { canceled: true };
+    const migrate = choice.response === 0;
+
+    try {
+      // 先停后端：SQLite / 工作区在运行中复制可能拿到半写状态。
+      await backend?.stop(8_000);
+      backend = null;
+      if (migrate) await copyDirContents(current, target);
+      saveDataDir(target);
+      app.relaunch();
+      app.exit(0);
+      return { ok: true };
+    } catch (err) {
+      await dialog.showMessageBox({
+        type: 'error',
+        title: '更改数据目录失败',
+        message: '无法切换数据目录',
+        detail: `${(err as Error).message}\n\n应用将重新启动并继续使用原目录。`,
+      });
+      app.relaunch();
+      app.exit(1);
+      return { error: (err as Error).message };
+    }
+  });
+}
+
 /** Windows 自绘窗口按钮的 IPC 入口（监听一次即可）。 */
 function registerWindowControls(): void {
   if (process.platform !== 'win32') return;
@@ -233,6 +364,11 @@ if (!app.requestSingleInstanceLock()) {
 async function main(): Promise<void> {
   await app.whenReady();
   registerWindowControls();
+  // 本机免登录：令牌每次启动重新生成；preload 用同步 IPC 取它并写进 localStorage。
+  const localSessionToken = createLocalSessionToken();
+  registerSessionIpc(() => backendPort);
+  // 「设置 → 桌面 → 数据目录」的 IPC：读取 / 打开 / 迁移并重启。
+  registerDataDirIpc();
   // 「设置 → 关于」的更新入口：与托盘菜单共用 electron-updater（下载完整安装包）
   registerUpdateIpc();
 
@@ -273,12 +409,28 @@ async function main(): Promise<void> {
       port: backendPort,
       backendRoot: path.join(ranDir, 'backend'),
       python: runtime.python,
+      localSessionToken,
     });
     // ④ 健康检查门控
     sendProgress('等待服务就绪…');
     const { version } = await waitForHealth(backendPort, { timeoutMs: 60_000 });
     sendProgress('就绪');
     if (smokeMode) {
+      // 本机免登录链路也纳入冒烟：带壳注入的令牌请求 /api/auth/me 必须 200，
+      // 不带令牌仍应 401 —— 证明「免登录」没有把鉴权拆掉。
+      const base = `http://127.0.0.1:${backendPort}`;
+      const authed = await fetch(`${base}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${localSessionToken}` },
+      });
+      const anonymous = await fetch(`${base}/api/auth/me`);
+      if (!authed.ok || anonymous.status !== 401) {
+        process.stderr.write(
+          `[desktop] smoke failed: 本机会话校验异常（带令牌 ${authed.status}，匿名 ${anonymous.status}）\n`,
+        );
+        await backend?.stop();
+        app.exit(1);
+        return;
+      }
       // 链路全部走通：打印机器可读的一行，CI 用退出码判定成败
       process.stdout.write(
         `[desktop] smoke ok version=${version} port=${backendPort} pid=${process.pid}\n`,

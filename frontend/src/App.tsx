@@ -58,7 +58,7 @@ function CollabSettingsRedirect() {
  * 「内核管理」「自定义网关」不在主导航里，收在「设置」页的标签页里（与移动端一致）。
  */
 export default function App() {
-  const { user, authEnabled, logout } = useAuth()
+  const { user, authEnabled, desktopLocal, logout } = useAuth()
   const navigate = useNavigate()
   const [version, setVersion] = useState('')
   /** 折叠状态（`useSyncExternalStore` 的 getSnapshot）：
@@ -67,7 +67,8 @@ export default function App() {
   const [userMenuOpen, setUserMenuOpen] = useState(false)
   const userMenuRef = useRef<HTMLDivElement | null>(null)
 
-  // 账号菜单：点外面或按 Esc 收起（侧栏底部只剩头像 + 用户名，设置与退出都收进这个菜单）。
+  // 账号菜单（仅网页 / 多用户形态）：点外面或按 Esc 收起。
+  // 桌面本机模式没有账号，底部直接是齿轮按钮，不会走到这个菜单。
   useEffect(() => {
     if (!userMenuOpen) return
     const onPointerDown = (event: MouseEvent) => {
@@ -146,47 +147,61 @@ export default function App() {
         </nav>
         <ConversationList />
         <div className="sidebar-footer">
-          <div className="sidebar-user-wrap" ref={userMenuRef}>
-            {userMenuOpen && (
-              <div className="sidebar-user-menu" role="menu" aria-label="账号菜单">
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setUserMenuOpen(false)
-                    navigate('/settings')
-                  }}
-                >
-                  <span className="sidebar-user-menu-icon"><SettingsIcon size={14} /></span>
-                  设置
-                </button>
-                {authEnabled && user && user.id !== '__system__' && (
+          {desktopLocal ? (
+            // 桌面本机模式没有账号概念：头像 / 用户名 / 退出登录一律不出现，
+            // 底部只留一个齿轮，点一下直达设置（折叠态自动只剩图标）。
+            <NavLink
+              to="/settings"
+              className={({ isActive }) => `sidebar-settings-btn${isActive ? ' active' : ''}`}
+              title="设置"
+              aria-label="设置"
+            >
+              <span className="sidebar-settings-icon"><SettingsIcon size={20} /></span>
+              <span className="sidebar-user-name">设置</span>
+            </NavLink>
+          ) : (
+            <div className="sidebar-user-wrap" ref={userMenuRef}>
+              {userMenuOpen && (
+                <div className="sidebar-user-menu" role="menu" aria-label="账号菜单">
                   <button
                     type="button"
                     role="menuitem"
                     onClick={() => {
                       setUserMenuOpen(false)
-                      logout()
+                      navigate('/settings')
                     }}
                   >
-                    <span className="sidebar-user-menu-icon"><LogoutIcon size={14} /></span>
-                    退出登录
+                    <span className="sidebar-user-menu-icon"><SettingsIcon size={14} /></span>
+                    设置
                   </button>
-                )}
-              </div>
-            )}
-            <button
-              type="button"
-              className="sidebar-user-btn"
-              onClick={() => setUserMenuOpen((open) => !open)}
-              aria-haspopup="menu"
-              aria-expanded={userMenuOpen}
-              title={user?.role === 'admin' ? '管理员' : undefined}
-            >
-              <UserAvatar user={user} size={28} className="sidebar-user-avatar" />
-              <span className="sidebar-user-name">{displayName}</span>
-            </button>
-          </div>
+                  {authEnabled && user && user.id !== '__system__' && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setUserMenuOpen(false)
+                        logout()
+                      }}
+                    >
+                      <span className="sidebar-user-menu-icon"><LogoutIcon size={14} /></span>
+                      退出登录
+                    </button>
+                  )}
+                </div>
+              )}
+              <button
+                type="button"
+                className="sidebar-user-btn"
+                onClick={() => setUserMenuOpen((open) => !open)}
+                aria-haspopup="menu"
+                aria-expanded={userMenuOpen}
+                title={user?.role === 'admin' ? '管理员' : undefined}
+              >
+                <UserAvatar user={user} size={28} className="sidebar-user-avatar" />
+                <span className="sidebar-user-name">{displayName}</span>
+              </button>
+            </div>
+          )}
         </div>
       </aside>
       <main className="main">

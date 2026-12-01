@@ -23,6 +23,7 @@
 | **唯一扩展点** | `backend/app/agents/builtin/`（新增一个模块 + `@register_agent` 即接入新智能体） |
 | 端口/部署 | 监听 `0.0.0.0:8010`（`scripts/serve.sh`） |
 | 移动端 | **物理独立的第二条链接 `/m/`**：入口 `frontend/m/index.html` + `frontend/src/mobile/`，PWA 资产在 `frontend/public/m/`（manifest + Service Worker） |
+| 桌面版 | `desktop/` —— Windows / macOS 的 Electron 壳（内嵌 Python + Node，复用主项目自更新机制）。**物理隔离的旁路模块**：不 import 主项目代码、不进 `scripts/test.sh` 测试主干，构建 / 依赖 / CI 自成一体（`.github/workflows/desktop.yml`）；版本号与后端**同号**（`desktop/package.json` ↔ `__version__`），发布时双向校验。长期约定见 `docs/说明/desktop.md` |
 | 测试 | `bash scripts/test.sh` → pytest（`backend/tests/`：适配器 · API · 架构守卫）+ 前端 `tsc --noEmit` |
 | 版本源 | `backend/app/__init__.py` 的 `__version__`（前端从 `/api/system/overview` 读取展示） |
 | 真实数据 | `backend/data/`（SQLite + 工作目录 + 内核隔离配置目录）**含用户真实对话**，受 `.gitignore` 忽略 |
@@ -30,7 +31,7 @@
 | 技能 | 各内核自带技能（`SKILL.md` 目录）由适配器只读扫描，统一编目进 `skills` 表，**只能通过智能体分配生效**（`agent_skills`） |
 | MCP | MCP 服务器（stdio/http/sse）统一编目进 `mcp_servers` 表：平台可新建「通用」服务器，各内核配置里的只读收录；**只能通过智能体分配生效**（`agent_mcp_servers`）。平台内置服务器（`builtin_key` 非空，声明在 `app/builtin_mcp.py`：图片生成 / 系统管理 / 任务进度卡）启动时逐用户播种、连接方式由平台维护（详见 `docs/架构/architecture.md` §6） |
 | 协作域 | `backend/app/collab/` —— 多智能体「工单」协作（可视化编排 + 波次并行引擎，默认串行），独立于对话域，见 `docs/计划任务/collaboration-design.md` |
-| IM 域 | `backend/app/im/` —— 把智能体连到聊天软件（Telegram / 飞书 / 钉钉 / 企业微信 / QQ / Discord / Slack）；入口在每个智能体设定页的「IM」标签，见 `docs/功能文档/im.md` |
+| IM 域 | `backend/app/im/` —— 把智能体连到聊天软件（Telegram / 飞书 / 钉钉 / 企业微信 / QQ / Discord / Slack；`PLATFORMS` 里另有 `weixin` 占位项，`available=False` 仅作「即将支持」展示）；入口在每个智能体设定页的「IM」标签，见 `docs/功能文档/im.md` |
 
 ---
 
@@ -105,7 +106,7 @@
 `auth.py`（口令哈希 / 令牌）与 `auth_deps.py`（当前用户 / 管理员 / 归属校验）放在顶层叶子层，
 因为协作域有架构守卫禁止依赖 `app.api.*`，但协作路由同样需要鉴权。
 
-两个**旁路域**（都不在主干上，都有架构守卫测试）：
+三个**旁路域**（都不在主干上；前两个有架构守卫测试，桌面域物理隔离到连测试主干都不进）：
 
 - **协作域 `collab/`**：`api` 只挂子路由；它对 `runtime` 的**唯一边界**是 `collab/execution.py`；
   只允许依赖 `agents.events`、`models/db/settings` 与叶子工具 `app.credentials`、`app.attachments`、`app.persona`（拼人格与记忆）
@@ -115,9 +116,13 @@
   框架层禁止反向依赖 `collab`。
 - **IM 域 `im/`**：与对话域的**唯一边界**是 `im/bridge.py`（调 `runtime.service.prepare_run` /
   `start_run`）；平台适配器（`im/platforms/*`）是**叶子节点**：只能依赖 `im/base.py`、`im/format.py`、
-  `im/crypto.py`（企业微信媒体解密的 AES，`cryptography` 只在这里出现）、标准库、`httpx` 与
+  `im/crypto.py`（企业微信媒体解密的 AES；IM 平台适配器只允许经它使用 `cryptography`）、标准库、`httpx` 与
   `websockets`，不得 import `app.api.*` / `app.runtime.*` / `app.db` / `app.models`；
   「某个平台怎么收发消息」是适配器的知识，框架层（`im/service.py`）不得为具体平台开分支。
+- **桌面域 `desktop/`**：Electron 壳 + 内嵌 Python / Node，物理隔离——不 import 主项目代码、
+  不进 `scripts/test.sh` 测试主干，构建 / 依赖 / CI 自成一体；主项目也不得 import `desktop/`。
+  它与主项目的耦合点只有两个：发布时版本号同号校验（见 §11）、打包输入是 `backend/` 源码与
+  `frontend/dist`。约定见 `docs/说明/desktop.md`。
 
 各层职责（改代码前先确认你改的是哪一层）：
 
@@ -175,6 +180,10 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 可能起子进程，调用方必须放到线程里）、`resume_supported(ctx)`（可选钩子）、
 `custom`（用户自建的内核，界面据此显示删除入口）与 `preferred_gateway_id`（创建智能体时
 默认绑定的网关，只有「地址 + 密钥绑在一起」的自建内核需要）。
+另有几个容易漏的声明项：`usage_protocol`（该内核 token 小票的归一化协议，参与计费，
+与 `protocol` 不是一回事；`None` = 未知，归一化层走字段兜底）、`selectable`（是否出现在
+「新建智能体」的内核下拉里）、`supports_accounts()` / `provisioning_note()`（多账号槽位与
+卡片副标题，见 §4.10）。
 - `parse_line(line, run)` 里**不要吞异常**：解析不了就 `yield log(...)` 或忽略该行，别让整个运行崩掉。
 - 需要"运行结束时补发事件"的适配器，请覆盖 **`AgentRun.finish()`**（基类钩子）。
   ⚠️ 注意：不要自创 `finalize()` 之类的方法名，运行层的唯一结尾钩子是 `AgentRun.finish()`。
@@ -195,7 +204,8 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 `AgentContext` 是框架→适配器的唯一输入（`agent_id/name`、`options`、`gateway_url`、`api_key`、
 `credentials`、`auth_style`、`model`、`system_prompt`、`workspace_dir`、`session_id`、`history`、
 `prompt`、`skills`、`mcp_servers`、`home_dir`、`task_card_mcp`、`auxiliary`、`network_mode` / `network_proxy`
-（内核级网络设置为 `proxy` / `direct` 时的出口，见 `runtime/kernel_network.py`）），
+（内核级网络设置为 `proxy` / `direct` 时的出口，见 `runtime/kernel_network.py`）、
+`gateway_passthrough`（`True` = base_url 指向记录网关但平台不注入密钥，内核用自己的凭据）），
 用 `ctx.option(key, default)` 取值。`auxiliary=True` 表示起标题这类辅助运行：适配器应跳过技能索引、
 MCP 连接与工具，只发一次普通补全。
 `task_card_mcp` 是框架给适配器的只读标记：本轮是否挂了平台内部任务进度卡 server，适配器据此
@@ -326,7 +336,9 @@ MCP 连接与工具，只发一次普通补全。
 在对应适配器的 `config_fields` 加 `ConfigField(...)` → 前端自动渲染（`DynamicForm`）。**不要改前端。**
 
 ### 4.5 新增规范化事件
-按铁律 5，四处 + 文档同步；同时更新 `docs/架构/architecture.md` 的事件表。
+按铁律 5：**4 个代码位**（`agents/events.py`、`runtime/service.py:consume_run`、前端
+`lib/types.ts` + `lib/agentStream.ts`）+ **3 处文档清单**（`docs/架构/architecture.md` 的事件表、
+`docs/架构/ai-coding-standard.md` §4.1 的事件表与本节 §3.1 的枚举，`test_docs_consistency.py` 会校验）。
 
 ### 4.6 让某个适配器支持技能
 1. `capabilities` 里声明 `skills=True`。
@@ -358,7 +370,7 @@ MCP 连接与工具，只发一次普通补全。
 - **移动端必须保持 PWA 可用**：新增页面不得依赖 `/m/` 之外的顶层路由；离线只会命中
   Service Worker 预缓存的外壳。**改了外壳（入口 HTML / 样式表 / 构建产物）必须把
   `public/m/sw.js` 的缓存名版本 +1**，否则已添加到主屏的独立应用会继续吃旧缓存
-  （设置页的「更新到最新版本」走 `pwa.ts:refreshShell()`，是自助出口）。
+  （设置页的「更新到最新版本」走 `mobile/pwa.ts:refreshShell()`，是自助出口）。
 - **移动端锁定缩放**：入口视口写 `maximum-scale=1.0, user-scalable=no`，并在 `mobile.css` 用
   `touch-action: pan-x pan-y` 兜底；移动端输入框字号一律 ≥ 16px（iOS 聚焦小字号会强制放大页面）。
   **桌面端不做此限制**（浏览器缩放是它的无障碍能力）。
@@ -409,7 +421,7 @@ MCP 连接与工具，只发一次普通补全。
    登录状态，但不出现一个点了必然失败的「登录」按钮。
    内核若有可编程登录入口，写一个登录助手脚本由 `login_argv` 调起（参考 `builtin/codebuddy_login.py`）；
    登录必须把浏览器里的授权码贴回来时，助手再额外打印 `INPUT_PROMPT=<提示文本>`（框架产出
-   `provision.input` 事件、界面弹输入框，用户提交的文本由 `POST /runtimes/{id}/login/input`
+   `provision.input` 事件、界面弹输入框，用户提交的文本由 `POST /api/runtimes/{type_id}/login/input`
    写回登录子进程的 stdin，参考 `builtin/antigravity_login.py`）。
 3. 多账号：内核若只维护「当前这一个」登录态，适配器可以把每次登录的凭据存档成平台侧槽位，
    在 `auth_status()` 的 `accounts` 里列出（`RuntimeAccount`），并覆盖
@@ -565,7 +577,7 @@ curl -s http://127.0.0.1:8010/api/health
 | `runtime/mcp.py` · `api/mcp.py` | 智能体分配接口、`service.prepare_run` 的物化步骤、前端 MCP 页（两端）与智能体设定页 |
 | `app/builtin_mcp.py`（内置 MCP 声明） | 启动播种与 `ensure_builtin_servers`、`docs/架构/architecture.md` §6、`docs/功能文档/admin-mcp.md`、`tests/test_mcp.py` 的内置用例；脚本要随 `scripts/release.sh` 与 `docker/Dockerfile` 打包 |
 | `runtime/gateway_probe.py` · `api/gateways.py` | 网关 CRUD、官方案例播种（`bootstrap.py`）、前端 `GatewayManager` / `MobileGatewaysPage`、适配器的 `protocol`/`default_auth_style`/`default_models` |
-| 新增记录网关 / 一手账本（`runtime/usage_ledger.py` · `runtime/recording_gateway.py` · `api/usage_gateway.py`） | 接线：`runtime/gateway.bind_recording`、`service.prepare_run` / `consume_run`、`Capabilities.recording_gateway`、`models.UsageRecord`（新表自动建；`UsageRecord.api_key_id` **登记 `ADDITIVE_COLUMNS`**）；外部 API：`app/api_keys.py`、`api/api_keys.py`、`api/model_gateway.py`、定价优先级（手工价 > models.dev 目录价 > unknown）与 `apply_cost`；原生 `context.usage` 实时入账（`record_native_snapshot_isolated`）与原生压缩配置（`AgentContext.context_limit_tokens/trigger_tokens` + `apply_context_policy`，`tests/test_native_compaction.py`）；轨迹补采（`api/_forward.py`、`ProxyTarget.capture_trace`，见 `docs/功能文档/轨迹调试视图.md` §6）；前端「外部 API」标签与 `UsageReport`；**不新增事件类型**（复用 `usage` / `context.usage` 展示通道）。完整影响面与测试清单见 `docs/功能文档/usage-gateway.md` 与 `docs/架构/architecture.md` §4.4 / §4.5 |
+| 新增记录网关 / 一手账本（`runtime/usage_ledger.py` · `runtime/recording_gateway.py` · `api/usage_gateway.py`） | 接线：`runtime/gateway.bind_recording`、`service.prepare_run` / `consume_run`、`Capabilities.recording_gateway`、`models.UsageRecord`（新表自动建；`UsageRecord.api_key_id` **登记 `ADDITIVE_COLUMNS`**）；外部 API：`app/api_keys.py`、`api/api_keys.py`、`api/model_gateway.py`、定价优先级（手工价 > models.dev 目录价 > unknown）与 `apply_cost`；原生 `context.usage` 实时入账（`record_native_snapshot_isolated`）与原生压缩配置（`AgentContext.context_limit_tokens/trigger_tokens` + `apply_context_policy`，`tests/test_native_compaction.py`）；轨迹补采（`api/_forward.py`、`ProxyTarget.capture_trace`，见 `docs/功能文档/轨迹调试视图.md` §3.2）；前端「外部 API」标签与 `UsageReport`；**不新增事件类型**（复用 `usage` / `context.usage` 展示通道）。完整影响面与测试清单见 `docs/功能文档/usage-gateway.md` 与 `docs/架构/architecture.md` §4.4 / §4.5 |
 | `models.py` / `schemas.py` | `api/*` 的读写、前端 `types.ts`、旧数据兼容性 |
 | `auth.py` / `auth_deps.py` / `api/auth.py` | 登录 / 注册 / 用户管理、`current_user` 依赖、`owner_id` 过滤、管理员入口、前端 `AuthGate` / `AccountPanel` / `UserAdminPanel` 与 `lib/auth.ts` |
 | `app/avatars.py` / `api/auth.py` 的头像接口 | `models.ADDITIVE_COLUMNS` 的 `users.avatar_file`、`schemas` / `types.ts` 的 `AuthUser.avatar`、前端 `lib/avatar.ts` + `UserAvatar` / `AvatarUploader`（两端共用）、`tests/test_auth.py` 的头像用例 |
@@ -584,7 +596,8 @@ curl -s http://127.0.0.1:8010/api/health
 | 内核图标（`public/icons/kernels/*`） | 图形本身是手工 / 厂商产物；但要**内嵌**进前端包（图标秒显，运行期不读外部路径）：改完图形跑 `python3 scripts/gen_kernel_logos.py` 重新生成 `frontend/src/lib/kernelLogos.ts`（`tests/test_frontend_assets.py` 会核对）。取地址统一走 `frontend/src/lib/kernelIcons.ts`（内嵌清单 + 内存缓存 + 预解码），别在页面里直接写 `/icons/kernels/...` |
 | `im/*`（IM 域） | `pytest tests/test_im.py` + `tests/test_im_architecture.py`（分层 / 平台元数据 / 归属）；新增平台只加 `base.PLATFORMS` 一条 + `platforms/` 一个模块；IM 表加列登记 `im/tables.py` 的 `ADDITIVE_COLUMNS`；碰运行层只能改 `bridge.py`；同步 `docs/功能文档/im.md` |
 | `collab/*`（协作域） | `pytest tests/test_collab_architecture.py`（分层守卫）；新增表要在 `db.init_db` 注册；给协作表**加列**必须登记 `collab/tables.py` 的 `ADDITIVE_COLUMNS`（旧库不会被 `create_all` 补列）；碰执行层只能改 `execution.py`；节点级技能 / MCP 覆盖走 `NodeSpec.skill_ids` / `mcp_ids` + `runtime` 各查询函数的 `override_ids`（不写回智能体配置）；同步 `docs/计划任务/collaboration-design.md` |
-| 版本号 | 只改 `backend/app/__init__.py`（唯一版本源） |
+| 版本号 | **同步改两处**：`backend/app/__init__.py` 的 `__version__`（唯一版本源）与 `desktop/package.json` 的 `version`（去 V 同号；`release.sh` 与桌面 CI 双向校验，漏改直接发不了版）；见 §11 |
+| `desktop/*`（桌面域） | 物理隔离：不进 `scripts/test.sh` 主干，验证走 `cd desktop && npm run build`（含 `check:runtimes`）与 CI 冒烟；改 `backend/requirements.txt` / `frontend` 构建产物会改变其打包输入，发版前确认桌面 CI 绿；约定见 `docs/说明/desktop.md` |
 
 ---
 
@@ -620,7 +633,8 @@ curl -s http://127.0.0.1:8010/api/health
 ## 11. 部署速查
 
 - 生产：`bash scripts/serve.sh`（首次会自动建 venv、缺 `frontend/dist` 时自动构建），监听 `0.0.0.0:8010`。
-- 环境变量：`CODA_HOST`（默认 `0.0.0.0`）、`CODA_PORT`（默认 `8010`）；
+- 环境变量：`CODA_HOST`（默认 `0.0.0.0`）、`CODA_PORT`（默认 `8010`）——两者是**部署侧**
+  变量，由 `scripts/serve.sh` / `docker/entrypoint.sh` 读取，不在 `settings.py` 里；
   注意：某些进程管理器给子进程注入自己的 `HOME`，会导致 `claude` 报 "Not logged in"，
   此时在服务环境里显式设 `HOME` 为真实用户家目录。
 - 前后端分离开发：`bash scripts/dev.sh` → API `:8000` + Web `:5173`。
@@ -631,9 +645,14 @@ curl -s http://127.0.0.1:8010/api/health
 - 版本号规则：**只在公开发版时递增**，日常提交不动 `__version__` / `VERSION_HISTORY`
   （旧的“每次提交 bump 一版”会让版本号通胀，V0.01–V0.43 就是这么堆出来的）。
   V0.1 是首个公开版本，此前的内部迭代编号不再单列。
-- 发版：改 `backend/app/__init__.py` 的 `__version__`（唯一版本源）→ 提交 →
+- 发版：改 `backend/app/__init__.py` 的 `__version__`（唯一版本源）**与 `desktop/package.json`
+  的 `version`（去 V 同号，如 `V0.1.8` ↔ `0.1.8`；`release.sh` 与桌面端 CI 都会双向校验，
+  不一致直接失败）** → 提交 →
   `bash scripts/release.sh`（构建前端、打 `coda.tar.gz` + `.sha256`、`gh release create`）。
-  tag 必须与 `__version__` 一致（`v0.2` ↔ `V0.2`），脚本会校验。
+  tag 必须与 `__version__` 一致（`v0.1.9` ↔ `V0.1.9`），脚本会校验。
+  推送 tag 后桌面端 CI 自动把 Win / mac 安装包**追加到同一个 Release**，并刷新滚动
+  prerelease `desktop-latest`（壳自更新读它；两条更新通道靠 prerelease 语义互不打扰，
+  见 `docs/说明/desktop.md`）。
 - Docker：`docker/Dockerfile` 把**源码构建进镜像**（`/image-app`），`/app` 卷只存版本目录
   与 venv。空卷首启直接用镜像自带代码落一个版本（「构建什么就运行什么」）；
   设 `CODA_FETCH_RELEASE_ON_EMPTY=1` 才恢复「空卷先联网拉最新 Release」的旧行为。

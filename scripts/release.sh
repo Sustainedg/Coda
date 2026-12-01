@@ -6,7 +6,7 @@
 #
 # 用法：
 #   bash scripts/release.sh            # 版本号取自 backend/app/__init__.py 的 __version__
-#   bash scripts/release.sh v0.44       # 显式指定 tag（须与 __version__ 一致，V 前缀小写化）
+#   bash scripts/release.sh v0.1.9      # 显式指定 tag（须与 __version__ 一致，V 前缀小写化）
 #
 # 前置：已安装 gh 并 gh auth login；工作区干净（避免把半成品发出去）。
 set -euo pipefail

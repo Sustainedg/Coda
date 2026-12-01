@@ -31,7 +31,8 @@ Electron 主进程（薄壳，TypeScript）
 
 | 目录 | 内容 | 删了会怎样 |
 | --- | --- | --- |
-| `userData/data/` | `CODA_DATA_DIR`：SQLite、工作区、`secret.key`、内核 HOME | ⚠️ 数据全丢（与 Docker 的 `coda-data` 卷同级） |
+| `userData/data/` | `CODA_DATA_DIR`：SQLite、工作区、`secret.key`、内核 HOME。Windows 安装向导 / 「设置 → 桌面 → 数据目录」可改到其他磁盘 | ⚠️ 数据全丢（与 Docker 的 `coda-data` 卷同级） |
+| `userData/desktop-settings.json` | 壳自己的本机设置（数据目录路径） | 回到默认数据目录，不丢数据 |
 | `userData/python/` | **仅兜底路径**：解释器副本 + venv（正常安装直接用内置运行时） | 下次启动自动重建（离线，优先用 wheelhouse） |
 | `userData/node/` | npm 全局安装前缀（内核 CLI 装在这）+ 缓存 | 内核需要重装，对话数据不受影响 |
 | `userData/releases/` | 后端版本目录（预留，接主项目自更新） | 回滚历史丢失，不影响运行 |

@@ -12,6 +12,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from app.bootstrap import ensure_desktop_owner
 from app.db import SessionLocal, engine, init_db
 from app.main import app
 from app.models import SQLModel, User
@@ -415,3 +416,52 @@ async def test_avatar_requires_login(auth_client):
         "/api/auth/me/avatar", json={"content_base64": _PNG_1PX}
     )
     assert resp.status_code == 401
+
+
+# ---- 桌面本机模式：免登录但仍带身份 ---------------------------------------
+
+
+async def test_desktop_local_owner_is_earliest_admin(auth_client, monkeypatch):
+    """老桌面库：本机 owner 取最早创建的管理员，原归属的数据仍可见。"""
+    first = await _register(auth_client, "alice")  # 首任自动管理员
+    await _register(auth_client, "bob")  # 第二个是成员
+    settings = get_settings()
+    monkeypatch.setattr(settings, "desktop_local", True)
+    monkeypatch.setattr(settings, "desktop_session_token", "desktop-test-token")
+
+    async with SessionLocal() as session:
+        owner = await ensure_desktop_owner(session)
+    assert owner is not None
+    assert owner.id == first["user"]["id"]
+
+    monkeypatch.setattr(app.state, "desktop_owner_id", owner.id, raising=False)
+    me = await auth_client.get("/api/auth/me", headers=_auth("desktop-test-token"))
+    assert me.status_code == 200, me.text
+    assert me.json()["id"] == first["user"]["id"]
+    # 没有令牌仍然 401：本机模式没有把鉴权拆掉
+    denied = await auth_client.get("/api/auth/me")
+    assert denied.status_code == 401
+
+
+async def test_desktop_local_creates_owner_when_empty(auth_client, monkeypatch):
+    """全新空库：自动建「本机」管理员，界面不需要注册。"""
+    settings = get_settings()
+    monkeypatch.setattr(settings, "desktop_local", True)
+    monkeypatch.setattr(settings, "desktop_session_token", "desktop-test-token")
+
+    async with SessionLocal() as session:
+        owner = await ensure_desktop_owner(session)
+    assert owner is not None
+    assert owner.display_name == "本机"
+    assert owner.role == "admin"
+    # 重入不会重复建人
+    async with SessionLocal() as session:
+        again = await ensure_desktop_owner(session)
+    assert again is not None and again.id == owner.id
+
+
+async def test_auth_config_reports_desktop_local(auth_client, monkeypatch):
+    """前端据 desktop_local 隐藏登录页 / 账号入口，而不是靠 window.codaDesktop。"""
+    monkeypatch.setattr(get_settings(), "desktop_local", True)
+    body = (await auth_client.get("/api/auth/config")).json()
+    assert body["desktop_local"] is True

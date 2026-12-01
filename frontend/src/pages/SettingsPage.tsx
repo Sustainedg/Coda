@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { AccountPanel } from '../components/AccountPanel'
+import { DesktopSettingsPanel } from '../components/DesktopSettingsPanel'
 import { UserAdminPanel } from '../components/UserAdminPanel'
 import { CredentialVault } from '../components/CredentialVault'
 import { ExternalApiPanel } from '../components/ExternalApiPanel'
@@ -28,6 +29,8 @@ import type { Overview } from '../lib/types'
  */
 const ALL_TABS = [
   { id: 'appearance', label: '外观' },
+  // 桌面本机专属：数据目录（C 盘满了可以换到其他磁盘）。
+  { id: 'desktop', label: '桌面' },
   { id: 'account', label: '账号' },
   { id: 'users', label: '用户' },
   { id: 'chat', label: '对话' },
@@ -57,14 +60,24 @@ function isSettingsTab(value: string | null): value is SettingsTab {
  * 换页只是把它们放到不同页里。移动端的设置页**不跟这套**：它刻意只留「现在要动的开关」。
  */
 export function SettingsPage() {
-  const { isAdmin } = useAuth()
+  const { isAdmin, desktopLocal } = useAuth()
   const { mode, setMode } = useThemeMode()
   const [params, setParams] = useSearchParams()
+  // 「用户」只有管理员能看；「账号 / 用户」在桌面本机模式整体隐藏（没有登录概念）；
+  // 「桌面」标签只在桌面本机模式出现（数据目录是壳的能力，网页端没有）。
+  const tabs = TABS.filter((item) => {
+    if (item.id === 'users') return isAdmin && !desktopLocal
+    if (item.id === 'account') return !desktopLocal
+    if (item.id === 'desktop') return desktopLocal
+    return true
+  })
   const current = params.get('tab')
-  const requested: SettingsTab = isSettingsTab(current) ? current : 'appearance'
-  // 「用户」只有管理员能看；非管理员直接落到外观，避免链接能打开一个空页。
-  const tab: SettingsTab = requested === 'users' && !isAdmin ? 'appearance' : requested
-  const tabs = TABS.filter((item) => item.id !== 'users' || isAdmin)
+  // 链接里的标签被隐藏时（例如从网页端书签跳到桌面端的 ?tab=account）落回外观，
+  // 不显示一个空页。
+  const tab: SettingsTab =
+    isSettingsTab(current) && tabs.some((item) => item.id === current) ? current : 'appearance'
+  // 页头那一行说明直接用标签栏的同一份清单拼出来，避免两处各写一份、改一处忘另一处。
+  const tabSummary = tabs.map((item) => item.label).join(' · ')
   const [overview, setOverview] = useState<Overview | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -99,8 +112,7 @@ export function SettingsPage() {
         <div>
           <h1 className="page-title">设置</h1>
           <p className="page-desc">
-            按类型分页：外观 · 账号{isAdmin ? ' · 用户' : ''} · 对话 · 网关 · 外部 API · 凭据 · 记忆系统 · 网络 ·
-            内核管理 · 关于；IM 收在每个智能体设定页里。
+            按类型分页：{tabSummary}；IM 收在每个智能体设定页里。
           </p>
         </div>
       </header>
@@ -150,6 +162,8 @@ export function SettingsPage() {
             <p className="dim small">外观是这台设备的个人偏好，只存在本机，不影响别人。</p>
           </section>
         )}
+
+        {tab === 'desktop' && <DesktopSettingsPanel />}
 
         {tab === 'account' && <AccountPanel />}
 

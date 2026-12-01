@@ -12,7 +12,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { dataDir, venvPython } from './paths';
+import { dataDir, userDataRoot, venvPython } from './paths';
 import { desktopRuntimeEnv } from './runtimeEnv';
 
 export interface SpawnOptions {
@@ -24,6 +24,8 @@ export interface SpawnOptions {
    * 由 pythonRuntime.ensurePythonRuntime 决定，别在这里自己猜。
    */
   python: string;
+  /** 桌面本机会话令牌：后端据此放行本机页面，不关闭鉴权。 */
+  localSessionToken: string;
 }
 
 export interface BackendHandle {
@@ -101,6 +103,10 @@ export function spawnBackend(opts: SpawnOptions): BackendHandle {
         CODA_DATA_DIR: dataDir(),
         // 桌面单机形态：后端只听本机，绝不对局域网暴露
         CODA_PUBLIC_BASE_URL: `http://127.0.0.1:${opts.port}`,
+        // 本机免登录：不关鉴权，只把「本机会话令牌」交给后端。
+        CODA_DESKTOP_LOCAL: '1',
+        CODA_DESKTOP_SESSION_TOKEN: opts.localSessionToken,
+        CODA_REGISTRATION_OPEN: 'false',
         PYTHONUNBUFFERED: '1',
         // 继承用户 PATH：内核（claude / codex / gemini）与 node 要能被 provisioning 找到
       },
@@ -122,19 +128,35 @@ export function spawnBackend(opts: SpawnOptions): BackendHandle {
     log(`后端进程退出 code=${code} signal=${signal}\n`);
   });
 
+  /** 等子进程真正退出（或超时）；迁移数据目录前必须确保 SQLite 已释放文件。 */
+  const waitExit = (ms: number): Promise<void> =>
+    new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(resolve, ms);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+
   const stop = async (graceMs = 5_000): Promise<void> => {
     if (child.exitCode !== null || child.signalCode !== null) return; // 已退出
     const pid = child.pid;
     if (pid === undefined) return;
     if (process.platform === 'win32') {
       killTree(pid, true); // taskkill /T 连树带杀（/F 无优雅概念）
+      await waitExit(5_000);
       return;
     }
     killTree(pid, false);
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
         killTree(pid, true);
-        resolve();
+        // SIGKILL 后再等一小段：迁移数据目录要复制 SQLite，句柄没释放会拿到半写文件。
+        void waitExit(2_000).then(resolve);
       }, graceMs);
       child.once('exit', () => {
         clearTimeout(timer);
@@ -150,7 +172,7 @@ export function venvReady(): boolean {
   return fs.existsSync(venvPython());
 }
 
-/** 辅助：日志文件路径（backend.log 放 userData）。 */
+/** 辅助：日志文件路径（backend.log 固定放 userData，不跟自定义数据目录跑）。 */
 export function backendLogPath(): string {
-  return path.join(dataDir(), '..', 'backend.log');
+  return path.join(userDataRoot(), 'backend.log');
 }

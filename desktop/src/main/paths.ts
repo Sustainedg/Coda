@@ -20,6 +20,85 @@ export function userDataRoot(): string {
   return app.getPath('userData');
 }
 
+/** 壳自己的本机设置文件（目前只存「数据目录」；与后端配置无关，不进 data/）。 */
+function shellSettingsPath(): string {
+  return path.join(userDataRoot(), 'desktop-settings.json');
+}
+
+interface ShellSettings {
+  /** 用户自选的数据目录；为空表示使用默认位置。 */
+  dataDir?: string;
+}
+
+/**
+ * 读壳设置：文件损坏 / 不存在都按空设置处理，绝不拦住启动。
+ *
+ * 编码要兼容两种来源：
+ * - 应用自己的 `saveDataDir()` 写 UTF-8；
+ * - Windows 安装器（NSIS）写 UTF-16LE + BOM（中文路径在安装器里最稳的写法）。
+ */
+function readShellSettings(): ShellSettings {
+  try {
+    const raw = fs.readFileSync(shellSettingsPath());
+    let text: string;
+    if (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe) {
+      text = raw.subarray(2).toString('utf16le');
+    } else if (raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf) {
+      text = raw.subarray(3).toString('utf8');
+    } else {
+      text = raw.toString('utf8');
+    }
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    // 文件是用户可改的：字段类型不对就当没配，别让一个手滑的 JSON 拦住启动。
+    const value = (parsed as { dataDir?: unknown }).dataDir;
+    return typeof value === 'string' ? { dataDir: value } : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 数据目录来源：默认位置 / 用户在设置里选的 / 环境变量 / 默认位置不可写后的回退。 */
+export type DataDirSource = 'default' | 'custom' | 'env' | 'fallback';
+
+/** 默认数据目录（userData/data）。 */
+export function defaultDataDir(): string {
+  return path.join(userDataRoot(), 'data');
+}
+
+/** 当前数据目录是谁定的：设置页据此提示「这里改了会生效 / 环境变量优先」。 */
+export function dataDirSource(): DataDirSource {
+  if (fallbackDataDir) return 'fallback';
+  if ((process.env.CODA_DATA_DIR ?? '').trim()) return 'env';
+  const saved = (readShellSettings().dataDir ?? '').trim();
+  if (saved) {
+    // 安装器可能把「默认路径」也写进配置：解析后仍等于默认目录就不算自定义。
+    return path.resolve(expandHome(saved)) === path.resolve(defaultDataDir())
+      ? 'default'
+      : 'custom';
+  }
+  return 'default';
+}
+
+/** 保存用户选择的数据目录；传 null 恢复默认（下次启动生效）。 */
+export function saveDataDir(dir: string | null): void {
+  const settings = readShellSettings();
+  const value = (dir ?? '').trim();
+  if (value) settings.dataDir = path.resolve(expandHome(value));
+  else delete settings.dataDir;
+  const file = shellSettingsPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`, {
+    encoding: 'utf-8',
+    mode: 0o600,
+  });
+}
+
+/** 校验目标目录可写（会建目录并写一个探测文件）；供设置页切换目录前调用。 */
+export function prepareDataDir(dir: string): void {
+  ensureWritableDir(dir, '应用数据目录');
+}
+
 /**
  * 默认数据目录不可用时由 :func:`ensureLayout` 设定的回退目录。
  *
@@ -45,10 +124,11 @@ function expandHome(input: string): string {
  */
 export function dataDir(): string {
   if (fallbackDataDir) return fallbackDataDir;
+  // 优先级：环境变量（运维强制）> 设置页里保存的自定义目录 > 默认 userData/data。
   const override = (process.env.CODA_DATA_DIR ?? '').trim();
-  return override
-    ? path.resolve(expandHome(override))
-    : path.join(userDataRoot(), 'data');
+  if (override) return path.resolve(expandHome(override));
+  const saved = (readShellSettings().dataDir ?? '').trim();
+  return saved ? path.resolve(expandHome(saved)) : defaultDataDir();
 }
 
 /** Python 运行时目录（embedded 解释器 + venv）。 */

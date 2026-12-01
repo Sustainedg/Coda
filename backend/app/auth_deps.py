@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import secrets
 from typing import Annotated, Any
 
 from fastapi import Depends, Header, HTTPException, Query, Request
@@ -63,6 +64,24 @@ async def current_user(
         token = access_token
     if not token:
         raise HTTPException(status_code=401, detail="未登录或令牌缺失")
+    # 桌面本机模式：Electron 每次启动注入的令牌 → 本机 owner（不是虚拟管理员）。
+    # 仍保留 Bearer 校验，127.0.0.1 上的其他进程拿不到令牌照样 401。
+    if (
+        settings.desktop_local
+        and settings.desktop_session_token
+        # 用 bytes 比较：请求头可能带非 ASCII 字符，str 版本会抛 TypeError。
+        and secrets.compare_digest(
+            token.encode("utf-8"), settings.desktop_session_token.encode("utf-8")
+        )
+    ):
+        owner_id = getattr(request.app.state, "desktop_owner_id", None)
+        if not owner_id:
+            raise HTTPException(status_code=401, detail="本机会话未初始化")
+        async with SessionLocal() as session:
+            owner = await session.get(User, owner_id)
+        if owner is None or not owner.is_active:
+            raise HTTPException(status_code=401, detail="本机用户不可用")
+        return owner
     async with SessionLocal() as session:
         if token.startswith(PAT_PREFIX):
             # 长效个人访问令牌：库里按哈希找用户（256 位随机熵，哈希即唯一键），

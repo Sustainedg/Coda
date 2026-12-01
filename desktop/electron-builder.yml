@@ -87,7 +87,7 @@ nsis:
   installerSidebar: installerSidebar.bmp
   # 右上角横幅：其余向导页（150×57，MUI_HEADERIMAGE_RIGHT）
   installerHeader: installerHeader.bmp
-  # 自定义页：补一页品牌欢迎页（默认向导没有 welcome page）
+  # 自定义页：品牌欢迎页 + 「数据目录」页（C 盘空间不足时在安装阶段就换盘）。
   # 不叫 installer.nsh：electron-builder 自带模板里已有同名文件，
   # 撞名后 !addincludedir 的搜索顺序一旦变化就会静默加载错文件。
   include: installer-branding.nsh

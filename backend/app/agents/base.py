@@ -641,7 +641,7 @@ class AgentDefinition(ABC):
         """把一次运行请求解析成具体的启动描述。"""
 
     @abstractmethod
-    def parse_line(self, line: str, ctx: AgentContext) -> Iterable[AgentEvent]:
+    def parse_line(self, line: str, run: "AgentRun") -> Iterable[AgentEvent]:
         """把一行原始输出翻译成零个或多个规范化事件。
 
         解析状态统一放在 ``run.state`` 这个字典里，因此适配器本身保持无状态。

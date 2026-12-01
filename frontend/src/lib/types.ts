@@ -1229,6 +1229,32 @@ export interface DesktopUpdateBridge {
   onState: (callback: (state: DesktopUpdateState) => void) => () => void
 }
 
+/** 数据目录是谁定的：默认 / 设置页自选 / 环境变量 / 默认位置不可写后的回退。 */
+export type DesktopDataDirSource = 'default' | 'custom' | 'env' | 'fallback'
+
+/** `window.codaDesktop.dataDir.get()` 的返回形状。 */
+export interface DesktopDataDirInfo {
+  current: string
+  default: string
+  source: DesktopDataDirSource
+  /** 是否被 `CODA_DATA_DIR` 环境变量接管（此时设置页不让改）。 */
+  envOverride: boolean
+}
+
+/** 更改数据目录的结果；成功切换时应用会自动重启，通常等不到返回值。 */
+export interface DesktopDataDirChangeResult {
+  ok?: boolean
+  canceled?: boolean
+  error?: string
+}
+
+/** preload 暴露的数据目录桥（`window.codaDesktop.dataDir`）。 */
+export interface DesktopDataDirBridge {
+  get: () => Promise<DesktopDataDirInfo | { error: string }>
+  open: () => Promise<{ ok?: boolean; error?: string }>
+  change: () => Promise<DesktopDataDirChangeResult>
+}
+
 export interface TestResult {
   ok: boolean
   message: string
@@ -1609,6 +1635,12 @@ export interface AuthConfig {
   auth_enabled: boolean
   registration_open: boolean
   has_users: boolean
+  /**
+   * 桌面本机模式：壳已注入本机会话令牌，界面不显示登录 / 注册与账号入口。
+   * 网页、Docker、移动端恒为 false —— 不要用 `window.codaDesktop.isDesktop` 代替它
+   * （将来在壳里加载远程 Coda 时那个值同样是 true）。
+   */
+  desktop_local: boolean
 }
 
 // --- IM（智能体设定页的「IM」标签：在聊天软件里和智能体说话）--------------------

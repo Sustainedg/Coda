@@ -96,6 +96,9 @@ class AuthConfig(BaseModel):
     auth_enabled: bool
     registration_open: bool
     has_users: bool
+    #: 桌面本机模式：前端据此隐藏登录 / 注册页与账号入口，改用本机会话令牌。
+    #: 网页、Docker、移动端恒为 False（不依赖壳的 ``isDesktop`` 判断）。
+    desktop_local: bool = False
 
 
 class ChangePasswordRequest(BaseModel):
@@ -152,6 +155,7 @@ async def auth_config() -> AuthConfig:
         auth_enabled=settings.auth_enabled,
         registration_open=settings.registration_open,
         has_users=has_users,
+        desktop_local=settings.desktop_local,
     )
 
 

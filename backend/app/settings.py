@@ -69,6 +69,13 @@ class Settings(BaseSettings):
     admin_username: str | None = None
     #: 首任管理员的口令（首启建初始管理员用；已存在用户时不生效）
     admin_password: str | None = None
+    # ---- 桌面本机模式 -----------------------------------------------------
+    #: 桌面壳（Electron）启动后端时置 1：界面不出现登录 / 注册，但后端仍开鉴权，
+    #: 只接受壳每次启动注入的「本机会话令牌」。网页 / Docker / 移动端不置这个值。
+    desktop_local: bool = False
+    #: 本机会话令牌：Electron 每次启动随机生成，只通过子进程环境变量传入，不落盘。
+    #: 与 ``desktop_local`` 配套使用；为空时本机模式不会放行任何请求。
+    desktop_session_token: str | None = None
 
     @field_validator("run_timeout_seconds", mode="before")
     @classmethod

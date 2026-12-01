@@ -28,10 +28,17 @@ Electron 主进程（薄壳）
 
 | 目录 | 内容 | 删了会怎样 |
 | --- | --- | --- |
-| `data/` | `CODA_DATA_DIR`：SQLite、工作区、`secret.key`、内核隔离配置 | ⚠️ 数据全丢 |
+| `data/` | `CODA_DATA_DIR`：SQLite、工作区、`secret.key`、内核隔离配置。可在「设置 → 桌面 → 数据目录」改到其他磁盘 | ⚠️ 数据全丢 |
+| `desktop-settings.json` | 壳自己的本机设置（目前只有自定义数据目录路径） | 回到默认数据目录，不丢对话 |
 | `python/` | **仅兜底路径**：内嵌解释器副本 + venv（正常安装走内置运行时，这里可能不存在） | 下次启动自动重建（离线 wheelhouse 装着；实在没有才联网） |
 | `node/global/` | npm 全局安装前缀（内核 CLI 装在这里）+ `node/cache/` | 内核需要重装，不影响对话数据 |
 | `releases/` | 后端版本目录 + `current` 指针（复用主项目自更新机制） | 回滚历史丢失，不影响运行 |
+
+> **数据目录可迁移**：桌面本机模式隐藏登录 / 注册，数据归属固定为「最早创建的启用中管理员」。
+> 「设置 → 桌面 → 数据目录」可选其他磁盘上的空目录；选择「迁移并重启」会先停后端、
+> 复制整份 `data/`、写入 `desktop-settings.json`，再重启应用。环境变量 `CODA_DATA_DIR`
+> 优先级最高，设置页只展示、不允许修改。C 盘空间不足时用这个入口即可。
+> 「仅切换目录」不复制旧数据，新目录从空白开始。
 
 > 应用图标与托盘图标由 `desktop/scripts/gen-icons.py` 生成，渲染直接复用网页
 > `scripts/gen_icons.py`（母版是用户提供的品牌图 `assets/brand/logo.png`）—— 桌面端与网页的图标是同一张图。
@@ -80,6 +87,21 @@ cd desktop && npm run gen:installer   # 与 npm run gen:icons 一起跑
 > 换协议时只改根 `LICENSE` + `desktop/package.json` 的 SPDX 字段，别再改配置。
 > 同一份文件还通过 `extraResources` 落到 `resources/LICENSE.txt`，满足 MIT
 > 「分发副本保留版权声明」的要求。
+
+### 1.2 安装时选择数据目录（Windows NSIS）
+
+`desktop/build/installer-branding.nsh` 的 `customPageAfterChangeDir` 在「选择安装位置」
+之后插入一页「数据目录」：
+
+- 用户可浏览 / 手填一个可写目录；留空则用默认 `userData\data`；
+- 安装完成前由 `customInstall` 把选择写进 `%APPDATA%\<APP_FILENAME>\desktop-settings.json`
+  （UTF-16LE + BOM，兼容中文用户名 / 中文目录）；
+- 自动更新（`--updated`）、静默安装（`/S`）和「已有 desktop-settings.json」都会跳过这一页，
+  避免升级 / 重装把用户已经改好的数据路径覆盖掉；
+- 应用侧 `paths.ts` 同时读 UTF-8（应用自己写的）与 UTF-16LE + BOM（安装器写的）两种编码；
+- 安装时选错或以后想换，仍可在「设置 → 桌面 → 数据目录」里修改并迁移。
+
+> macOS DMG 是拖拽安装，没有向导页；macOS 用户首次启动后在应用设置里选择数据目录。
 
 ---
 
@@ -153,8 +175,9 @@ git push origin v0.1.3
 
 ### 冒烟（smoke）
 
-打包产物以 `CODA_DESKTOP_SMOKE=1` 启动：主进程只跑「运行时 → 后端 → `/api/health`」，
-不建窗口 / 托盘，就绪后打印 `[desktop] smoke ok version=… port=…` 并退出 0；失败退出 1，
+打包产物以 `CODA_DESKTOP_SMOKE=1` 启动：主进程只跑「运行时 → 后端 → `/api/health` → 本机会话」，
+不建窗口 / 托盘。就绪后额外校验：带壳注入令牌请求 `/api/auth/me` 必须 200、匿名请求必须 401
+（免登录不能等于拆鉴权）；通过后打印 `[desktop] smoke ok version=… port=…` 并退出 0；失败退出 1，
 10 分钟总看门狗退出 2。它验证的是**真实安装包**里的整条链路（内置运行时直接起 uvicorn，
 依赖已预装、不联网），而不是源码模式 —— 首启慢 / 依赖缺失会在这一步暴露。
 

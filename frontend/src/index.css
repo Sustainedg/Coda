@@ -435,6 +435,35 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .sidebar-user-menu-icon svg { display: block; width: calc(14px * var(--um-scale)); height: calc(14px * var(--um-scale)); }
 
+/* 桌面本机模式的左下角：没有头像 / 用户名，只有一个直达设置的齿轮按钮。
+   高度、圆角、hover 与原来的账号按钮保持一致，位置不变；折叠态由下面的
+   `.sidebar-user-name { display: none }` 自然收成图标。 */
+.sidebar-settings-btn {
+  display: flex; align-items: center; gap: calc(9px * var(--sbs)); width: 100%;
+  padding: calc(7px * var(--sbs)); border: 1px solid transparent; border-radius: 10px;
+  background: transparent; color: var(--text); text-decoration: none;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.sidebar-settings-btn:hover,
+.sidebar-settings-btn.active {
+  background: var(--bg-hover); border-color: var(--border);
+}
+.sidebar-settings-icon {
+  display: grid; place-items: center; flex: none;
+  width: calc(28px * var(--sbs)); color: var(--text-dim);
+}
+.sidebar-settings-icon svg { display: block; }
+.sidebar-settings-btn:hover .sidebar-settings-icon,
+.sidebar-settings-btn.active .sidebar-settings-icon { color: var(--brand); }
+
+/* 设置 → 桌面 → 数据目录：路径可能很长（Windows 盘符 + 用户名），必须允许折行 */
+.data-dir-path {
+  display: block; padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--bg-input); color: var(--text);
+  font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
+  word-break: break-all; white-space: normal;
+}
+
 /* 折叠按钮：侧栏自带的一处折叠入口（对话页顶栏还有汉堡按钮，同一份状态） */
 .sidebar-toggle {
   margin-left: auto; flex: none; width: calc(26px * var(--sbs)); height: calc(26px * var(--sbs));
@@ -454,6 +483,7 @@ code, pre, .mono { font-family: var(--mono); }
    （原 left:0 right:0 铺满会把菜单挤成 68px 宽的一列）。 */
 .app-shell.collapsed .sidebar-user-name { display: none; }
 .app-shell.collapsed .sidebar-user-btn { justify-content: center; padding: calc(7px * var(--sbs)) 0; }
+.app-shell.collapsed .sidebar-settings-btn { justify-content: center; padding: calc(7px * var(--sbs)) 0; }
 .app-shell.collapsed .sidebar-user-wrap .sidebar-user-menu {
   left: calc(100% + 10px); right: auto; bottom: auto; top: 50%; transform: translateY(-50%);
 }

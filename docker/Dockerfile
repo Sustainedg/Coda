@@ -8,7 +8,7 @@
 # 构建：docker build -t coda -f docker/Dockerfile .
 # 运行：见 docker/docker-compose.yml（或手动挂载 /app 与 /app/data 两个卷）。
 # 内核安装态、用户配置与会话都在 HOME 下；这里把 HOME 指进数据卷，
-# 让 Claude Code / Codex / Hermes / Gemini 的安装与 ~/.gemini 等不再随容器重建丢失。
+# 让 Claude Code / Codex / CodeBuddy / 豆包 等内核的安装与配置不再随容器重建丢失。
 
 # ---- 前端构建阶段 ----
 # frontend/dist 被 .gitignore 忽略；用源码在镜像里现构建，全新 clone 也能直接

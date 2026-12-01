@@ -23,6 +23,7 @@ from .bootstrap import (
     backfill_agent_memory,
     backfill_ownership,
     ensure_default_agent,
+    ensure_desktop_owner,
     migrate_legacy_runtime_ids,
     seed_if_empty,
     seed_initial_admin,
@@ -94,6 +95,10 @@ async def lifespan(app: FastAPI):
     model_catalog.load_from_disk()
     await init_db()
     async with SessionLocal() as session:
+        # 桌面本机模式：先定好数据归属用户，再播种 / 回填。默认取最早创建的管理员，
+        # 这样老桌面库里原本属于第一个注册用户的对话、智能体、网关仍对他可见。
+        desktop_owner = await ensure_desktop_owner(session)
+        app.state.desktop_owner_id = desktop_owner.id if desktop_owner else None
         # 用户自建的内核先登记进注册表：后面的迁移 / 播种 / 技能编目都要能解析到它们。
         loaded = await custom_kernels.load_all(session)
         if loaded:
@@ -106,7 +111,7 @@ async def lifespan(app: FastAPI):
         await ensure_default_agent(session)
         # 多用户系统：首启按环境变量建首任管理员，并把老库无归属的存量数据回填给它。
         # 已有用户 / 已有管理员时也要检查一次：鉴权关闭期间创建的行可能是无归属的。
-        admin = await seed_initial_admin(session) or await active_admin(session)
+        admin = desktop_owner or await seed_initial_admin(session) or await active_admin(session)
         if admin is not None:
             await backfill_ownership(session, admin)
         # 老部署把「知识库」藏在手工 MCP 分配里：升级后迁到智能体字段，只跑一次。

@@ -33,13 +33,34 @@
 | [`collab-mechanism.md`](功能文档/collab-mechanism.md) | 多智能体协作：概念、工单协议、运行生命周期、API 与前端 |
 | [`collab-parallel.md`](功能文档/collab-parallel.md) | 协作波次并行：调度规则、并发安全、失败恢复 |
 | [`collab-guide.html`](功能文档/collab-guide.html) | 协作机制图文版（浏览器直接打开） |
-| [`codebuddy-cli.md`](功能文档/codebuddy-cli.md) | CodeBuddy CLI 接入说明 |
-| [`doubao-cli.md`](功能文档/doubao-cli.md) | 豆包 CLI 接入说明 |
 | [`记忆系统.md`](功能文档/记忆系统.md) | Basic Memory 的设置面板、配置项、安装引导与分层边界 |
 
 ---
 
-## 3. 说明（`说明/`）
+## 3. CLI 接入（`cli/`）
+
+讲**每个 CLI 内核怎么接、记忆与上下文怎么走、技能与 MCP 怎么隔离、边界在哪**。
+新增或修改适配器之前先读总览；单个内核的实现细节以对应适配器文件为准。
+尚未落地的调研 / 方案也放在这里，标题会明确标注状态。
+
+| 文档 | 回答什么 |
+| --- | --- |
+| [`cli/README.md`](cli/README.md) | CLI 接入总览：统一契约、记忆 / 上下文 / 技能 / MCP 的公共机制、全部内核对照表 |
+| [`claude-code.md`](cli/claude-code.md) | Claude Code：原生人格、CLAUDE.md / 原生记忆、技能、MCP、原生压缩 |
+| [`codex.md`](cli/codex.md) | Codex：app-server 常驻协议、AGENTS.md、CODEX_HOME、config.toml、上下文窗口 |
+| [`deepseek-harness.md`](cli/deepseek-harness.md) | DeepSeek Harness：headless JSON 事件、AGENTS.md、沙箱权限、技能与 MCP |
+| [`openai-harness.md`](cli/openai-harness.md) | 进程内 OpenAI 兼容内核：工具循环、技能索引、自研 MCP 客户端、上下文计量 |
+| [`antigravity-cli.md`](cli/antigravity-cli.md) | Antigravity CLI：OAuth 登录、会话续接、prompt 注入人格、MCP 边界 |
+| [`codebuddy-cli.md`](cli/codebuddy-cli.md) | CodeBuddy CLI：Claude Code 同构协议、models.json 网关、多账号、技能与 MCP |
+| [`doubao-cli.md`](cli/doubao-cli.md) | 豆包 CLI：扫码登录、HOME 隔离、设备身份、技能边界、无用量 |
+| [`hermes-agent.md`](cli/hermes-agent.md) | Hermes：stream-json、HERMES_HOME、技能归属清单、上下文边界 |
+| [`custom-cli.md`](cli/custom-cli.md) | 自定义 CLI：零代码声明命令 / 输出格式 / 会话续接，适合私有内核 |
+| [`qwen-code-cli.md`](cli/qwen-code-cli.md) | Qwen Code CLI 接入方案（尚未落地）：QWEN_HOME / HOME 隔离、Auto-Memory、技能与 MCP |
+| [`minimax-code-cli-plan.md`](cli/minimax-code-cli-plan.md) | MiniMax Code CLI 接入方案（尚未落地）：mcode、数据目录、技能串味与 MCP 缺口 |
+
+---
+
+## 4. 说明（`说明/`）
 
 讲**实现细节、长期约定、验证记录**。不是面向新用户的主线阅读材料。
 
@@ -52,7 +73,7 @@
 
 ---
 
-## 4. 计划任务（`计划任务/`）
+## 5. 计划任务（`计划任务/`）
 
 只放**尚未完成**的方案与调研。已完成的方案应改写进 `功能文档/` 或 `说明/`，不在这里留痕。
 
@@ -64,33 +85,32 @@
 | [`basic-memory-layering-plan.md`](计划任务/basic-memory-layering-plan.md) | Basic Memory 用户 / 智能体 / 项目三层隔离：P0–P3 已落地，剩余收尾项见文内 |
 | [`collaboration-design.md`](计划任务/collaboration-design.md) | 协作域设计基线；主体已实现，仍有少量打磨项 |
 | [`conversation-members.md`](计划任务/conversation-members.md) | 对话成员（多用户共聊 + 成员智能体）方案，待开工 |
-| [`desktop-remote-device.md`](计划任务/desktop-remote-device.md) | 桌面端免登录 + 连接远程设备方案，待开工 |
+| [`desktop-remote-device.md`](计划任务/desktop-remote-device.md) | 桌面端免登录 + 连接远程设备方案：M1（本机免登录、数据目录可迁移）已实现，远程设备待开工 |
 | [`skills-versioning-plan.md`](计划任务/skills-versioning-plan.md) | 技能版本管理方案，待开工 |
 | [`openai-harness-mcp-skills-plan.md`](计划任务/openai-harness-mcp-skills-plan.md) | 进程内 OpenAI 兼容内核接入 MCP 与技能：P1–P4 已实现（2026-11-30），文档保留为设计记录 |
-| [`qwen-code-cli.md`](计划任务/qwen-code-cli.md) | Qwen Code CLI 接入方案，适配器尚未落地 |
-| [`minimax-code-cli-plan.md`](计划任务/minimax-code-cli-plan.md) | MiniMax Code CLI 接入方案，适配器尚未落地 |
 | [`统一内容存储设计方案.md`](计划任务/统一内容存储设计方案.md) | 内容库（按 owner 隔离 + 内容寻址）方案，待产品拍板「项目」边界 |
 | [`统一凭据池与轮询层方案.md`](计划任务/统一凭据池与轮询层方案.md) | 内核级账号池 + 网关级密钥池、选号策略、健康冷却与跨内核接入方案，待开工 |
 | [`weixin-ilink-im-plan.md`](计划任务/weixin-ilink-im-plan.md) | 微信个人号 iLink Bot 接入 IM 域：扫码登录、长轮询收发、媒体与会话过期处理，待开工 |
 
 ---
 
-## 5. 阅读顺序建议
+## 6. 阅读顺序建议
 
 - **第一次接手**：`AGENTS.md` → `架构/architecture.md` → `架构/ai-coding-standard.md`；
 - **改一个功能**：先读对应的 `功能文档/`，再看 `架构/` 里的事件表与扩展点；
+- **接一个内核 / 排查 CLI 行为**：先读 `cli/README.md` 的公共机制与能力表，再进对应内核文档；
 - **排障**：`功能文档/轨迹调试视图.md` → 对应功能的「排错」章节；
 - **写新方案**：放 `计划任务/`；完成后改写并迁入 `功能文档/` 或 `架构/`。
 
 ---
 
-## 6. 维护约定
+## 7. 维护约定
 
 1. **代码是唯一事实来源**。文档与代码冲突时，先改代码或先改文档，别让两边长期不一致。
 2. **已完成的计划不留痕**：不写「已实施」「P1 / M2 / S3」「本轮」「待验收」这类过程话术，
    直接按功能 / 架构 / 说明的口吻描述现状。
 3. **路径跟着文档走**：移动文档时同步更新 `AGENTS.md`、`README.md`、代码注释与测试
    docstring 里的引用。
-4. **新文档先归类**：功能进 `功能文档/`，架构进 `架构/`，实现细节与长期约定进 `说明/`，
-   未完成方案进 `计划任务/`。
+4. **新文档先归类**：CLI / 内核接入进 `cli/`（总览 + 每内核一篇），功能进 `功能文档/`，
+   架构进 `架构/`，实现细节与长期约定进 `说明/`，未完成方案进 `计划任务/`。
 5. **HTML 说明页**（如 `collab-guide.html`）保持单文件、无外部依赖，浏览器直接打开。

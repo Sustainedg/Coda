@@ -4,6 +4,7 @@
 
 * :func:`seed_initial_admin` —— 按环境变量建首任管理员；
 * :func:`active_admin` —— 取当前启用中的管理员（老库已有用户时回填用）；
+* :func:`ensure_desktop_owner` —— 桌面本机模式的数据归属用户（默认最早的管理员）；
 * :func:`backfill_ownership` —— 把老库（原本单用户、所有数据无归属）的存量行
   ``owner_id`` 回填给管理员，用 ``.ownership_backfilled`` 标记防重复；
 * :func:`backfill_agent_memory` —— 把旧部署手工分配的 Basic Memory MCP 迁移成
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 from typing import TYPE_CHECKING, Sequence
 
 from sqlalchemy import text
@@ -211,6 +213,48 @@ async def active_admin(session: AsyncSession) -> User | None:
             .limit(1)
         )
     ).scalars().first()
+
+
+async def ensure_desktop_owner(session: AsyncSession) -> User | None:
+    """桌面本机模式的数据归属用户；非桌面模式返回 ``None``。
+
+    选择顺序（幂等，不重复建人）：
+
+    1. 最早创建的启用中管理员 —— 老桌面库通常是第一个注册的人，数据仍归其名下；
+    2. 老库没有管理员时，退到最早创建的启用用户，避免桌面端直接不可用；
+    3. 全新空库才建一个内部管理员「本机」，口令是随机值（永远登录不了，只能靠
+       壳注入的本机会话令牌进入）。
+
+    这个用户不是 ``__system__`` 虚拟管理员：资产会正常写 ``owner_id``，
+    以后即使重新打开网页端多用户鉴权，数据归属也不会变成无主。
+    """
+    settings = get_settings()
+    if not settings.desktop_local:
+        return None
+    owner = await active_admin(session)
+    if owner is None:
+        owner = (
+            await session.execute(
+                select(User)
+                .where(User.is_active == True)  # noqa: E712
+                .order_by(User.created_at)
+                .limit(1)
+            )
+        ).scalars().first()
+    if owner is not None:
+        return owner
+    owner = User(
+        # ``__desktop__`` 是内部保留名：正常注册允许的用户名不会带双下划线前缀，
+        # 界面也不会展示它（桌面本机模式隐藏账号入口）。
+        username="__desktop__",
+        display_name="本机",
+        password_hash=hash_password(secrets.token_urlsafe(32)),
+        role="admin",
+    )
+    session.add(owner)
+    await session.commit()
+    await session.refresh(owner)
+    return owner
 
 
 async def migrate_legacy_runtime_ids(

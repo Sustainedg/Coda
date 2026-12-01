@@ -855,7 +855,9 @@ platform_settings(key PRIMARY KEY, value, updated_at)
 -- 协作域（独立于对话域，见 docs/计划任务/collaboration-design.md）
 collab_teams(id, name, description, entry_key, workspace_dir, graph JSON, budget JSON, owner_id)
 collab_runs(id, team_id→collab_teams, title, goal, status, entry_key, workspace_dir, budget, usage,
-            steps_used, tickets_used, error, owner_id)
+            graph JSON, steps_used, tickets_used, step_seq, error, owner_id)
+            # graph = 第一次推进时冻结的编排图快照（空 = 未开跑或老数据，见 store.backfill_run_graphs）
+            # step_seq = 步骤序号计数器（波次并行下原子取号用）
 collab_tickets(id, run_id→collab_runs, parent_ticket_id→collab_tickets,
                from_agent_profile_id→agent_profiles, to_agent_profile_id→agent_profiles,
                owner_key, holder_key, submitter_key, title, brief JSON, state,
@@ -1109,7 +1111,7 @@ frontend/
   离线只保证「界面能打开」，对话仍需联网。
 - **改了外壳就要 bump 缓存版本**：`sw.js` 的缓存名带版本号（`coda-m-shell-v2`…），
   动过入口 HTML / 样式表 / 构建产物就 +1 —— 已安装的独立应用才会在下次打开时换掉旧外壳。
-  独立应用没有地址栏也没有刷新按钮，因此设置页提供了「更新到最新版本」（`pwa.ts:refreshShell()`：
+  独立应用没有地址栏也没有刷新按钮，因此设置页提供了「更新到最新版本」（`mobile/pwa.ts:refreshShell()`：
   注销 SW、清掉 `coda-m-*` 缓存再重载），作为卡在旧外壳时的自助出口。
 - **移动端没有底部 Tab，只有左侧抽屉**：打开就是聊天界面（`/chat` 自动进入最近一次对话，
   一条都没有时给空状态引导），点顶栏左上角的 logo 弹出左侧抽屉
@@ -1183,7 +1185,7 @@ frontend/
   `prefers-reduced-motion` 降级；选中态文字用 `--text` 压在面板色上，两种主题都过 WCAG AA。
 - **移动端设置页**只留「外观 / 配置 / 版本更新（仅管理员）/ 更多」：运行概览、版本记录这类信息
   看桌面端即可；「版本更新」与桌面端共用 `/api/update/*`（检测 · 更新 · 回滚，后端重启后走
-  `pwa.ts:refreshShell()` 清缓存再重载，避免 PWA 继续吃旧外壳），成员看不到入口。
+  `mobile/pwa.ts:refreshShell()` 清缓存再重载，避免 PWA 继续吃旧外壳），成员看不到入口。
   「更新到最新版本」（自助清缓存重载）保留在「更多」里 —— 独立应用没有刷新按钮。
   **移动端不跟桌面端的分标签页**：它刻意只留「现在要动的开关」。
 - **移动端输入框**：附件下沉成共享模块 `app/attachments.py`（校验 / 落盘 / 拼提示词只有一份）；

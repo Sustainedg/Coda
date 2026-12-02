@@ -203,10 +203,23 @@ async def test_api_roundtrip_memory_fields(
     assert switched.json()["memory_mode"] == "shared"
 
 
+def _bm_installed() -> bool:
+    """本机是否装了 bm（CI 干净 runner 上没有；见 test_memory_settings.py 同名说明）。"""
+    try:
+        memory_service.find_bm()
+        return True
+    except memory_service.MemoryNotInstalledError:
+        return False
+
+
 async def test_health_endpoint_is_light_by_default(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
-    """首屏健康检查不得自动跑 bm doctor（20 秒+，会 503）。"""
+    """首屏健康检查不得自动跑 bm doctor（20 秒+，会 503）。
+
+    断言的主干是「轻量检查不跑 doctor」；``installed`` 跟随本机是否装了 bm
+    （装了 → true + 存储概览；没装 → false + 安装引导），两种环境都算对。
+    """
 
     async def doctor() -> dict:
         raise AssertionError("默认健康检查不应跑 bm doctor")
@@ -215,7 +228,7 @@ async def test_health_endpoint_is_light_by_default(
     response = await client.get("/api/system/memory/health")
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["installed"] is True
+    assert body["installed"] is _bm_installed(), "installed 应如实反映本机 bm 安装状态"
     assert body["deep"] is False
     assert "doctor" not in body
 
@@ -259,10 +272,14 @@ async def test_reindex_endpoint_streams(
 
 
 async def test_storage_api_roundtrip(client: httpx.AsyncClient, tmp_path: Path):
-    """笔记根目录：读取默认 → 保存自定义 → 非法值 422 → 恢复默认。"""
+    """笔记根目录：读取默认 → 保存自定义 → 非法值 422 → 恢复默认。
+
+    ``projects`` 来自 bm 的 ``config.json`` —— 本机装了 bm 才有「main」项目，
+    CI 干净 runner 上是空清单（同样是合法状态），只断言它是个列表。
+    """
     got = await client.get("/api/system/memory/storage")
     assert got.status_code == 200
-    assert got.json()["projects"]
+    assert isinstance(got.json()["projects"], list)
 
     root = tmp_path / "notes"
     saved = await client.put("/api/system/memory/storage", json={"notes_root": str(root)})

@@ -2,6 +2,10 @@
 
 只测不落库的部分（list / health 走真实 bm 子进程，set / unset 用往返验证）。
 敏感键脱敏是安全边界，必须有断言。
+
+真实 bm 调用的用例只在**装了 basic-memory 的机器**上跑（开发机 / 部署容器）；
+CI 的干净 runner 上没有 bm —— basic-memory 要求 Python ≥3.12，项目锁 3.11，
+没法作为 CI 依赖装出来，这些用例按环境探测跳过（与符号链接能力探测同风格）。
 """
 from __future__ import annotations
 
@@ -16,6 +20,20 @@ import pytest
 from app.runtime import memory_settings as ms
 
 
+def _bm_installed() -> bool:
+    """本机是否装了 bm（找不到就是「未安装」环境，真实调用用例跳过）。"""
+    try:
+        ms.find_bm()
+        return True
+    except ms.MemoryNotInstalledError:
+        return False
+
+
+#: 真实 bm 子进程用例的环境门槛；与「未安装场景」组（mock find_bm）互补。
+needs_bm = pytest.mark.skipif(not _bm_installed(), reason="本机未安装 basic-memory")
+
+
+@needs_bm
 @pytest.mark.asyncio
 async def test_list_config_returns_items_with_source():
     items = await ms.list_config()
@@ -26,6 +44,7 @@ async def test_list_config_returns_items_with_source():
         assert item.source in ("file", "env", "default")
 
 
+@needs_bm
 @pytest.mark.asyncio
 async def test_secret_keys_are_masked():
     """敏感键（api_key 等）只回掩码 —— 明文永不下发到接口。"""
@@ -35,6 +54,7 @@ async def test_secret_keys_are_masked():
             assert set(item.value) <= {"•"}, f"{item.key} 的值未脱敏: {item.value!r}"
 
 
+@needs_bm
 @pytest.mark.asyncio
 async def test_get_config_finds_known_key():
     item = await ms.get_config("semantic_embedding_model")
@@ -43,6 +63,7 @@ async def test_get_config_finds_known_key():
     assert item.value
 
 
+@needs_bm
 @pytest.mark.asyncio
 async def test_set_and_unset_round_trip():
     """写 → 读 → 恢复默认 的往返（用无害的 batch_size 键）。"""
@@ -56,6 +77,7 @@ async def test_set_and_unset_round_trip():
     assert restored.value == original.value
 
 
+@needs_bm
 @pytest.mark.asyncio
 async def test_set_secret_with_mask_keeps_original():
     """给敏感键传掩码字符串＝保持原值（不把掩码写进配置）。"""
@@ -64,6 +86,7 @@ async def test_set_secret_with_mask_keeps_original():
     assert item.value is None or set(item.value) <= {"•"}
 
 
+@needs_bm
 @pytest.mark.asyncio
 async def test_doctor_returns_output():
     result = await ms.doctor(self_test=False)
@@ -71,6 +94,7 @@ async def test_doctor_returns_output():
     assert result["output"].strip()
 
 
+@needs_bm
 @pytest.mark.asyncio
 async def test_storage_stats_shape():
     stats = await ms.storage_stats()

@@ -1,6 +1,10 @@
 """测试夹具：每个用例都从干净的数据库开始。"""
 from __future__ import annotations
 
+import os
+import stat
+import textwrap
+
 import httpx
 import pytest
 import pytest_asyncio
@@ -8,6 +12,40 @@ import pytest_asyncio
 from app.db import engine, init_db
 from app.main import app
 from app.models import SQLModel
+
+#: PATH 桩要模拟的 CLI 内核（``availability()`` 会 ``shutil.which`` 它们并探测
+#: ``--version``）。测试套件不应该依赖宿主机装了哪些真实内核 —— CI 的干净
+#: runner 上一个都没有，「官方网关播种」「类型清单 installed=True」这些断言
+#: 就全挂了。桩输出首行要匹配 ``_VERSION_OUTPUT_RE``（``名字 x.y.z``）。
+_STUB_KERNELS = ("claude", "codex")
+
+_STUB_SCRIPT = textwrap.dedent(
+    """\
+    #!/bin/sh
+    # 测试桩：模拟一个「已安装」的 CLI 内核。任何调用都只回版本号。
+    echo "{name} 0.0.0-stub"
+    """
+)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _cli_kernel_stubs(tmp_path_factory):
+    """往 PATH 前部塞假内核可执行文件，让「已安装」断言与官方网关播种成立。
+
+    覆盖两类用例：``/api/agent-types`` 的 ``availability.installed`` 与
+    ``seed_if_empty`` 的播种条件（``auto_provision`` 且 ``availability().installed``）。
+    真正要跑内核的集成测试都用 ``fakes/`` 里的替身脚本（显式传路径），
+    不会被这个桩劫持；桩只在 PATH 查找时生效。
+    """
+    stub_dir = tmp_path_factory.mktemp("kernel-stubs")
+    for name in _STUB_KERNELS:
+        script = stub_dir / name
+        script.write_text(_STUB_SCRIPT.format(name=name), encoding="utf-8")
+        script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    old_path = os.environ["PATH"]
+    os.environ["PATH"] = f"{stub_dir}{os.pathsep}{old_path}"
+    yield
+    os.environ["PATH"] = old_path
 
 
 @pytest_asyncio.fixture

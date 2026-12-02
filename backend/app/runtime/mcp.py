@@ -1086,10 +1086,10 @@ async def prepare_mcp_home(
     ``task_card_context_id`` 非空时追加平台内部的任务卡 server（只对声明了
     ``Capabilities.mcp`` 的内核生效）。运行配置只写进隔离目录；「MCP」页里那条
     只是不可分配的展示项，不参与这里的物化。
-    ``include_memory=False`` 用于起标题这类一次性内部调用：不需要知识库，也不该为它
+    ``include_memory=False`` 用于平台内部的一次性调用：不需要知识库，也不该为它
     起一个 bm 子进程 / 查项目。
     返回需要提示给用户的说明/告警（由运行层作为 ``log`` 事件暴露）。
-    ``ctx.auxiliary=True``（起标题等一次性内部调用）直接不挂任何 MCP：既不查分配，
+    ``ctx.auxiliary=True``（平台内部一次性调用）直接不挂任何 MCP：既不查分配，
     也不写配置，避免 CLI 内核因读到配置而启动一堆子进程。
     """
     if ctx.auxiliary:

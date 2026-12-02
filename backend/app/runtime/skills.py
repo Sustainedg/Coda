@@ -47,7 +47,6 @@ from ..agents.skills import (
     parse_skill_dir,
     read_market_marker,
     safe_skill_dirname,
-    scan_skill_root,
     write_market_marker,
 )
 from ..models import AgentProfile, AgentSkill, Skill
@@ -770,7 +769,7 @@ async def prepare_skill_home(
     ctx.home_dir = str(home)
     warnings += note_fresh_home(ctx, first_run=first_run)
     # 进程内内核没有原生技能机制：由适配器把技能索引渲染成提示词块。
-    # 辅助运行（起标题）不注入，避免白白消耗 token。
+    # 辅助运行（平台内部一次性调用）不注入，避免白白消耗 token。
     if not ctx.auxiliary:
         block = definition.skill_prompt(
             ctx, skills_root=home / mount.skills_subdir
@@ -962,7 +961,7 @@ def _source_signature(source: Path) -> dict[str, list[int]] | None:
     signature: dict[str, list[int]] = {}
     visited: set[str] = set()
     try:
-        base = source.resolve()
+        source.resolve()
     except OSError:
         return None
     for dirpath, dirnames, filenames in os.walk(source, followlinks=True):

@@ -206,8 +206,8 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 `prompt`、`skills`、`mcp_servers`、`home_dir`、`task_card_mcp`、`auxiliary`、`network_mode` / `network_proxy`
 （内核级网络设置为 `proxy` / `direct` 时的出口，见 `runtime/kernel_network.py`）、
 `gateway_passthrough`（`True` = base_url 指向记录网关但平台不注入密钥，内核用自己的凭据）），
-用 `ctx.option(key, default)` 取值。`auxiliary=True` 表示起标题这类辅助运行：适配器应跳过技能索引、
-MCP 连接与工具，只发一次普通补全。
+用 `ctx.option(key, default)` 取值。`auxiliary=True` 表示平台内部发起的一次性辅助运行：
+适配器应跳过技能索引、MCP 连接与工具，只发一次普通补全。
 `task_card_mcp` 是框架给适配器的只读标记：本轮是否挂了平台内部任务进度卡 server，适配器据此
 只预允许 `mcp__coda-task-card__update_task_card` 这一个工具（不要放开整个 server）。
 `gateway_url` / `api_key` / `auth_style` 由框架从智能体引用的**网关**解密后注入（`runtime/gateway.py:bind_gateway`）；
@@ -529,12 +529,24 @@ MCP 连接与工具，只发一次普通补全。
 - **智能体头像只保留头像包**（外加自定义上传，emoji 头像已下线）：显示优先级
   **自定义上传（`avatar_file`）> 内置头像包（`avatar_preset`）> 按 id 稳定兜底的一张头像包图
   （`lib/agentAvatar.ts::fallbackAvatarPreset`）**；老的 `avatar` emoji 字段只为兼容历史数据保留。
-  头像包（3D 黏土风，人物 + 卡通两类）由 `scripts/gen_avatar_pack.py` 生成清单与文件、
-  `scripts/make_avatars_transparent.py` 抠图（前端靠 `AVATAR_PACK_REV` 让缓存整体失效）；
+  头像包（3D 黏土风，人物 / 卡通 / 医疗 / 科技 / 商务 / 创意六类）由
+  `scripts/gen_avatar_pack.py`（清单 + 人物 / 卡通）与 `scripts/gen_profession_pack.py`
+  （职业四类）生成、`scripts/make_avatars_transparent.py` 抠图（前端靠 `AVATAR_PACK_REV`
+  让缓存整体失效）；`gen_avatar_pack.py --rebuild-manifest` 可按磁盘现有文件重算清单，
+  不会删除职业头像包；
   **编号一旦发布只能往后追加**（库里存的是编号，重排会让已选过头像的智能体集体换脸，
   `tests/test_frontend_assets.py` 会校验清单与文件一一对应）。「随机生成」只是从清单里抽一个
   编号，不调用生图接口。展示统一用 `components/AgentAvatar.tsx`；**任何界面都不要再把
   `avatar` emoji 当头像渲染**（含 `🤖` 兜底与下拉框前缀），文字列表只显示名字。
+- **空会话中央的形象**：优先用 `public/characters/<编号>/hd-alpha.webp`（透明版全身照，
+  1254px），清单在 `lib/characterPortraits.ts`，由 `scripts/gen_character_cutouts.py`
+  生成 —— 九宫格原图与白底白身角色抠图不可靠，脚本会跳过并让界面回退到头像包小图。
+  职业头像包（081~144）的全身照由 `scripts/gen_profession_characters.py` 批量生成：
+  参考头像 → 3×3 九宫格 → **模型直接出透明底高清照**，再走
+  `character_pipeline.py build-alpha` 整理四件套。白大褂 / 护士服与浅灰摄影棚底太接近，
+  不能走 flood-fill 抠图（会把衣服吃掉），所以职业角色单独走透明底生图这条线。
+  重新生成整套形象后把 `lib/characterPack.ts` 的 `CHARACTER_PACK_REV` +1，否则浏览器
+  缓存不会失效。
 
 ---
 

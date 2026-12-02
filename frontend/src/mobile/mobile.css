@@ -646,6 +646,8 @@ code, pre, .mono { font-family: var(--mono); }
 .agent-avatar-group-grid { display: flex; flex-wrap: wrap; gap: 6px; }
 
 /* 移动端的尺寸微调（共享段之后） */
+.agent-avatar-picker { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.agent-avatar-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .agent-avatar-preview {
   width: 56px; height: 56px;
   background: linear-gradient(135deg, var(--brand-soft), var(--accent-soft));
@@ -655,9 +657,8 @@ code, pre, .mono { font-family: var(--mono); }
 .agent-avatar-emoji-btn { width: 38px; height: 38px; }
 
 /* ---------- 空会话中央的大头像（两端各一份，共享段逐字一致；桌面端在 index.css） ----------
-   智能体的头像放大了站在会话中央：透明背景、四周留白（头像包的图已由
-   scripts/make_avatars_transparent.py 抠成透明）。CSS 只做两件事：
-   头像整体呼吸浮动（活物感）、脚边光晕与阴影（站在页面上的落点感）。 */
+   智能体的形象放大了站在会话中央：透明背景、四周留白（头像包与角色全身照都已抠成透明）。
+   CSS 只做三件事：整体呼吸浮动（活物感）、轮廓投影、脚边光晕与阴影（站在页面上的落点感）。 */
 .mascot-stage {
   position: relative; width: 200px; height: 200px; margin: 0 auto;
   animation: mascot-breathe 3.2s ease-in-out infinite;
@@ -671,6 +672,13 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .mascot-avatar .agent-avatar img {
   width: 100%; height: 100%; object-fit: contain;
+}
+/* 高清全身照：用透明版（hd-alpha.webp），人物直接站在页面背景上。
+   阴影按人物轮廓投，和原来透明头像包的观感一致。 */
+.mascot-avatar .mascot-character {
+  display: block; width: 200px; height: 200px; margin: 0 auto;
+  object-fit: contain;
+  filter: drop-shadow(0 10px 24px rgb(0 0 0 / 28%));
 }
 /* 脚下的椭圆光晕：人物「站在」页面上的落点感（呼吸时跟着同步缩放） */
 .mascot-glow {
@@ -705,6 +713,7 @@ code, pre, .mono { font-family: var(--mono); }
 @media (max-width: 480px) {
   .mascot-stage { width: 168px; height: 168px; }
   .mascot-avatar .agent-avatar { width: 140px; height: 140px; }
+  .mascot-avatar .mascot-character { width: 168px; height: 168px; }
   .mascot-glow { width: 126px; height: 47px; }
   .mascot-shadow { width: 74px; height: 15px; }
 }
@@ -2708,3 +2717,54 @@ code, pre, .mono { font-family: var(--mono); }
   .m-update-arrow.hot { animation: none; }
   .m-update-arrow.hot { color: var(--brand); }
 }
+
+/* ================= 智能体设定页：分区卡片 + 标签图标（两端共用这一份）================= */
+/* 分区底部的保存条：按钮 + 状态提示排成一行，窄屏时自然换行。 */
+.agent-save-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* 一个标签页由若干张「分区卡片」组成：图标 + 标题 + 一句说明 + 内容。
+   卡片化的意义是把「这块在管什么事」写在标题上，读的人不用自己从一堆输入框里猜归属。
+   两端共用这一份类名（桌面端两列栅格、移动端单列），因此样式逐字一致。 */
+.as-section {
+  display: flex; flex-direction: column; gap: 14px;
+  padding: 16px 18px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg-panel);
+}
+/* 强调卡片（记忆 / 环境变量这类「值得单独一屏」的内容）：品牌色的一层薄光。 */
+.as-section-accent {
+  border-color: rgba(217, 79, 208, 0.32);
+  background: linear-gradient(160deg, var(--brand-soft), transparent 48%), var(--bg-panel);
+}
+.as-section-head { display: flex; align-items: flex-start; gap: 10px; }
+.as-section-icon {
+  flex: none; display: grid; place-items: center; width: 30px; height: 30px;
+  border-radius: 9px; background: var(--brand-soft); color: var(--brand);
+}
+.as-section-titles { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.as-section-title { font-size: 13.5px; font-weight: 650; color: var(--text); }
+.as-section-hint { font-size: 11.5px; line-height: 1.6; color: var(--text-dim); }
+.as-section-action { flex: none; display: flex; align-items: center; gap: 8px; }
+.as-section-body { display: flex; flex-direction: column; gap: 14px; }
+/* 卡片里的字段沿用全站的 .form-grid 栅格：桌面端两列，移动端自动塌成一列。 */
+.as-section-body > .form-grid { gap: 14px; }
+
+/* 标签栏里的行内图标：替掉原来那颗小圆点，标签更多时更好扫。 */
+.tab-icon { display: inline-flex; align-items: center; margin-right: 6px; opacity: 0.75; }
+.tab:has(.tab-icon)::before { display: none; }
+.tab.active .tab-icon { opacity: 1; color: var(--brand); }
+/* 标签上「还有没保存的改动」的小圆点：桌面端竖排侧栏与移动端横滑标签条共用这一份。 */
+.tab-dot {
+  flex: none; margin-left: 6px; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--warn); box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.14);
+}
+
+/* ---------- 移动端：智能体设定页微调 ---------- */
+/* 手机上分区卡片的留白收窄一档：屏幕窄，字段本身已经够挤。 */
+.as-section { padding: 13px 14px; gap: 12px; }
+.as-section-icon { width: 28px; height: 28px; }
+/* 标签多的时候横着滑：折行会把内容挤到屏幕外，也不好点。 */
+.tabs-scroll {
+  flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.tabs-scroll::-webkit-scrollbar { display: none; }
+.tabs-scroll .tab { flex: none; }

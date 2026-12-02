@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """把头像拼图裁成一张张单人头像，输出到 `frontend/public/avatars/`。
 
-用法：python3 scripts/gen_avatar_pack.py [拼图 …]
+用法：
+    python3 scripts/gen_avatar_pack.py [拼图 …]   # 重新裁切 SOURCES 的拼图并重建清单
+    python3 scripts/gen_avatar_pack.py --rebuild-manifest  # 只按磁盘现有头像重建清单
 
 源图是若干张多宫格拼图（每格一个角色），文件名与**分类标签**写在 :data:`SOURCES` 里，
 默认从仓库根的 `generated-images/` 读（该目录是用户产物，不进仓库）。裁好的图随前端
 构建一起发布，智能体「随机生成头像」直接从中抽取——秒出、不花钱、断网也能用。
 
-两类角色（画廊按它分组展示，编号连续、互不重叠）：
+角色分组（画廊按它分组展示，编号连续、互不重叠）：
 
-* ``person`` —— 3D 黏土风 Q 版人物半身像；
-* ``cartoon`` —— 3D 黏土风卡通小生物（毛球、幽灵、星星……）。
+* ``person`` / ``cartoon`` —— 由本脚本从 :data:`SOURCES` 裁切；
+* ``medical`` / ``tech`` / ``business`` / ``creative`` —— 职业头像包，由
+  `scripts/gen_profession_pack.py` 生成，编号区间见 :data:`PROFESSION_RANGES`。
+  **本脚本不会删改这些文件**，重建清单时按区间补上分类。
 
 **编号一旦发布就不能改**：数据库里 `agent_profiles.avatar_preset` 存的是编号，
 新增分类只能往后追加，否则已经选过头像的智能体会集体换脸。
@@ -23,6 +27,7 @@
 """
 from __future__ import annotations
 
+import re
 import sys
 from collections import deque
 from pathlib import Path
@@ -48,6 +53,10 @@ SOURCES: tuple[tuple[str, str], ...] = (
 CATEGORIES: dict[str, str] = {
     "person": "人物",
     "cartoon": "卡通",
+    "medical": "医疗",
+    "tech": "科技",
+    "business": "商务",
+    "creative": "创意",
 }
 
 #: 分类 → 裁切锚点。人物是半身像居中；卡通角色脚下有淡投影，底边对齐角色下缘能把投影挤出画面。
@@ -55,6 +64,15 @@ CROP_ANCHOR: dict[str, str] = {
     "person": "center",
     "cartoon": "bottom",
 }
+
+#: 职业头像包：由 ``scripts/gen_profession_pack.py`` 生成（4×4 拼图等分裁切）。
+#: 这里只登记「编号区间 → 分类」，供 ``--rebuild-manifest`` 重建前端清单时使用。
+PROFESSION_RANGES: tuple[tuple[int, int, str], ...] = (
+    (81, 96, "medical"),
+    (97, 112, "tech"),
+    (113, 128, "business"),
+    (129, 144, "creative"),
+)
 
 #: 输出边长（px）。前端最大按 96px 显示，2 倍屏也够用；再大只是白占体积。
 TILE_SIZE = 192
@@ -199,13 +217,75 @@ export type AvatarPreset = (typeof AVATAR_PRESETS)[number]
 """
 
 
+def _preset_index(stem: str) -> int | None:
+    """``pack-007`` → 7；不是编号形状就返回 None。"""
+    match = re.fullmatch(r"pack-(\d{3})", stem)
+    return int(match.group(1)) if match else None
+
+
+def _profession_category(stem: str) -> str | None:
+    """职业头像包按 :data:`PROFESSION_RANGES` 的编号区间定分类。"""
+    index = _preset_index(stem)
+    if index is None:
+        return None
+    for start, end, category in PROFESSION_RANGES:
+        if start <= index <= end:
+            return category
+    return None
+
+
+def _existing_categories() -> dict[str, str]:
+    """从当前清单里读出「编号 → 分类」。
+
+    重建清单时要靠它保住 001~080 的 person / cartoon 区分：磁盘上的图片本身
+    不带分类信息，不能一律当 person。
+    """
+    if not MANIFEST.is_file():
+        return {}
+    text = MANIFEST.read_text(encoding="utf-8")
+    try:
+        part = text.split(
+            "AVATAR_PRESET_CATEGORIES: Record<string, string> = {", 1
+        )[1].split("}", 1)[0]
+    except IndexError:
+        return {}
+    return dict(re.findall(r"^\s{2}'(pack-\d{3})': '(\w+)',$", part, re.MULTILINE))
+
+
+def _disk_categories(out_dir: Path = OUT_DIR) -> dict[str, str]:
+    """按磁盘上真实存在的头像生成完整分类表（职业包按区间、其余沿用当前清单）。"""
+    existing = _existing_categories()
+    categories: dict[str, str] = {}
+    for path in sorted(out_dir.glob(f"pack-*.{OUT_FORMAT}")):
+        category = _profession_category(path.stem) or existing.get(path.stem) or "person"
+        categories[path.stem] = category
+    return categories
+
+
+def _write_manifest(categories: dict[str, str]) -> None:
+    """把「编号 → 分类」落成前端清单（编号排序，清单与图片一一对应）。"""
+    ordered = sorted(categories)
+    ids = [f"  '{stem}'," for stem in ordered]
+    labels = [f"  {key}: '{label}'," for key, label in CATEGORIES.items()]
+    mapping = [f"  '{stem}': '{categories[stem]}'," for stem in ordered]
+    MANIFEST.write_text(
+        MANIFEST_HEADER
+        + "\n".join(ids)
+        + "\n"
+        + MANIFEST_FOOTER
+        + "\n".join(labels)
+        + "\n"
+        + MANIFEST_TAIL
+        + "\n".join(mapping)
+        + "\n"
+        + MANIFEST_END
+    )
+
+
 def build(
     sources: tuple[tuple[str, str], ...] = SOURCES, out_dir: Path = OUT_DIR
 ) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    # 先清掉上一次的产物：换了风格重跑时，多出来的旧图不该继续被随机抽到。
-    for stale in out_dir.glob(f"pack-*.{OUT_FORMAT}"):
-        stale.unlink()
     written: list[Path] = []
     categories: dict[str, str] = {}
     index = 1
@@ -219,35 +299,47 @@ def build(
         anchor = CROP_ANCHOR.get(category, "center")
         for box in _components(image.convert("L")):
             target = out_dir / f"pack-{index:03d}.{OUT_FORMAT}"
+            if _profession_category(target.stem) is not None:
+                raise SystemExit(
+                    f"普通拼图源产出的编号 {target.stem} 与职业头像包区间重叠："
+                    "先调整 PROFESSION_RANGES，别覆盖职业头像"
+                )
             _square_crop(image, box, anchor).save(
                 target, "WEBP", quality=WEBP_QUALITY, method=6
             )
             written.append(target)
             categories[target.stem] = category
             index += 1
-    # 清单与图片必须同步：多一张少一张，随机生成都会撞上 404。
-    ids = [f"  '{path.stem}'," for path in written]
-    labels = [f"  {key}: '{label}'," for key, label in CATEGORIES.items()]
-    mapping = [f"  '{path.stem}': '{categories[path.stem]}'," for path in written]
-    MANIFEST.write_text(
-        MANIFEST_HEADER
-        + "\n".join(ids)
-        + "\n"
-        + MANIFEST_FOOTER
-        + "\n".join(labels)
-        + "\n"
-        + MANIFEST_TAIL
-        + "\n".join(mapping)
-        + "\n"
-        + MANIFEST_END
-    )
+
+    # 清掉上一次的普通产物（换风格重跑时多出来的旧图），但**不碰职业头像包**：
+    # 那批文件由 gen_profession_pack.py 生成，本脚本没有源图可以重建它们。
+    for stale in out_dir.glob(f"pack-*.{OUT_FORMAT}"):
+        if stale.stem in categories or _profession_category(stale.stem) is not None:
+            continue
+        stale.unlink()
+
+    # 把职业包等「其他脚本生成」的头像一起写进清单，避免整包只剩 001~080。
+    for stem, category in _disk_categories(out_dir).items():
+        categories.setdefault(stem, category)
+    _write_manifest(categories)
     return written
 
 
+def rebuild_manifest(out_dir: Path = OUT_DIR) -> dict[str, str]:
+    """只按磁盘现有文件重建清单（不重新裁图）；职业包按编号区间补分类。"""
+    categories = _disk_categories(out_dir)
+    _write_manifest(categories)
+    return categories
+
+
 if __name__ == "__main__":
-    # 命令行可临时覆盖源图（分类沿用 SOURCES 里的，或统一按 person 处理）。
-    overrides = tuple(sys.argv[1:])
-    sources = tuple((path, "person") for path in overrides) if overrides else SOURCES
-    files = build(sources)
-    total = sum(path.stat().st_size for path in files)
-    print(f"已生成 {len(files)} 张头像 → {OUT_DIR}（共 {total / 1024:.0f} KB）")
+    if "--rebuild-manifest" in sys.argv[1:]:
+        rebuilt = rebuild_manifest()
+        print(f"已按磁盘现有文件重建清单：{len(rebuilt)} 个头像")
+    else:
+        # 命令行可临时覆盖源图（分类沿用 SOURCES 里的，或统一按 person 处理）。
+        overrides = tuple(arg for arg in sys.argv[1:] if not arg.startswith("--"))
+        sources = tuple((path, "person") for path in overrides) if overrides else SOURCES
+        files = build(sources)
+        total = sum(path.stat().st_size for path in files)
+        print(f"已生成 {len(files)} 张头像 → {OUT_DIR}（共 {total / 1024:.0f} KB）")

@@ -197,8 +197,14 @@ POST /api/conversations/{id}/messages
 用户提交的 options 经 `coerce_options()` 处理：按声明的 `default` 补值、按类型转换、**未知键透传**
 （保证老版本前端提交的字段不会丢）。
 
+`group` 说明这条配置项**摆在哪一页**（智能体设定页按标签分组）：`None` = 常规字段，跟其他字段
+一起渲染；`"env"` = 这是一条环境变量相关配置（键值对，或 API 密钥 / 网关变量名），界面把它
+单独放进「环境变量」那一页 —— 内核声明
+`ConfigField("env", "环境变量", FieldType.KEYVALUE, advanced=True, group="env")` 即可，
+前端只认这个约定值，不按任何 `agent.id` 特判（守卫见 `tests/test_architecture.py`）。
+
 > 关键约定：**新增可配置项只加 `ConfigField`。** 一旦为了某个智能体去改 `DynamicForm.tsx`，
-> 就违反了"配置声明式"这条线。`DynamicForm` 只应该认识 `FieldType`，不应该认识任何 `agent.id`。
+> 就违反了"配置声明式"这条线。`DynamicForm` 只应该认识 `FieldType` 与 `group`，不应该认识任何 `agent.id`。
 
 ### 4.5 `AgentContext` / `AgentRun`
 
@@ -212,7 +218,7 @@ OAuth 登录态直通」）、
 另有 `skills` / `mcp_servers`（框架按分配注入的技能与 MCP 服务器）与 `home_dir`（框架物化好的
 内核隔离配置目录，技能与 MCP 共用同一个「家」）；`task_card_mcp` 是只读标记，表示本轮是否挂了
 平台内部任务进度卡 server，适配器据此只预允许对应工具、不要放开整个 server；`auxiliary=True`
-表示起标题这类辅助运行，适配器应跳过技能索引、MCP 连接与工具。
+表示平台内部发起的一次性辅助运行，适配器应跳过技能索引、MCP 连接与工具。
 MCP 的 `env` / `headers` 值可能含密钥，**适配器不得写进提示词 / 日志 / 事件**。另有 `context_limit_tokens` / `context_trigger_tokens`
 （平台解析出的原生压缩上限 / 阈值）：适配器据此生成内核自己的压缩配置（Claude Code 环境变量、
 Codex `-c` 覆盖），为空 = 不干预。
@@ -437,9 +443,10 @@ class AcmeHarness(OpenAIHarnessBase):
   `McpAssignPanel` /
   `AuthGate` / `LoginScreen` / `AccountPanel` / `UserAdminPanel` / `TeamAvatarStack` /
   `ConversationExportForm` / `LoginInput` / `TaskProgressCard` / `ModelPicker` /
-  `AddKernelForm` / `KernelNetworkPanel`
-  等纯展示组件，以及 `lib/agentStream` 里的事件归约。共享组件的样式必须两端样式表各写一份
-  （`account-*` / `auth-*` 就是例子）。
+  `AddKernelForm` / `KernelNetworkPanel` / `AgentSettingsSection` / `AgentCreateDialog` /
+  `MemoryField` / `KnowledgeBaseFields` / `CredentialEditor`
+  等纯展示组件，以及 `lib/agentStream` 里的事件归约、`lib/agentDraft` 里的设定草稿。
+  共享组件的样式必须两端样式表各写一份（`account-*` / `auth-*` / `as-*` 就是例子）。
 - 移动端原语沿用既有类名（`btn` / `pill` / `banner` / `field` / `input` / `card` / `grid` /
   `card-section-title`…——定义在 `mobile.css`，因为移动端不加载 `index.css`）；只有移动端专有结构才用
   `m-` 前缀（`m-drawer` / `m-sheet` / `m-item` / `m-thread`…）。

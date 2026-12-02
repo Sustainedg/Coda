@@ -55,7 +55,7 @@
 | [`doubao-cli.md`](cli/doubao-cli.md) | 豆包 CLI：扫码登录、HOME 隔离、设备身份、技能边界、无用量 |
 | [`hermes-agent.md`](cli/hermes-agent.md) | Hermes：stream-json、HERMES_HOME、技能归属清单、上下文边界 |
 | [`custom-cli.md`](cli/custom-cli.md) | 自定义 CLI：零代码声明命令 / 输出格式 / 会话续接，适合私有内核 |
-| [`qwen-code-cli.md`](cli/qwen-code-cli.md) | Qwen Code CLI 接入方案（尚未落地）：QWEN_HOME / HOME 隔离、Auto-Memory、技能与 MCP |
+| [`qwen-code-cli.md`](cli/qwen-code-cli.md) | Qwen Code CLI 接入方案（尚未落地）：HOME / USERPROFILE 隔离、设备码登录、Auto-Memory、技能与 MCP |
 | [`minimax-code-cli-plan.md`](cli/minimax-code-cli-plan.md) | MiniMax Code CLI 接入方案（尚未落地）：mcode、数据目录、技能串味与 MCP 缺口 |
 
 ---
@@ -90,6 +90,7 @@
 | [`openai-harness-mcp-skills-plan.md`](计划任务/openai-harness-mcp-skills-plan.md) | 进程内 OpenAI 兼容内核接入 MCP 与技能：P1–P4 已实现（2026-11-30），文档保留为设计记录 |
 | [`统一内容存储设计方案.md`](计划任务/统一内容存储设计方案.md) | 内容库（按 owner 隔离 + 内容寻址）方案，待产品拍板「项目」边界 |
 | [`统一凭据池与轮询层方案.md`](计划任务/统一凭据池与轮询层方案.md) | 内核级账号池 + 网关级密钥池、选号策略、健康冷却与跨内核接入方案，待开工 |
+| [`自更新多源方案.md`](计划任务/自更新多源方案.md) | 平台自更新多源（GitHub + OpenList 公开分享）：硬编码源、并行竞速、签名清单与隐藏配置，待开工 |
 | [`weixin-ilink-im-plan.md`](计划任务/weixin-ilink-im-plan.md) | 微信个人号 iLink Bot 接入 IM 域：扫码登录、长轮询收发、媒体与会话过期处理，待开工 |
 
 ---

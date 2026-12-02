@@ -63,8 +63,8 @@ AI 自动总结记忆（openclaw 式）留作后续演进——**这两个字段
 「面板说没超、压缩却触发了」或「上限校验放行了低于真实已用的值」这类自相矛盾——
 恰好是本方案要消灭的静默分叉。
 
-**不在覆盖范围（有意不带记忆，写明防误改）**：`runtime/titles.py:333`（自动起标题的
-one-shot，`system_prompt=None`）、`api/agents.py` 连通性测试（`system_prompt=None`）——
+**不在覆盖范围（有意不带记忆，写明防误改）**：`runtime/titles.py`（自动起标题走网关直连，
+根本不构造 `AgentContext`）、`api/agents.py` 连通性测试（`system_prompt=None`）——
 两者都是与「带记忆对话」无关的旁路任务，带记忆反而污染标题/探测。
 
 只改其中一处的后果：**网页有记忆、协作没记忆**，或上下文面板 / 上限校验的 token 数是假的

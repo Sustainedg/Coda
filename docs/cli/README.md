@@ -19,7 +19,7 @@
 | [`doubao-cli.md`](doubao-cli.md) | `doubao-cli` | CLI `doubao` | 扫码登录；HOME 隔离；无 MCP、无用量 |
 | [`hermes-agent.md`](hermes-agent.md) | `hermes-agent` | CLI `hermes` | SOUL.md 人格；技能归属清单；MCP 写 YAML |
 | [`custom-cli.md`](custom-cli.md) | `custom-cli` | 任意 CLI | 零代码声明式逃生舱；无技能 / MCP |
-| [`qwen-code-cli.md`](qwen-code-cli.md) | — | 方案（未落地） | QWEN_HOME / HOME 隔离、Auto-Memory、技能与 MCP |
+| [`qwen-code-cli.md`](qwen-code-cli.md) | — | 方案（未落地） | HOME / USERPROFILE 双键隔离、设备码登录、Auto-Memory、技能与 MCP；`settings.json` 基址语义与写入时机已定稿 |
 | [`minimax-code-cli-plan.md`](minimax-code-cli-plan.md) | — | 方案（未落地） | mcode、数据目录、技能串味与 MCP 缺口 |
 
 ---

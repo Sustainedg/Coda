@@ -27,6 +27,7 @@ export function AgentAvatarPicker({
   onPresetChange,
   avatarFileId,
   onUploaded,
+  allowUpload = true,
 }: {
   /** 已保存的智能体 id；新建流程还没保存时为 null（此时「上传」置灰，提示先保存） */
   agentId: string | null
@@ -37,6 +38,8 @@ export function AgentAvatarPicker({
   avatarFileId?: string | null
   /** 上传 / 删除成功后回传更新后的智能体 */
   onUploaded: (agent: { id: string; avatar_file?: string | null }) => void
+  /** 是否显示「上传头像」（新建弹窗还没有 id，传 false 省得点一个永远灰着的按钮） */
+  allowUpload?: boolean
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null)
   const [busy, setBusy] = useState(false)
@@ -111,15 +114,17 @@ export function AgentAvatarPicker({
           <button type="button" className="btn sm" onClick={generate} title="随机抽一张 3D 黏土风头像（离线可用）">
             <RefreshIcon size={13} /> 随机生成
           </button>
-          <button
-            type="button"
-            className="btn sm"
-            disabled={busy || !agentId}
-            onClick={() => inputRef.current?.click()}
-            title={agentId ? '上传自定义头像（PNG / JPEG / WebP，≤2 MB）' : '先保存智能体，再上传头像'}
-          >
-            上传头像
-          </button>
+          {allowUpload && (
+            <button
+              type="button"
+              className="btn sm"
+              disabled={busy || !agentId}
+              onClick={() => inputRef.current?.click()}
+              title={agentId ? '上传自定义头像（PNG / JPEG / WebP，≤2 MB）' : '先保存智能体，再上传头像'}
+            >
+              上传头像
+            </button>
+          )}
           {hasFile && (
             <button type="button" className="btn sm ghost" disabled={busy} onClick={() => void removeFile()}>
               移除图片
@@ -128,17 +133,19 @@ export function AgentAvatarPicker({
           <button type="button" className="btn sm ghost" onClick={() => setGalleryOpen((open) => !open)}>
             {galleryOpen ? '收起画廊' : '从头像包挑选'}
           </button>
-          <input
-            ref={inputRef}
-            type="file"
-            accept="image/png,image/jpeg,image/webp"
-            hidden
-            onChange={(event) => {
-              const file = event.target.files?.[0]
-              if (file) void upload(file)
-              event.target.value = ''
-            }}
-          />
+          {allowUpload && (
+            <input
+              ref={inputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              hidden
+              onChange={(event) => {
+                const file = event.target.files?.[0]
+                if (file) void upload(file)
+                event.target.value = ''
+              }}
+            />
+          )}
         </div>
       </div>
       {error && <span className="field-help" style={{ color: 'var(--danger)' }}>{error}</span>}

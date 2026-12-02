@@ -3,7 +3,13 @@
 > 状态：**方案已确认，适配器尚未落地**。
 > 调研对象：阿里 Qwen Code CLI（npm 包 `@qwen-code/qwen-code`，可执行文件 `qwen`）。
 > 本文回答三件事：它是什么、平台怎么接、按什么顺序落地。
-> 结论全部来自**本机实装与实跑**（0.28.4，Linux x64，假 OpenAI 服务回环实测），不是文档摘抄。
+> 结论来自**本机实装与实跑**（0.28.4，**Linux x64**，假 OpenAI 服务回环实测），
+> 不是文档摘抄。**「实测」只对 Linux 成立**：Windows 的隔离键不同（见 §2.3），
+> 文中已单独标注。
+>
+> 本文已按框架真实实现校对过一轮（`runtime/skills.py`、`runtime/mcp.py`、
+> `runtime/service.py`、`agents/metering.py`、`test_architecture.py`），
+> 原先「落地时二选一 / 待确认」的几处结论已定稿，见 §3.2 / §3.3 / §3.5。
 
 ---
 
@@ -28,6 +34,11 @@
    本机 `~/.agents/skills` 的技能会漏进来（实测确认）。**解法是把 `HOME` 整个指向隔离目录**：
    `HOME=<隔离家>` 后，配置目录自动变成 `<隔离家>/.qwen`，`<隔离家>/.agents/skills` 也被隔离，
    实测泄漏消失。这是 Qwen 适配器与其它 npm 内核最大的不同。
+   **注意平台差异**：Node 的 `os.homedir()` 在 **Windows 上读 `USERPROFILE`（或
+   `HOMEDRIVE`+`HOMEPATH`），不看 `HOME`**。所以 Windows 桌面版必须同时把
+   `USERPROFILE` 指向隔离目录（与 `doubao_cli.py` 的处理同构），否则 `.agents/skills`
+   照样漏、`oauth_creds.json` 也会和隔离家分家。§2.3 的「实测」全部是 **Linux x64**
+   的结论，不要直接套到 Windows。
 2. **官方登录是标准 OAuth 设备码流程**（`qwen auth` 子命令已被移除，交互式走 TUI 的
    `/auth`）。设备码端点是公开常量（`chat.qwen.ai/api/v1/oauth2/device/code`，PKCE S256），
    助手脚本可以直接实现「发起设备码 → 出二维码 → 轮询 token → 凭据落盘」，
@@ -98,7 +109,8 @@ qwen -p "" -o stream-json --approval-mode yolo
   `.agents` 用 `os.homedir()/.agents/skills`（**只认 HOME**）。实测：只设 `QWEN_HOME`
   时 `~/.agents/skills/leak-test` 照样加载；设 `HOME=<隔离目录>` 后消失。
 - **隔离方案 = 设 `HOME`**（而不是 QWEN_HOME）：配置目录变成 `<HOME>/.qwen`，
-  技能的第二个根也落进隔离目录，`oauth_creds.json` 同样跟随。实测布局：
+  技能的第二个根也落进隔离目录，`oauth_creds.json` 同样跟随。Windows 上还要同时设
+  `USERPROFILE`（见上条）。实测布局：
 
 ```
 <隔离家>/
@@ -142,7 +154,7 @@ qwen -p "" -o stream-json --approval-mode yolo
 
 | 路径 | 机制 | 平台对接方式 |
 | --- | --- | --- |
-| **第三方 / 平台网关（openai）** | `OPENAI_API_KEY` + `OPENAI_BASE_URL` + `OPENAI_MODEL` 三件套**无需 settings 即可推断 auth type**（实测 init 成功）；也可写 `settings.json`：`security.auth.selectedType: "openai"` + `modelProviders.openai[]`（`{id, name, baseUrl, envKey, generationConfig}`）+ `model.name`。baseUrl 是**字面拼接**：给 `http://h/v1` 打 `/v1/chat/completions`，给 `http://h` 打 `/chat/completions`（实测），不自动补 `/v1` | `ctx.gateway_url + "/chat/completions"` 直接可用（平台网关约定形如 `https://host/v1`）；密钥走 `api_key_env = "OPENAI_API_KEY"` 注入进程 env；`--model` 传与 `model.name` / 注入 id 一致的名字 |
+| **第三方 / 平台网关（openai）** | `OPENAI_API_KEY` + `OPENAI_BASE_URL` + `OPENAI_MODEL` 三件套**无需 settings 即可推断 auth type**（实测 init 成功）；也可写 `settings.json`：`security.auth.selectedType: "openai"` + `modelProviders.openai[]`（`{id, name, baseUrl, envKey, generationConfig}`）+ `model.name`。**`baseUrl` 是「基址」不是完整 URL**：内核自己追加 `/chat/completions`。给 `http://h/v1` 它打 `http://h/v1/chat/completions`，给 `http://h` 打 `http://h/chat/completions`（实测），不自动补 `/v1` | `ctx.gateway_url`（平台网关约定形如 `https://host/v1`）**原样**填 `baseUrl`，不要自己拼 `/chat/completions`（那是 CodeBuddy `models.json` 的 `url` 语义，两者别混）。密钥走 `api_key_env = "OPENAI_API_KEY"` 注入进程 env；`--model` 传与 `model.name` / 注入 id 一致的名字 |
 | 官方订阅（qwen-oauth） | OAuth **设备码流程**（PKCE S256）：`POST https://chat.qwen.ai/api/v1/oauth2/device/code`（form：`client_id=f0304373b74a44d2b584a3fb70ca9e56`、`scope=openid profile email model.completion`、`code_challenge`、`code_challenge_method=S256`）→ `verification_uri_complete`；轮询 `POST .../oauth2/token`（form：`grant_type=urn:ietf:params:oauth:grant-type:device_code`、`client_id`、`device_code`、`code_verifier`，pending 时 `status=pending`）。凭据 `{access_token, token_type, refresh_token, resource_url, expiry_date}` 落 `<配置目录>/oauth_creds.json` | `gateway_id=null`：不注入 env，CLI 自己读本机登录态；「登录」按钮由 `login_argv` 指向 `qwen_login.py` 助手（见 §3.6） |
 | 官方 API Key | `QWEN_API_KEY` / `QWEN_BASE_URL` **单独设置不管用**（实测报 "No auth type is selected"）——需要 auth type 才生效。百炼 Coding Plan 另有 `BAILIAN_CODING_PLAN_API_KEY`（中国站 `https://coding.dashscope.aliyuncs.com/v1` / 国际站 `coding-intl...`） | 走智能体的「环境变量」并**同时**配 `OPENAI_MODEL`，或让用户绑平台网关；不播种官方网关 |
 | Anthropic / Gemini 协议网关 | `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL`、`GEMINI_API_KEY` 等（包内 `PREFLIGHT_ENV_KEYS`） | P3 再考虑；第一版只做 openai 协议网关 + 官方 OAuth 两条链路 |
@@ -166,7 +178,7 @@ qwen -p "" -o stream-json --approval-mode yolo
     "openai": [{
       "id": "<ctx.model>",
       "name": "<ctx.model>",
-      "baseUrl": "<ctx.gateway_url>/chat/completions",
+      "baseUrl": "<ctx.gateway_url>",
       "envKey": "OPENAI_API_KEY",
       "generationConfig": {"contextWindowSize": 100000}
     }]
@@ -178,12 +190,16 @@ qwen -p "" -o stream-json --approval-mode yolo
 
 - `envKey: "OPENAI_API_KEY"`：密钥不落盘，通过进程 env 注入（包内 `readSettingsEnv`
   也支持 settings 顶层 `env` 字段，但走进程 env 更干净）。
-- 写入位置：隔离目录的 `.qwen/settings.json`（跟随 HOME）。`Invocation.files` 只写
-  运行目录，所以这份配置必须由框架的 `skill_mount().patch` / `mcp_mount().files`
-  机制物化进隔离家目录（见 §3.5）。
-- baseUrl 拼接规则（实测）：平台网关 `https://host/v1` → 直接拼 `/chat/completions`。
-  若网关地址本身以 `/chat/completions` 结尾，内核**不会**去重（与 CodeBuddy 的
-  normalizeChatCompletionsUrl 不同）——适配器构建时先去尾。
+- **`baseUrl` 填基址**：`ctx.gateway_url` 原样写进去（形如 `https://host/v1`），
+  内核自己追加 `/chat/completions`。**不要**照抄 CodeBuddy 的「补成完整 URL」逻辑，
+  也不要去掉 `/v1` 尾缀——那是 `join_upstream_url` 在记录网关侧做的事，与内核侧无关。
+- 写入位置：隔离目录的 `.qwen/settings.json`（跟随 HOME）。
+- **写入时机必须是 `build_invocation()`，不能放在 `skill_mount().patch`**：
+  `prepare_skill_home` 在 `service.py` 里先于 `_apply_recording_gateway` 执行，
+  patch 落盘时 `ctx.gateway_url` 还是**直连地址**；放到 `build_invocation()` 才能拿到
+  记录网关的代理 URL（CodeBuddy 的 `_sync_models_json` 就是这么做的）。
+  若第一版不接记录网关，则在 capabilities 里**不要声明** `recording_gateway`，
+  文档里也写死「暂不对账」，别留一个看起来能用的假承诺。
 
 ---
 
@@ -200,6 +216,7 @@ QwenCliAgent(AgentDefinition)
   logo          = "/icons/kernels/qwen.webp"      # 真彩色位图，logo_style = "image"
   runtime       = Runtime.CLI
   protocol      = "openai"           # 第一版自定义网关只接 OpenAI 兼容
+  usage_protocol = PROTOCOL_ANTHROPIC  # 内核上报的 usage 是 input/cache 分离形状（见 §3.4）
   api_key_env   = "OPENAI_API_KEY"   # 三件套之一，密钥经框架合并进子进程 env
   base_url_env  = None               # 故意不声明：OPENAI_BASE_URL 属于「官方直连」语义，
                                      # 平台网关走 settings.json 的 modelProviders，不混用
@@ -219,8 +236,11 @@ QwenCliAgent(AgentDefinition)
            "自定义网关走 OpenAI 兼容协议。",
       login_argv=[sys.executable or "python3", str(_LOGIN_HELPER)],
   )
-  capabilities  = Capabilities(streaming, sessions, native_system_prompt,
-                               tools, mcp, permission_modes, working_directory, skills)
+  capabilities  = Capabilities(streaming=True, sessions=True, native_system_prompt=True,
+                               tools=True, mcp=True, permission_modes=True,
+                               working_directory=True, skills=True)
+  #: 第一版**不声明** recording_gateway：settings.json 的写入时机与代理 token 的注入
+  #: 顺序没验证过（见 §3.3），不接记录网关就如实写 False，别让界面以为能对账。
 ```
 
 > `default_gateway=None` 的含义与 CodeBuddy 相同：启动播种跳过，Qwen 出现在
@@ -232,7 +252,7 @@ QwenCliAgent(AgentDefinition)
 | key | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `approval_mode` | SELECT | `yolo` | plan / default / auto-edit / auto / yolo。headless 下没有授权弹窗，默认给能真正干活的档；帮助文案注明风险（与 claude 适配器措辞一致） |
-| `system_prompt_mode` | SELECT | `replace` | replace → `--system-prompt`；append → `--append-system-prompt`。内核原生支持，不需要 Gemini 式的文件注入 |
+| `system_prompt_mode` | SELECT | `append` | replace → `--system-prompt`；append → `--append-system-prompt`。**默认 append**（与 `claude_code.py` / `codebuddy_cli.py` 一致）：replace 会整段冲掉内核自带的工具说明与安全约束，容易让工具调用退化 |
 | `partial_messages` | BOOLEAN | `True` | 控制 `--include-partial-messages` |
 | `allowed_tools` | STRING_LIST | — | → `--allowed-tools`（可重复 / 逗号分隔，内核自己拆） |
 | `extra_args` | STRING_LIST | — | 兜底旗标 |
@@ -249,10 +269,13 @@ if ctx.model: argv += ["-m", ctx.model]
 if ctx.system_prompt:
     argv += ["--system-prompt" if replace else "--append-system-prompt", ctx.system_prompt]
 if ctx.session_id: argv += ["--resume", ctx.session_id]
+# 任务进度卡：只预允许这一个工具，不放开整个 MCP server（与 Claude/CodeBuddy 同构）
+if ctx.task_card_mcp and TASK_CARD_MCP_TOOL not in allowed_tools:
+    allowed_tools.append(TASK_CARD_MCP_TOOL)
 if allowed_tools: argv += ["--allowed-tools", *as_list(...)]
 # MCP 严格仅分配：分配到的服务器物化成文件 + 白名单收窄
 if ctx.mcp_servers:
-    argv += ["--mcp-config", str(Path(ctx.home_dir) / ".." / "mcp.json"),   # 见 3.5
+    argv += ["--mcp-config", str(Path(ctx.home_dir) / "mcp.json"),   # 见 3.5
              "--allowed-mcp-server-names", *[s.slug for s in ctx.mcp_servers]]
 argv += extra_args
 
@@ -262,27 +285,35 @@ env.setdefault("CI", "1")
 if ctx.home_dir:
     env["HOME"] = ctx.home_dir              # 隔离键：Qwen 的技能第二根与凭据都认 HOME
     env.pop("QWEN_HOME", None)              # 不设 QWEN_HOME，让配置目录 = HOME/.qwen
+    if sys.platform == "win32":
+        # Node 的 os.homedir() 在 Windows 上认 USERPROFILE，不认 HOME（与豆包 CLI 同构）。
+        # 不补这一行，~/.agents/skills 与 oauth_creds.json 都会跑到真实家目录。
+        env["USERPROFILE"] = ctx.home_dir
+    self._sync_settings_json(Path(ctx.home_dir), ctx)   # 见 3.3：此时 gateway_url 才是最终值
 return Invocation(argv=argv, env=env, cwd=ctx.workspace_dir, stdin=ctx.prompt)
 ```
 
 要点：
 
 - **`HOME` 是隔离键**（QWEN_HOME 不够，见 §2.3）；`effective_env` 之后覆盖。
-- 隔离目录里没有本机 `oauth_creds.json`：**不 carry**。官方登录态要进隔离目录，
-  由登录助手显式写入「平台统一的登录家」（见 §3.6），多对话共用一份；
-  这与 CodeBuddy「session 跟 HOME 走」的实际行为一致。
+  **Windows 上必须同时设 `USERPROFILE`**，否则隔离形同虚设。
+- `settings.json` 在 **`build_invocation()` 里**写，不放在 `skill_mount().patch`：
+  `prepare_skill_home` 先于记录网关绑定执行，patch 时拿到的还是直连地址（见 §3.3）。
+- **登录态用 carry**：`skill_mount().carry` 把宿主机的 `~/.qwen/oauth_creds.json`
+  复制到 `<家>/.qwen/oauth_creds.json`（与 CodeBuddy 携带凭据同构）。登录助手只写
+  宿主机真实位置一处（见 §3.6）；`materialize()` 的 carry 每轮都执行，所以重新登录
+  后下一轮即生效。
 - `-p ""` 的 deprecated 警告会打到 stderr，解析器照常忽略非 JSON 行。
 - `--mcp-config` 接受文件路径；`--allowed-mcp-server-names` 是数组旗标，逐个传。
 
-### 3.3 网关路由：patch 隔离目录的 settings.json
+### 3.3 网关路由：在 build_invocation 里写 settings.json
 
 `ctx.gateway_url`（OpenAI 协议约定形如 `https://host/v1`）+ `ctx.api_key` 时，
-适配器在 `skill_mount().patch` / `mcp_mount()` 里准备一份 `settings.json` 内容
-（物化机制见 §3.5）：
+适配器在 `build_invocation()` 里把 `settings.json` 写进 `<家>/.qwen/`：
 
 - `security.auth.selectedType = "openai"`；
-- `modelProviders.openai[0]`：`id`/`name` = `ctx.model`，`baseUrl` = 网关地址
-  先去掉 `/chat/completions` 尾缀再拼回去，`envKey = "OPENAI_API_KEY"`；
+- `modelProviders.openai[0]`：`id`/`name` = `ctx.model`，`baseUrl` = `ctx.gateway_url`
+  **原样**（基址，内核自己追加 `/chat/completions`），`envKey = "OPENAI_API_KEY"`；
 - `model.name = ctx.model`；
 - `skills.disabledLevels = ["bundled", "project"]`（严格仅分配的一部分）。
 
@@ -294,14 +325,21 @@ return Invocation(argv=argv, env=env, cwd=ctx.workspace_dir, stdin=ctx.prompt)
 
 照抄 `claude_code.py` 的 `_dispatch`（`system/init` → session、`stream_event` → 增量、
 `assistant` → 补发全文 + tool_call、`user` → tool_result、`result` → usage + is_error），
-额外处理两个差异：
+额外处理三个差异：
 
 1. `stream_event` 里混有 `goal_state`、`message_start` / `message_stop` 等非
    `content_block_*` 事件：只处理 `content_block_delta`（`text_delta` /
    `thinking_delta`；`input_json_delta` 属于工具参数，由 `assistant` 补发，忽略），
-   其余丢弃。
+   其余丢弃。**但 `message_start` / `message_delta` 不要丢**：它们是 `context.usage`
+   （单次请求输入 token）的来源，见下面第 3 点。
 2. `result.usage` 字段名与 Claude 一致（`input_tokens` / `output_tokens` /
-   `cache_read_input_tokens` / `total_tokens`），照常透传。
+   `cache_read_input_tokens` / `total_tokens`），照常透传；声明
+   `usage_protocol = PROTOCOL_ANTHROPIC`，让账本按「输入与缓存分离」归一化。
+3. **`context.usage` 要发**：`message_start.message.usage` 与 `message_delta.usage`
+   里取单次请求的输入侧 token（`input + cache_read + cache_creation`），照
+   `claude_code._from_stream_event` 的写法用 `context_tokens(..., protocol=PROTOCOL_ANTHROPIC)`
+   取值，非 0 才 `yield context_usage(tokens)`。`result.usage` 是整轮累计，**不能**
+   当窗口占用。`goal_state` / `message_stop` 等其余帧丢弃。
 
 ### 3.5 技能与 MCP
 
@@ -318,7 +356,8 @@ def skill_mount(self, ctx):
     return SkillMount(
         home_name="qwen-home",            # 物化目录 = <对话技能主目录>/qwen-home
         skills_subdir=".qwen/skills",     # 分配到的技能 → <家>/.qwen/skills
-        patch={"settings.json": {...}},   # 见 3.3：写入 <家>/.qwen/settings.json
+        # 注意：settings.json **不放这里**（见 3.3，要在 build_invocation 里写，
+        # 才拿得到记录网关的最终地址）。
         notes=[...],                      # 工作目录 .qwen/skills 已被 disabledLevels 挡住的说明
     )
 ```
@@ -330,10 +369,12 @@ def skill_mount(self, ctx):
 - `SkillMount.skills_subdir = ".qwen/skills"`（技能落 `<家>/.qwen/skills`）；
 - `McpMount.files = {"mcp.json": to_json_config(ctx.mcp_servers)}` 写在家根
   （`build_invocation` 里以 `<家>/mcp.json` 传给 `--mcp-config`）；
-- `patch={"settings.json": ...}` —— 需要确认框架的 patch 目标是
-  `<家>/<文件名>` 还是 `<家>/.qwen/settings.json`：**落地时二选一**，
-  若框架只支持家根下的文件名，就把 patch 键写成 `".qwen/settings.json"`
-  （与 `skills_subdir` 同理；`runtime/skills.py` 的物化逻辑支持子目录路径）。
+- **`patch` 的键是相对隔离家的路径**：`runtime/skills.py:_patch_json` 实际执行
+  `home / dest_rel`（805 / 862 行），所以写 `patch={"settings.json": ...}` 会落到
+  `<家>/settings.json`，**内核读不到**；必须写 `patch={".qwen/settings.json": ...}`。
+  本方案不走 patch 写 settings（时机不对，见 §3.3），但若将来确实要用 patch，
+  这个键名别写错。另外 `_patch_json` 只做**一层**键合并，`security.auth` 这类嵌套
+  对象是整块替换，不是深合并。
 - `skill_invocation`：工具名是 `skill`（**小写**）：
 
 ```python
@@ -345,8 +386,16 @@ def skill_invocation(self, tool_name, tool_input):
 
 - `discover_mcp_servers()`：读 `<配置目录>/settings.json` 的 `mcpServers`
   （尊重 QWEN_HOME / HOME，尽力而为）→ `parse_json_servers`。
-- 架构守卫：`KERNEL_SKILL_MARKERS` 需要加 `".qwen/skills"` 与 `"QWEN_HOME"`；
-  `BUILTIN_IDS` 加 `"qwen-cli"`。
+- 架构守卫（`backend/tests/test_architecture.py`）：
+  - `BUILTIN_IDS` 加 `"qwen-cli"`；
+  - `KERNEL_SKILL_MARKERS` 加 `".qwen/skills"` 与 `"QWEN_HOME"`；
+  - `KERNEL_MCP_MARKERS` 里已有 `"--allowed-mcp-server-names"` 与 `"mcpServers"`，
+    所以这些字符串**只能出现在适配器里**，别在 `runtime/` / `api/` 新增。
+  - `test_mcp_capable_adapters_declare_a_mount` / `test_skill_capable_adapters_declare_a_mount`
+    会强制「声明了能力就必须实现 mount」。
+- `skill_roots()` 里的 `.skillhub` 只是沿用 Claude/CodeBuddy 的**遗留编目根**：
+  平台的技能市场实际托管在 `<数据目录>/skill-libraries/`（见 `agents/skills.py`
+  的 `SkillRoot` docstring），别在文档或注释里把它说成「市场安装目录」。
 
 ### 3.6 设备码登录助手（`qwen_login.py`）
 
@@ -362,16 +411,14 @@ def skill_invocation(self, tool_name, tool_input):
 
 **登录家与隔离目录的关系**：凭据落在 `getGlobalQwenDir()/oauth_creds.json`，
 而隔离运行时 `HOME=<隔离家>`，所以内核读的是 `<隔离家>/.qwen/oauth_creds.json`。
-登录助手需要把凭据同时写两处：
-
-1. 宿主机真实位置（`~/.qwen/oauth_creds.json`）——让本机裸跑内核也能用；
-2. 每个隔离家目录的 `.qwen/oauth_creds.json`——但隔离家按对话建、运行前才存在，
-   助手写不到「未来的家」。
+登录助手**只写宿主机真实位置**（`~/.qwen/oauth_creds.json`，0600）：
+隔离家按对话建、运行前才存在，助手写不到「未来的家」。
 
 所以采用 **carry**：`skill_mount().carry = [(登录家凭据, ".qwen/oauth_creds.json")]`
-——框架物化隔离家时把宿主机凭据复制进去，官方链路一进隔离目录就是已登录状态。
-助手只写宿主机真实位置这一处。登录前需要配置 `QWEN_HOME` 吗？不需要：
-助手直接对宿主机 `~/.qwen` 操作，`auth_status()` 也读同一处（尊重 QWEN_HOME）。
+——框架物化隔离家时把宿主机凭据复制进去（`materialize()` 每轮都执行 carry，
+不走技能快速路径），官方链路一进隔离目录就是已登录状态，重新登录后下一轮即生效。
+登录前不需要配置 `QWEN_HOME`：助手直接对宿主机 `~/.qwen` 操作，
+`auth_status()` 也读同一处（尊重 QWEN_HOME）。
 
 > **设备码端点在沙箱内无法实测**（本机无外网），上面的请求参数是从包内实现
 > 抄录的；落地 P0 时先用 curl 过一遍真实端点，确认响应字段
@@ -384,9 +431,11 @@ def skill_invocation(self, tool_name, tool_input):
   `model.name` → `model`；`modelProviders.openai[0].baseUrl` + `envKey` 对应的
   进程 env → `gateway_url` / `api_key`。**不回填**官方 OAuth 的链路（那是本机登录态，
   不是网关）。
-- `auth_status()`：只做配置层判断，不联网：
-  1. 进程 env 或智能体凭据里有 `OPENAI_API_KEY` → `logged_in=None`（已配置密钥，
-     平台不校验有效性）；
+- `auth_status()`：只做配置层判断，不联网。**注意签名是 `auth_status(self)`，没有
+  `ctx` 参数**（`base.py:491`），所以它看不到「智能体凭据」——凭据是运行时按智能体
+  解密进子进程 env 的。判断顺序：
+  1. 进程 env（或本机 `settings.json` 的 `env`）里有 `OPENAI_API_KEY` →
+     `logged_in=None`（已配置密钥，平台不校验有效性）；
   2. `<配置目录>/oauth_creds.json` 有 `access_token` / `refresh_token` → `True`，
      detail 带上 `expiry_date` 是否过期提示；
   3. 都没有 → `False`，detail 给出「点登录按钮完成设备码授权 / 绑 OpenAI 兼容网关 /
@@ -412,7 +461,10 @@ Qwen 是单账号模型（`oauth_creds.json` 一份），平台侧「账号槽�
 | `backend/tests/test_qwen_login.py` | 登录助手：PKCE、二维码、假服务主链路 |
 | `backend/requirements.txt` | 不动（`segno` 已在 CodeBuddy 登录时引入，复用） |
 | `frontend/public/icons/kernels/qwen.webp` | **新增**真彩色 Logo（`logo_style = "image"`），来源登记进 `SOURCES.md` |
+| `frontend/src/lib/kernelLogos.ts` | **重跑** `python3 scripts/gen_kernel_logos.py` 生成；不重跑 `test_frontend_assets.py` 会断言 Logo 未进内嵌清单而变红 |
 | `README.md` 「都能接什么」表 | 加一行 `qwen-cli` |
+| `docs/cli/README.md` | §1 表格改为已接入、§2.1/§2.2 能力表加 Qwen 行、§11 撤掉「Qwen 未落地」 |
+| `docs/README.md` | 索引行去掉「尚未落地」 |
 | `docs/cli/qwen-code-cli.md` | 本方案（调研依据） |
 
 不需要改的：事件协议、runner / skills / mcp 物化层、Docker 镜像（Node 24.22.3 满足
@@ -424,10 +476,11 @@ Qwen 是单账号模型（`oauth_creds.json` 一份），平台侧「账号槽�
 ## 5. 风险与已知限制
 
 1. **技能第二根认 HOME 不认 QWEN_HOME**：只设 `QWEN_HOME` 隔离不住 `~/.agents/skills`。
-   方案用 `HOME` 整体隔离解决；副作用是子进程看到的家目录变了——git / npm 缓存等
-   会落到隔离家（`.gitconfig` 不在就不会有），隔离家在数据目录卷内，可接受。
-   需要留意 runner 其它子进程若共享 env，不要把 HOME 泄漏出去（`Invocation.env`
-   是逐次运行的，天然隔离）。
+   方案用 `HOME` 整体隔离解决；**Windows 上还要同时设 `USERPROFILE`**（Node 的
+   `os.homedir()` 只认它），否则桌面版隔离失效。副作用是子进程看到的家目录变了——
+   git / npm 缓存等会落到隔离家（`.gitconfig` 不在就不会有），隔离家在数据目录卷内，
+   可接受。需要留意 runner 其它子进程若共享 env，不要把 HOME 泄漏出去
+   （`Invocation.env` 是逐次运行的，天然隔离）。
 2. **没有 `--strict-mcp-config`**：MCP 隔离靠 `--allowed-mcp-server-names` 白名单。
    用户级 / 项目级配置里的其它服务器不会进 `init.mcp_servers`（实测），但
    `--disable-mcp-server` 旗标无效（实测），文档里写清楚别用错。
@@ -446,10 +499,20 @@ Qwen 是单账号模型（`oauth_creds.json` 一份），平台侧「账号槽�
 8. **官方 OAuth 的模型清单窄**：包内 `QWEN_OAUTH_MODELS` 目前只有 `coder-model`
    （Qwen 3.7 Max）；订阅型 `qwen3.8-max`。默认模型按 `coder-model` 声明，
    用户可在智能体里改。
-9. **登录态跟着隔离家走**：`oauth_creds.json` 在 `<家>/.qwen/` 下，由 carry 从宿主机
-   复制进来；宿主机重新登录后，**存量对话**的隔离家不会自动更新（框架每次运行重建
-   物化目录，carry 会拿到新凭据——以实测为准）。
-10. **包体积与冷启动**：163MB 解压、首次启动要加载大量 chunk，进程冷启动比
+9. **登录态跟着隔离家走（已解决）**：`oauth_creds.json` 在 `<家>/.qwen/` 下，由
+   `skill_mount().carry` 从宿主机复制。`materialize()` 的 carry **每轮都执行**
+   （不走技能快速路径，见 `runtime/skills.py` 的注释），所以宿主机重新登录后，
+   存量对话的下一轮就会拿到新凭据——不需要额外处理。
+10. **第一版不接记录网关（用量对账）**：`settings.json` 里写的是 `ctx.gateway_url`，
+    而记录网关的代理地址在 `prepare_skill_home` **之后**才替换进 `ctx`
+    （`service.py` 的 `_apply_recording_gateway`）。本方案把 settings 写入放在
+    `build_invocation()`，**理论上**能吃到代理地址，但代理 token 是否被内核当作
+    `OPENAI_API_KEY` 正常使用尚未实测。所以 capabilities 里**不声明**
+    `recording_gateway`，界面不会承诺对账；等实测通过再打开。
+11. **Windows 桌面版额外注意**：Node 的 `os.homedir()` 认 `USERPROFILE`；
+    若后续接入需要真实数据目录的子系统（登录态软链等），参考 `doubao_cli.py`
+    的 `_link_windows_data` / `LOCALAPPDATA` 处理，别只改 HOME。
+12. **包体积与冷启动**：163MB 解压、首次启动要加载大量 chunk，进程冷启动比
     Gemini CLI 慢；`qwen serve` / `qwen daemon` 提供长驻模式（P3 可选，类似 codex
     app-server 的 `stdin_hold` 思路，另需要 HTTP + SSE 客户端，成本高，先不做）。
 
@@ -458,9 +521,12 @@ Qwen 是单账号模型（`oauth_creds.json` 一份），平台侧「账号槽�
 ## 6. 落地顺序
 
 **P0 — 跑通官方链路（2 个文件 + 测试）**
-适配器骨架（invocation / parse_line / HOME 隔离 / env）、Logo、README 表格、
-`test_adapters.py` 用真实 stream-json 样本的解析用例 + `test_architecture.py` 注册表用例。
+适配器骨架（invocation / parse_line / HOME + USERPROFILE 隔离 / env）、Logo（含重跑
+`scripts/gen_kernel_logos.py`）、README 表格、`test_adapters.py` 用真实 stream-json
+样本的解析用例 + `test_architecture.py` 注册表用例。
 设备码登录助手（`qwen_login.py`）：真实端点 curl 验证 → PKCE → 二维码 → 轮询落盘。
+**验证项**：`--resume` 下人格是否随 `--system-prompt` / `--append-system-prompt` 更新
+（Qwen 若像 Claude 一样缓存系统提示词，需要对应开关，否则续接会话改人格不生效）。
 验收：**不碰终端**，在「内核管理」点「登录」完成设备码授权后，平台新建 Qwen 智能体
 → 对话、流式、工具调用、多轮续接全部可用；「内核管理」页能安装 / 更新 / 卸载并显示登录状态。
 
@@ -471,8 +537,9 @@ Qwen 是单账号模型（`oauth_creds.json` 一份），平台侧「账号槽�
 MCP 分配 → `--allowed-mcp-server-names` 下本机配置不漏进 `init.mcp_servers`。
 
 **P2 — 自定义网关（settings.json 路由）**
-`build_invocation` / `skill_mount` 写 `settings.json`（modelProviders + model.name +
-auth type）+ 协议校验报错 + `system_defaults()` 读本机配置。
+在 `build_invocation()` 里写 `settings.json`（modelProviders + model.name + auth type）
++ 协议校验报错 + `system_defaults()` 读本机配置。**先用假 OpenAI 服务回环抓一次真实
+请求路径**，确认 `baseUrl` 是基址语义（内核自己追加 `/chat/completions`），再把规则写死。
 验收：绑一个 OpenAI 兼容网关（如 OpenRouter）→ `--model` 选中注入的 id →
 对话走网关密钥，`result.usage` 正常回报，**且没有任何请求打到阿里云端点**
 （用网关侧日志确认 `-m` 没有跑偏）。
@@ -490,8 +557,8 @@ auth type）+ 协议校验报错 + `system_defaults()` 读本机配置。
 
 | 层 | 设计 / 现状 |
 | --- | --- |
-| 平台核心记忆 / 用户偏好 | **按 Claude Code 同构**：`persona.compose_system_prompt` 拼进 `ctx.system_prompt`，再按 `system_prompt_mode` 走 `--system-prompt`（默认 replace）或 `--append-system-prompt` |
-| 系统提示词快照 | Qwen 是否也有 `--system-prompt-snapshot` 需要落地时实测；若没有，`--resume` 时人格是否更新要验证 |
+| 平台核心记忆 / 用户偏好 | **按 Claude Code 同构**：`persona.compose_system_prompt` 拼进 `ctx.system_prompt`，再按 `system_prompt_mode` 走 `--system-prompt`（默认 **append**）或 `--append-system-prompt` |
+| 系统提示词快照 | Qwen 是否也有 `--system-prompt-snapshot` 需要落地时实测；若没有，`--resume` 时人格是否更新要验证（见 §6 P0 验证项） |
 | 内核原生 Auto-Memory | **存在**：Qwen 会自动建 `<配置目录>/memories/` 并向 system prompt 注入记忆目录说明。平台不接管其内容；因为 `HOME` 按对话隔离，原生记忆默认**不跨对话** |
 | `output-language.md` | 内核自动生成，平台不改 |
 | 规则文件 | `PROJECT_SUMMARY.md` 等项目文件由内核自行处理；适配器不写入用户项目 |
@@ -502,20 +569,26 @@ auth type）+ 协议校验报错 + `system_defaults()` 读本机配置。
 
 ### 7.2 上下文与压缩
 
-- 协议与 Claude Code 同构，落地时应解析：
-  - `stream_event` → `message_start` / `message_delta` 的 usage → `context.usage`；
+- 协议与 Claude Code 同构，**P0 就要发**：
+  - `stream_event` → `message_start` / `message_delta` 的 usage → `context.usage`
+    （取单次请求输入侧 token，`input + cache_read + cache_creation`；实现照抄
+    `claude_code._from_stream_event`）；
   - `system/compact_boundary`（若 Qwen 有）→ `context.compacted`；
   - `autocompact_state`（若 Qwen 有）→ `context.window`。
-- 没有证据表明 Qwen 有独立的窗口上报或原生压缩开关；**落地时以真实帧流为准**，
-  没有就不发事件，不要伪造。
+- 前一条是**必做**：wire 协议里已经有 `message_start` / `message_delta`，编码规范
+  §6.1 第 6 条与 §10 自检清单要求「有真实帧就发事件」，不能留成 TODO。
+  后两条没有证据，**落地时以真实帧流为准**，没有就不发，不要伪造。
 - 平台压缩照常工作：达到阈值折叠早期消息、清 `session_id`，下一轮注入摘要。
 - `result.usage` 是整轮累计，不能当窗口占用。
 
 ### 7.3 技能与 MCP 的隔离要点
 
-- 技能：`HOME=<隔离家>` 才能同时隔离 `.qwen/skills` 与 `~/.agents/skills`；
+- 技能：`HOME=<隔离家>`（**Windows 再加 `USERPROFILE`**）才能同时隔离
+  `.qwen/skills` 与 `~/.agents/skills`；
   `settings.json` 的 `skills.disabledLevels=["bundled","project"]` 关掉自带与项目技能；
   分配到的技能物化到 `<家>/.qwen/skills`；工具名是**小写** `skill`。
 - MCP：`--mcp-config <家>/mcp.json --allowed-mcp-server-names <分配名...>`；
   **没有 `--strict-mcp-config`**，`--disable-mcp-server` 实测无效，不要用。
+- 任务进度卡：`ctx.task_card_mcp` 为真时把 `TASK_CARD_MCP_TOOL` 追加进
+  `--allowed-tools`，不要放开整个 MCP server（与 Claude/CodeBuddy 同构）。
 - 工作目录 `.qwen/skills` 已被 `disabledLevels` 挡住；工作区其它来源仍要在落地时逐一验证。

@@ -1278,12 +1278,12 @@ code, pre, .mono { font-family: var(--mono); }
   border: 1px solid var(--border-strong);
 }
 .agent-avatar-preview img { width: 100%; height: 100%; object-fit: cover; }
-.agent-avatar-actions { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+/* 按钮横排（原来竖排，三个按钮叠起来比头像还高，把「身份」这张卡撑得空荡荡的）。 */
+.agent-avatar-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 
 /* ---------- 空会话中央的大头像（两端各一份，共享段逐字一致；移动端在 mobile.css 收小） ----------
-   智能体的头像放大了站在会话中央：透明背景、四周留白（头像包的图已由
-   scripts/make_avatars_transparent.py 抠成透明）。CSS 只做两件事：
-   头像整体呼吸浮动（活物感）、脚边光晕与阴影（站在页面上的落点感）。 */
+   智能体的形象放大了站在会话中央：透明背景、四周留白（头像包与角色全身照都已抠成透明）。
+   CSS 只做三件事：整体呼吸浮动（活物感）、轮廓投影、脚边光晕与阴影（站在页面上的落点感）。 */
 .mascot-stage {
   position: relative; width: 200px; height: 200px; margin: 0 auto;
   animation: mascot-breathe 3.2s ease-in-out infinite;
@@ -1297,6 +1297,13 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .mascot-avatar .agent-avatar img {
   width: 100%; height: 100%; object-fit: contain;
+}
+/* 高清全身照：用透明版（hd-alpha.webp），人物直接站在页面背景上。
+   阴影按人物轮廓投，和原来透明头像包的观感一致。 */
+.mascot-avatar .mascot-character {
+  display: block; width: 200px; height: 200px; margin: 0 auto;
+  object-fit: contain;
+  filter: drop-shadow(0 10px 24px rgb(0 0 0 / 28%));
 }
 /* 脚下的椭圆光晕：人物「站在」页面上的落点感（呼吸时跟着同步缩放） */
 .mascot-glow {
@@ -3296,7 +3303,8 @@ code, pre, .mono { font-family: var(--mono); }
 .task-progress-state { margin-left: auto; flex: none; font-size: 11px; color: var(--text-muted); }
 
 /* ---------- 桌面端：任务进度卡片稍大一号，带抬起阴影 ---------- */
-.task-progress-card { padding: 12px 14px; gap: 10px; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.12); }
+/* 宽度按内容收缩，不再横贯整条输入框；任务项过长时最多撑满可用宽度。 */
+.task-progress-card { padding: 12px 14px; gap: 10px; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.12); align-self: flex-start; width: fit-content; max-width: 100%; }
 .task-progress-head { gap: 8px; }
 .task-progress-icon { font-size: 14px; }
 .task-progress-title { font-size: 13.5px; }
@@ -3321,3 +3329,103 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .audit-table th { color: var(--text-dim); font-weight: 600; }
 .audit-table tbody tr:hover { background: var(--bg-hover); }
+
+/* ================= 智能体设定页：分区卡片 + 标签图标（两端共用这一份）================= */
+/* 分区底部的保存条：按钮 + 状态提示排成一行，窄屏时自然换行。 */
+.agent-save-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* 一个标签页由若干张「分区卡片」组成：图标 + 标题 + 一句说明 + 内容。
+   卡片化的意义是把「这块在管什么事」写在标题上，读的人不用自己从一堆输入框里猜归属。
+   两端共用这一份类名（桌面端两列栅格、移动端单列），因此样式逐字一致。 */
+.as-section {
+  display: flex; flex-direction: column; gap: 14px;
+  padding: 16px 18px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--bg-panel);
+}
+/* 强调卡片（记忆 / 环境变量这类「值得单独一屏」的内容）：品牌色的一层薄光。 */
+.as-section-accent {
+  border-color: rgba(217, 79, 208, 0.32);
+  background: linear-gradient(160deg, var(--brand-soft), transparent 48%), var(--bg-panel);
+}
+.as-section-head { display: flex; align-items: flex-start; gap: 10px; }
+.as-section-icon {
+  flex: none; display: grid; place-items: center; width: 30px; height: 30px;
+  border-radius: 9px; background: var(--brand-soft); color: var(--brand);
+}
+.as-section-titles { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.as-section-title { font-size: 13.5px; font-weight: 650; color: var(--text); }
+.as-section-hint { font-size: 11.5px; line-height: 1.6; color: var(--text-dim); }
+.as-section-action { flex: none; display: flex; align-items: center; gap: 8px; }
+.as-section-body { display: flex; flex-direction: column; gap: 14px; }
+/* 卡片里的字段沿用全站的 .form-grid 栅格：桌面端两列，移动端自动塌成一列。 */
+.as-section-body > .form-grid { gap: 14px; }
+
+/* 标签栏里的行内图标：替掉原来那颗小圆点，标签更多时更好扫。 */
+.tab-icon { display: inline-flex; align-items: center; margin-right: 6px; opacity: 0.75; }
+.tab:has(.tab-icon)::before { display: none; }
+.tab.active .tab-icon { opacity: 1; color: var(--brand); }
+/* 标签上「还有没保存的改动」的小圆点：桌面端竖排侧栏与移动端横滑标签条共用这一份。 */
+.tab-dot {
+  flex: none; margin-left: 6px; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--warn); box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.14);
+}
+
+/* ---------- 桌面端：智能体设定页微调 ---------- */
+/* 页头做成一张「身份卡」：头像 + 名字 + 事实胶囊。页头不再放简介，
+   于是标签栏从横向挪到左侧竖排，页头这一行就能把内核 / 网关 / 模型 / 记忆 /
+   技能 / MCP / 凭据一起列出来 —— 打开页面先知道「这是什么」，再往下改。 */
+.agent-setup-head { align-items: center; padding-bottom: 16px; border-bottom: 1px solid var(--border); }
+.agent-setup-id { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.agent-setup-name { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.agent-setup-meta { display: flex; flex-wrap: wrap; gap: 6px; }
+.agent-meta {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 2px 9px; border-radius: 999px; font-size: 11px;
+  background: var(--bg-input); border: 1px solid var(--border); color: var(--text-muted);
+}
+.agent-meta b { font-weight: 600; color: var(--text-dim); }
+
+/* 左栏竖排标签 + 右栏内容：整页只剩这两列，内容自己滚动，侧栏跟着留在原位。
+   标签分「配置 / 集成 / 数据」三段，8 个入口竖着摆，比横排一行更好扫。 */
+.agent-setup-layout {
+  flex: 1; min-height: 0;
+  display: grid; grid-template-columns: 208px minmax(0, 1fr);
+}
+.agent-setup-nav {
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 14px 12px 24px; border-right: 1px solid var(--border);
+  overflow-y: auto;
+}
+.agent-nav-title {
+  margin: 12px 0 2px; padding: 0 10px;
+  font-size: 10.5px; font-weight: 650; letter-spacing: 0.1em; color: var(--text-dim);
+}
+.agent-nav-title:first-child { margin-top: 0; }
+.agent-nav-item {
+  position: relative; display: flex; align-items: center; gap: 9px;
+  width: 100%; padding: 8px 10px 8px 12px; border-radius: var(--radius-sm);
+  border: 1px solid transparent; background: none;
+  color: var(--text-muted); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.agent-nav-item:hover { background: var(--bg-hover); color: var(--text); }
+.agent-nav-item:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.agent-nav-item .tab-icon { margin: 0; width: 16px; justify-content: center; opacity: 0.8; }
+.agent-nav-item.active {
+  background: var(--brand-soft); border-color: rgba(217, 79, 208, 0.28);
+  color: var(--text); font-weight: 600;
+}
+.agent-nav-item.active .tab-icon { color: var(--brand); opacity: 1; }
+/* 选中项左边那道竖线：竖排里也得一眼看出「现在在哪一页」。 */
+.agent-nav-item::before {
+  content: ''; position: absolute; left: 0; top: 50%;
+  width: 3px; height: 0; border-radius: 0 3px 3px 0;
+  background: var(--brand); transform: translateY(-50%); transition: height 0.18s;
+}
+.agent-nav-item.active::before { height: 18px; box-shadow: 0 0 8px var(--brand-glow); }
+/* 未保存的小圆点（见共用段 `.tab-dot`）：竖排里推到行尾，贴着右侧对齐。 */
+.agent-nav-item .tab-dot { margin-left: auto; }
+.agent-setup-main { min-height: 0; }
+/* 窗口窄一点时侧栏收成窄版，内容区仍是主角。 */
+@media (max-width: 1000px) {
+  .agent-setup-layout { grid-template-columns: 176px minmax(0, 1fr); }
+}

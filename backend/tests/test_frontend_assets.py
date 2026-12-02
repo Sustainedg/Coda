@@ -1,4 +1,4 @@
-"""前端静态资源的守卫测试：应用图标 / 内核 Logo / 头像包。
+"""前端静态资源的守卫测试：应用图标 / 内核 Logo / 头像包 / 角色全身照。
 
 内核 Logo（`frontend/public/icons/kernels/*`）的约定：图形是手工/厂商产物（不生成），
 但**必须由适配器声明**（`AgentDefinition.logo`，`logo_style` 决定遮罩还是原色），
@@ -301,6 +301,44 @@ def test_avatar_pack_manifest_matches_files():
     assert set(categories) == set(manifest_ids), "分类映射漏了编号（画廊会少显示头像）"
     assert set(categories.values()) <= set(labels), "分类映射里出现了没登记的分组标签"
     assert "person" in labels and "cartoon" in labels, "人物与卡通两个分组必须都在"
+
+
+CHARACTER_DIR = FRONTEND / "public" / "characters"
+CHARACTER_MANIFEST = FRONTEND / "src" / "lib" / "characterPortraits.ts"
+
+
+@needs_frontend
+def test_character_portrait_manifest_matches_cutouts():
+    """角色全身照：清单与透明版文件必须一一对应，且空会话中央优先用它。
+
+    清单由 `scripts/gen_character_cutouts.py` 生成 —— 九宫格原图与白底白身角色会被
+    跳过（抠图不可靠），界面据此回退到头像包小图。清单多一条会让页面请求不存在的
+    `hd-alpha.webp`，少一条则高清形象白生成，所以两边只允许来自同一次运行。
+    """
+    assert CHARACTER_MANIFEST.is_file(), (
+        "缺少 frontend/src/lib/characterPortraits.ts（跑 scripts/gen_character_cutouts.py）"
+    )
+    text = CHARACTER_MANIFEST.read_text(encoding="utf-8")
+    manifest_ids = re.findall(r"'(pack-\d{3})'", text)
+    file_ids = sorted(path.parent.name for path in CHARACTER_DIR.glob("*/hd-alpha.webp"))
+    assert manifest_ids == file_ids, (
+        "角色全身照清单与 public/characters/*/hd-alpha.webp 不一致，请重跑生成脚本"
+    )
+
+    # 空会话中央必须优先走高清全身照，加载失败才回退头像包小图。
+    stage = (FRONTEND / "src" / "components" / "MascotStage.tsx").read_text(encoding="utf-8")
+    assert "hasCharacterPortrait" in stage and "characterPortraitUrl" in stage, (
+        "MascotStage 没有接入角色高清全身照"
+    )
+    # 共享段两端各写一份，必须逐字一致（移动端不加载 index.css）。
+    blocks = []
+    for css in (FRONTEND / "src" / "index.css", MOBILE_SRC / "mobile.css"):
+        text = css.read_text(encoding="utf-8")
+        assert ".mascot-character" in text, f"{css.name} 缺少空会话高清形象的样式"
+        start = text.index(".mascot-avatar .mascot-character {")
+        end = text.index("}", start) + 1
+        blocks.append(text[start:end])
+    assert blocks[0] == blocks[1], "空会话高清形象的共享样式两端不一致（逐字一致）"
 
 
 @needs_frontend

@@ -211,7 +211,7 @@ mtime 签名捕捉，下一轮自动重建拿到新内容——两道保险咬�
 name / description / when_to_use / location，总长 8 KiB，超长先压描述）。模型需要正文时调用
 `read_skill`（`harness_skills.py`）按需读取 `SKILL.md` 或附属文件；路径必须相对、解析后仍在
 技能目录内（拒绝绝对路径、`..` 与符号链接逃逸），只读、不写。辅助运行（`ctx.auxiliary=True`，
-例如起标题）不注入索引、不提供工具。
+平台内部一次性调用）不注入索引、不提供工具。
 
 ---
 

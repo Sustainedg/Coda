@@ -167,7 +167,7 @@ for step in range(max_steps + 1):
 - 每个技能只给 `name` / `description` / `when_to_use` / `location`；
 - 总长上限 **8 KiB**；超长先压缩描述，再截断并显式标注；
 - 只收录物化后确实存在的技能；
-- 辅助运行（起标题等 `auxiliary=True`）**不注入索引、不提供工具**。
+- 辅助运行（平台内部一次性调用，`auxiliary=True`）**不注入索引、不提供工具**。
 
 ### 5.2 读取
 

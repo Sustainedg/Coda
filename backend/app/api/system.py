@@ -15,14 +15,13 @@ from typing import Annotated
 from .. import VERSION_HISTORY, __version__
 from ..agents import all_agents
 from ..db import SessionLocal
-from ..models import AgentProfile, Conversation, PlatformSetting, User
+from ..models import AgentProfile, Conversation, Gateway, PlatformSetting, User
 from ..persona import compose_system_prompt
 from ..runtime import availability as availability_service
 from ..runtime import context as context_service
 from ..runtime import memory_settings as memory_service
 from ..runtime import registry
 from ..runtime import titles
-from ..runtime.service import pick_default_profile
 from ..settings import get_settings
 from ..transport.sse import sse_stream
 from .auth import current_user, owner_id_for, require_admin, require_owned_strict
@@ -87,10 +86,10 @@ async def set_proxy(
 
 
 class TitleSettings(BaseModel):
-    """自动起标题：是否开启、用哪个智能体、哪个模型（都留空 = 跟随「默认智能体」的默认模型）。"""
+    """自动起标题：是否开启、用哪个网关、哪个模型（都留空 = 默认网关 + 它的默认模型）。"""
 
     enabled: bool = True
-    agent_profile_id: str | None = None
+    gateway_id: str | None = None
     model: str | None = None
 
 
@@ -103,25 +102,36 @@ async def _title_settings_view(session, user: User | None = None) -> dict:
     settings = await titles.read_settings(session)
     diagnostics = await titles.read_diagnostics(session)
     owner_id = None if user is None or user.role == "admin" else user.id
+    default_gateway, default_model = await titles.resolve_default(session, owner_id)
     chosen = None
-    if settings.agent_profile_id:
-        candidate = await session.get(AgentProfile, settings.agent_profile_id)
+    if settings.gateway_id:
+        candidate = await session.get(Gateway, settings.gateway_id)
         if (
             candidate is not None
             and candidate.deleted_at is None
-            and (owner_id is None or candidate.owner_id == owner_id)
+            and candidate.enabled
+            and await titles.gateway_visible(session, candidate, owner_id)
         ):
             chosen = candidate
-    fallback = await pick_default_profile(session, owner_id)
-    effective = chosen or fallback
+    effective = chosen or default_gateway
+    if effective is None:
+        effective_model = None
+    elif settings.model:
+        effective_model = settings.model
+    elif effective is default_gateway and default_model:
+        effective_model = default_model
+    else:
+        effective_model = titles.first_model(effective)
     return {
         "enabled": settings.enabled,
-        "agent_profile_id": settings.agent_profile_id,
+        "gateway_id": settings.gateway_id,
         "model": settings.model,
-        "default_agent_id": fallback.id if fallback else None,
-        "default_agent_name": fallback.name if fallback else None,
-        "effective_agent_id": effective.id if effective else None,
-        "effective_agent_name": effective.name if effective else None,
+        "default_gateway_id": default_gateway.id if default_gateway else None,
+        "default_gateway_name": default_gateway.name if default_gateway else None,
+        "default_model": default_model,
+        "effective_gateway_id": effective.id if effective else None,
+        "effective_gateway_name": effective.name if effective else None,
+        "effective_model": effective_model,
         "last_error": diagnostics.last_error,
         "last_error_at": diagnostics.last_error_at,
     }
@@ -141,14 +151,16 @@ async def set_title_settings(
     payload: TitleSettings,
     admin: Annotated[User, Depends(require_admin)] = None,
 ) -> dict:
-    """保存标题设置（平台级设置，仅管理员）。指定智能体必须存在且未删除；留空 = 跟随默认。"""
-    agent_id = (payload.agent_profile_id or "").strip() or None
+    """保存标题设置（平台级设置，仅管理员）。指定网关必须存在、未删除且启用；留空 = 默认。"""
+    gateway_id = (payload.gateway_id or "").strip() or None
     async with SessionLocal() as session:
-        if agent_id is not None:
-            profile = await session.get(AgentProfile, agent_id)
-            if profile is None or profile.deleted_at is not None:
-                raise HTTPException(status_code=422, detail="指定的智能体不存在")
-        await titles.write_settings(session, payload.enabled, agent_id, payload.model)
+        if gateway_id is not None:
+            gateway = await session.get(Gateway, gateway_id)
+            if gateway is None or gateway.deleted_at is not None:
+                raise HTTPException(status_code=422, detail="指定的网关不存在")
+            if not gateway.enabled:
+                raise HTTPException(status_code=422, detail="指定的网关已停用")
+        await titles.write_settings(session, payload.enabled, gateway_id, payload.model)
         return await _title_settings_view(session, admin)
 
 

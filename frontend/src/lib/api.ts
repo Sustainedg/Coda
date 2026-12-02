@@ -265,9 +265,9 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ proxy_url: proxyUrl }),
     }),
-  /** 「设置 → 对话标题」：自动生成对话标题用哪个智能体 / 模型。 */
+  /** 「设置 → 对话标题」：自动生成对话标题用哪个网关 / 模型。 */
   getTitleSettings: () => request<TitleSettings>('/api/system/title'),
-  setTitleSettings: (body: { enabled: boolean; agent_profile_id?: string | null; model?: string | null }) =>
+  setTitleSettings: (body: { enabled: boolean; gateway_id?: string | null; model?: string | null }) =>
     request<TitleSettings>('/api/system/title', { method: 'PUT', body: JSON.stringify(body) }),
   agentTypes: () => request<{ items: AgentType[] }>('/api/agent-types').then((r) => r.items),
   /** 「获取模型」：向内核询问当前账号可用的模型清单（只探测，不落库）。 */

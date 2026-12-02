@@ -314,6 +314,22 @@ async def _settle_builtin(
     return changed, len(issued)
 
 
+def _builtin_script_note(preset: BuiltinServer) -> str | None:
+    """内置脚本缺失时给界面的提示；正常返回 ``None``。
+
+    内置 MCP 的 ``command`` / ``args`` 由平台维护，脚本必须随安装包落在
+    ``<版本目录>/scripts/mcp``。桌面端曾经漏打这一层：界面显示「可用」，真正
+    spawn 时才因 ``ENOENT`` 失败。把缺失写进 ``note``，用户至少能一眼看到
+    「是安装包不完整」，而不是在对话里猜 MCP 为什么不干活。
+    """
+    if preset.script.is_file():
+        return None
+    return (
+        f"内置脚本缺失：{preset.script}；当前安装包不完整，"
+        "请升级或重装桌面端（安装包需包含 scripts/mcp）"
+    )
+
+
 async def ensure_builtin_servers(session: AsyncSession, owner_id: str | None) -> int:
     """确保某个用户名下有全部内置 MCP 服务器；返回本次新建的条数。
 
@@ -361,6 +377,12 @@ async def ensure_builtin_servers(session: AsyncSession, owner_id: str | None) ->
             session, preset, owner_id, row, token_cache
         )
         changed = changed or row_changed
+        # 脚本缺失不是用户配置问题，不能静默：写进 note，详情页直接展示。
+        note = _builtin_script_note(preset)
+        if (row.note or None) != note:
+            row.note = note
+            row.updated_at = datetime.now(timezone.utc)
+            changed = True
 
     if created or changed:
         await session.commit()
@@ -484,6 +506,9 @@ async def builtin_param_warnings(
         preset = builtin_by_key(row.builtin_key)
         if preset is None:
             continue
+        script_note = _builtin_script_note(preset)
+        if script_note:
+            warnings.append(f"内置 MCP「{row.name}」{script_note}")
         missing = preset.missing_required(_decrypt_pairs(row.env_encrypted))
         if missing:
             warnings.append(

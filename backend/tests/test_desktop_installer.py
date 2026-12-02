@@ -11,6 +11,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent.parent
 NSH = REPO / "desktop" / "build" / "installer-branding.nsh"
 PATHS = REPO / "desktop" / "src" / "main" / "paths.ts"
+BUILDER = REPO / "desktop" / "electron-builder.yml"
+MCP_SCRIPTS = REPO / "scripts" / "mcp"
 
 
 def test_installer_has_a_data_directory_page() -> None:
@@ -33,6 +35,25 @@ def test_installer_does_not_overwrite_existing_data_dir() -> None:
     text = NSH.read_text(encoding="utf-8")
     for marker in ("--updated", "${Silent}", "IfFileExists"):
         assert marker in text, f"安装器缺少跳过条件：{marker}"
+
+
+def test_desktop_packages_builtin_mcp_scripts() -> None:
+    """桌面安装包必须带 scripts/mcp，否则内置 MCP 全部起不来。
+
+    ``builtin_mcp.py`` 用 ``<版本目录根>/scripts/mcp/<server>.py`` 推导脚本路径；
+    桌面端首启只把 ``resources/app-backend`` 原样物化到 ``userData/releases/<版本>``。
+    打包清单漏掉这一层时，界面仍显示「可用」，真正 spawn 才报 ENOENT —— 0.1.9 的
+    图片生成 / 系统管理 / 任务进度卡就是这样集体失联的。
+    """
+    text = BUILDER.read_text(encoding="utf-8")
+    assert "from: ../scripts/mcp" in text, "electron-builder 未打包内置 MCP 脚本"
+    assert "to: app-backend/scripts/mcp" in text, "内置 MCP 脚本落地路径不对"
+    for name in (
+        "image_mcp_server.py",
+        "coda_admin_mcp_server.py",
+        "task_card_mcp_server.py",
+    ):
+        assert (MCP_SCRIPTS / name).is_file(), f"内置 MCP 脚本不存在：{name}"
 
 
 def test_shell_reads_installer_utf16_settings() -> None:

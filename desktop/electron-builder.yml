@@ -38,6 +38,14 @@ extraResources:
       - "!pytest.ini"
   - from: ../frontend/dist
     to: app-backend/frontend/dist
+  # 内置 MCP 脚本：builtin_mcp.py 按「<版本目录根>/scripts/mcp」推导脚本路径。
+  # 只拷 backend/ 不带 scripts/ 的话，图片生成 / 系统管理 / 任务进度卡三个 stdio
+  # 服务器在桌面端都会因脚本不存在而起不来（界面显示可用、调用时 ENOENT）。
+  - from: ../scripts/mcp
+    to: app-backend/scripts/mcp
+    filter:
+      - "**/*.py"
+      - "!**/__pycache__/**"
   # embedded Python：构建时由 scripts/fetch-python.mjs 下载 python-build-standalone
   # 按架构分目录（${arch}），mac 双架构在一次构建里各取各的解释器
   - from: build/python-runtime/${arch}

@@ -11,6 +11,18 @@ import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '..', '..');
 const dist = path.join(root, 'frontend', 'dist');
+const mcpScripts = path.join(root, 'scripts', 'mcp');
+
+// 内置 MCP 脚本必须随后端源码包一起分发：builtin_mcp.py 的 _ROOT 指向版本目录，
+// 脚本落在 <版本目录>/scripts/mcp。少拷这一层，桌面端的内置 MCP 会全部起不来。
+if (!fs.existsSync(mcpScripts)) {
+  throw new Error(`缺少内置 MCP 脚本目录：${mcpScripts}`);
+}
+for (const name of ['image_mcp_server.py', 'coda_admin_mcp_server.py', 'task_card_mcp_server.py']) {
+  if (!fs.existsSync(path.join(mcpScripts, name))) {
+    throw new Error(`内置 MCP 脚本缺失：${path.join(mcpScripts, name)}`);
+  }
+}
 
 if (!fs.existsSync(dist)) {
   console.log('→ frontend/dist 不存在，先构建前端');

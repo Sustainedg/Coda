@@ -1,11 +1,42 @@
 from __future__ import annotations
 
-__version__ = "V0.1.9"
+__version__ = "V0.1.10"
 
 #: 版本记录（最新在前）。版本号只在公开发版时递增，日常提交不动版本号。
 #: 版本号采用「V主.次.修订」三段式：V0.1 是首个公开版本，后续修订顺延。
 #: 此前的 V0.01–V0.43 为内部迭代编号，不再逐条单列。
 VERSION_HISTORY: tuple[dict[str, object], ...] = (
+    {
+        "version": "V0.1.10",
+        "date": "2026-12-02",
+        "title": "桌面端内置 MCP 修复 · scripts/mcp 随包分发",
+        "highlights": (
+            "【修复】桌面端安装包漏打内置 MCP 脚本：V0.1.9 的安装包只带了 backend/ 与 "
+            "frontend/dist/，没有 scripts/mcp/。内置 MCP 的脚本路径按 "
+            "「<版本目录>/scripts/mcp/<server>.py」推导，于是图片生成、系统管理、任务进度卡"
+            "三个 stdio 服务器在桌面端全部启动失败（ENOENT）——界面仍显示「可用」，"
+            "真正调用时工具却不出现。现于 electron-builder 的 extraResources 增加 "
+            "`../scripts/mcp → app-backend/scripts/mcp` 映射，首启物化到 "
+            "userData/releases/<版本>/scripts/mcp 后路径自然命中；脚本均为标准库实现，"
+            "嵌入式 Python 可直接运行",
+            "【修复】内置 MCP 脚本缺失不再静默：启动播种时把「内置脚本缺失，请升级或重装"
+            "桌面端」写进服务器 note，MCP 详情页直接展示；运行前的参数提示也追加同一条"
+            "警告，避免用户在对话里猜「MCP 为什么不干活」。不把 available 置 False —— "
+            "该字段的语义是「扫描来源已消失」，误用会显示成来源丢失",
+            "【优化】桌面打包守卫：新增测试断言 electron-builder.yml 必须包含 "
+            "`../scripts/mcp → app-backend/scripts/mcp` 映射，并校验图片生成 / 系统管理 / "
+            "任务进度卡三个脚本真实存在；prepare-backend.mjs 在本地构建前也会检查该目录，"
+            "缺文件直接失败而不是产出坏包",
+            "【说明】安装路径与数据目录都不影响 MCP 脚本地址：安装路径只决定模板所在的 "
+            "resources/app-backend，首启后代码物化到 userData/releases/<版本>/，与安装路径"
+            "脱钩；数据目录只改 CODA_DATA_DIR（SQLite / workspaces / secret.key），"
+            "releases/、python/、node/ 仍在 userData。MCP 的真实工作目录是对话 workspace，"
+            "产物会跟随自定义数据目录",
+            "【其他】桌面端与网页 / 后端同版本 0.1.10。V0.1.9 同版本重发不会重新物化"
+            "（bootstrap 只看三个标志文件，版本目录已完整就跳过拷贝），因此修复版必须递增"
+            "版本号；0.1.9 用户升级到 0.1.10 后内置 MCP 自动恢复，无需手动补脚本",
+        ),
+    },
     {
         "version": "V0.1.9",
         "date": "2026-12-02",

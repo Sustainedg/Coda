@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -598,6 +599,17 @@ async def test_builtin_mcp_servers_are_seeded_editable_and_parameterized(
     image_item = next(item for item in items if item["builtin_key"] == "image-gen")
     assert image_item["env_preview"]["IMAGE_GEN_GATEWAY"] is None
     assert image_item["builtin_params"][0]["required"] is True
+
+
+def test_builtin_script_note_reports_missing_file(tmp_path: Path) -> None:
+    """内置脚本缺失时要明确说「安装包不完整」，而不是让调用方猜 MCP 为什么不干活。"""
+    from app import builtin_mcp
+
+    assert mcp_service._builtin_script_note(builtin_mcp.IMAGE_GEN) is None
+    missing = replace(builtin_mcp.IMAGE_GEN, script=tmp_path / "image_mcp_server.py")
+    note = mcp_service._builtin_script_note(missing)
+    assert note and "内置脚本缺失" in note
+    assert "scripts/mcp" in note
 
 
 async def test_internal_task_card_builtin_is_visible_but_not_assignable(

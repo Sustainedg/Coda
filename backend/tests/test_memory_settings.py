@@ -462,6 +462,119 @@ def test_notes_path_layout_and_default_root(monkeypatch: pytest.MonkeyPatch, tmp
 
     monkeypatch.setattr(ms, "bm_home", lambda: tmp_path / "home")
     assert ms.default_notes_root() == tmp_path / "home" / "memory" / "notes"
+    assert ms.default_state_root() == tmp_path / "home" / ".basic-memory"
+
+
+def test_bm_config_dir_prefers_platform_state_root_setting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """平台设置里的本体目录优先于环境变量与 bm HOME（面板改完立刻生效）。"""
+    monkeypatch.setattr(ms, "read_state_root_sync", lambda: str(tmp_path / "state"))
+    monkeypatch.setenv("BASIC_MEMORY_CONFIG_DIR", "/explicit/dir")
+    monkeypatch.setenv("HOME", "/root")
+    assert ms.bm_config_dir() == tmp_path / "state"
+
+
+def test_bm_config_dir_falls_back_to_explicit_env_then_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """没有平台设置时：显式 BASIC_MEMORY_CONFIG_DIR 优先，其次 bm HOME。"""
+    monkeypatch.setattr(ms, "read_state_root_sync", lambda: None)
+    monkeypatch.setenv("BASIC_MEMORY_CONFIG_DIR", "/explicit/dir")
+    assert ms.bm_config_dir() == Path("/explicit/dir")
+    monkeypatch.delenv("BASIC_MEMORY_CONFIG_DIR")
+    monkeypatch.setattr(ms, "bm_home", lambda: tmp_path)
+    assert ms.bm_config_dir() == tmp_path / ".basic-memory"
+
+
+def test_validate_state_root_rejects_overlap_with_notes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """本体目录不能与笔记根目录 / 已有项目重叠（互为兄弟文件夹的约定）。"""
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    monkeypatch.setattr(ms, "_effective_notes_root_sync", lambda: notes)
+    monkeypatch.setattr(ms, "_config_projects", lambda: {"main": str(tmp_path / "main")})
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: tmp_path / "old-state")
+
+    for bad in (notes, notes / "inner", tmp_path / "main"):
+        with pytest.raises(ms.MemorySettingsError, match="重叠"):
+            ms.validate_state_root(Path(bad))
+    # 兄弟文件夹合法：校验通过并返回绝对路径。
+    ok = ms.validate_state_root(tmp_path / "state")
+    assert ok == (tmp_path / "state").resolve()
+
+
+def test_validate_state_root_rejects_relative_path():
+    with pytest.raises(ms.MemorySettingsError, match="绝对路径"):
+        ms.validate_state_root(Path("relative/state"))
+
+
+def test_validate_state_root_rejects_unwritable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """目标目录写不进去时给出可操作的中文错误。"""
+    monkeypatch.setattr(ms, "_effective_notes_root_sync", lambda: Path("/tmp/notes"))
+    monkeypatch.setattr(ms, "_config_projects", lambda: {})
+
+    def fake_mkdir(*args, **kwargs):
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(ms.Path, "mkdir", fake_mkdir)
+    with pytest.raises(ms.MemorySettingsError, match="不可写"):
+        ms.validate_state_root(tmp_path / "state")
+
+
+@pytest.mark.asyncio
+async def test_set_state_root_migrates_files_and_updates_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """设置本体目录：旧目录的 config.json / memory.db 迁到新目录，设置落库。"""
+    old = tmp_path / "old" / ".basic-memory"
+    old.mkdir(parents=True)
+    (old / "config.json").write_text(
+        json.dumps({"projects": {"main": {"path": "/notes/main"}}}), encoding="utf-8"
+    )
+    (old / "memory.db").write_bytes(b"sqlite-bytes")
+    (old / "fastembed_cache").mkdir()
+    (old / "fastembed_cache" / "model.bin").write_bytes(b"model")
+    new = tmp_path / "new" / "state"
+
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: old)
+    monkeypatch.setattr(ms, "validate_state_root", lambda p: new)
+    monkeypatch.setattr(ms, "default_state_root", lambda: old)
+
+    stored: dict[str, str | None] = {}
+
+    async def fake_store(key: str, value: str | None) -> None:
+        stored[key] = value
+
+    monkeypatch.setattr(ms, "_store_setting", fake_store)
+
+    async def fake_shutdown() -> None:
+        return None
+
+    import app.runtime.memory_http as memory_http_module
+
+    monkeypatch.setattr(memory_http_module, "shutdown", fake_shutdown)
+
+    async def fake_view() -> dict:
+        return {"state_root": str(new)}
+
+    monkeypatch.setattr(ms, "storage_view", fake_view)
+    monkeypatch.setattr(ms, "invalidate_config_cache", lambda: None)
+
+    result = await ms.set_state_root(str(new))
+
+    assert result == {"state_root": str(new)}
+    assert stored == {"memory_state_root": str(new)}
+    # 文件已复制到新目录（copy 语义，原目录保留）
+    assert (new / "config.json").read_text(encoding="utf-8")
+    assert (new / "memory.db").read_bytes() == b"sqlite-bytes"
+    assert (new / "fastembed_cache" / "model.bin").read_bytes() == b"model"
+    # 原目录保留不动
+    assert (old / "config.json").exists()
+    assert (old / "memory.db").exists()
 
 
 def test_validate_notes_root_rejects_overlap_with_state(
@@ -504,6 +617,186 @@ async def test_ensure_project_uses_configured_notes_root(
     assert path == root / "agents" / "agent-8cafe430"
     data = json.loads((config_dir / "config.json").read_text(encoding="utf-8"))
     assert data["projects"]["agent-8cafe430"]["path"] == str(path)
+
+
+# --- 笔记根目录迁移：文件搬移 + 记录同步 + 回滚 ------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_set_notes_root_migrates_projects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """改笔记根目录：已有项目按布局搬移，bm project move 同步两层记录。"""
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "kb" / "notes"
+    for name, rel in (("main", "main"), ("agent-shared", "shared-lib")):
+        proj = old_root / rel
+        proj.mkdir(parents=True)
+        (proj / "note.md").write_text(f"# {name}", encoding="utf-8")
+    config_dir = _write_config(
+        tmp_path,
+        {
+            "main": {"path": str(old_root / "main")},
+            "agent-shared": {"path": str(old_root / "shared-lib")},
+        },
+    )
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: config_dir)
+    monkeypatch.setattr(ms, "find_bm", lambda: "/fake/bm")
+
+    moves: list[tuple[str, str]] = []
+
+    async def fake_run(args, *, timeout=ms._TIMEOUT_SECONDS):
+        if args[:2] == ["project", "move"]:
+            moves.append((args[2], args[3]))
+
+    async def fake_shutdown() -> None:
+        return None
+
+    import app.runtime.memory_http as memory_http_module
+
+    monkeypatch.setattr(memory_http_module, "shutdown", fake_shutdown)
+    monkeypatch.setattr(ms, "_run", fake_run)
+    monkeypatch.setattr(ms, "_store_setting", _noop_store(monkeypatch))
+    monkeypatch.setattr(ms, "validate_notes_root", lambda p: new_root)
+    monkeypatch.setattr(ms, "storage_view", _stub_view(new_root))
+
+    await ms.set_notes_root(str(new_root))
+
+    # 文件按布局落位：main → projects/main（普通项目），agent-shared → shared/
+    assert (new_root / "projects" / "main" / "note.md").read_text() == "# main"
+    assert (new_root / "shared" / "note.md").read_text() == "# agent-shared"
+    # 旧位置已空（move 语义）
+    assert not (old_root / "main").exists()
+    assert not (old_root / "shared-lib").exists()
+    # 每个项目都跑了一次 bm project move，新路径按布局解析
+    assert sorted(moves) == [
+        ("agent-shared", str(new_root / "shared")),
+        ("main", str(new_root / "projects" / "main")),
+    ]
+
+
+def _noop_store(monkeypatch: pytest.MonkeyPatch):
+    """桩掉平台设置写入（避免依赖 SessionLocal 的事件循环环境）。"""
+
+    async def store(key: str, value: str | None) -> None:
+        return None
+
+    return store
+
+
+def _stub_view(root: Path):
+    async def view() -> dict:
+        return {"notes_root": str(root)}
+
+    return view
+
+
+@pytest.mark.asyncio
+async def test_set_notes_root_rolls_back_on_move_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """第二个项目搬移失败：已搬的文件与记录全部回滚，回到没动过的状态。"""
+    old_root = tmp_path / "old"
+    proj_a = old_root / "main"
+    proj_b = old_root / "shared-lib"
+    for proj in (proj_a, proj_b):
+        proj.mkdir(parents=True)
+        (proj / "note.md").write_text("x", encoding="utf-8")
+    config_dir = _write_config(
+        tmp_path,
+        {
+            "main": {"path": str(proj_a)},
+            "agent-shared": {"path": str(proj_b)},
+        },
+    )
+    new_root = tmp_path / "kb" / "notes"
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: config_dir)
+    monkeypatch.setattr(ms, "find_bm", lambda: "/fake/bm")
+
+    calls = 0
+
+    async def flaky_run(args, *, timeout=ms._TIMEOUT_SECONDS):
+        nonlocal calls
+        if args[:2] == ["project", "move"]:
+            calls += 1
+            if calls > 1:  # 第一个项目成功，第二个失败
+                raise ms.MemorySettingsError("bm project move 失败：模拟错误")
+
+    async def fake_shutdown() -> None:
+        return None
+
+    import app.runtime.memory_http as memory_http_module
+
+    monkeypatch.setattr(memory_http_module, "shutdown", fake_shutdown)
+    monkeypatch.setattr(ms, "_run", flaky_run)
+    monkeypatch.setattr(ms, "validate_notes_root", lambda p: new_root)
+    monkeypatch.setattr(ms, "_store_setting", _noop_store(monkeypatch))
+
+    with pytest.raises(ms.MemorySettingsError):
+        await ms.set_notes_root(str(new_root))
+
+    # 回滚完成：文件回到旧位置、内容完好，记录也是旧路径
+    assert (proj_a / "note.md").exists(), "第一个项目应当被搬回原位"
+    assert (proj_b / "note.md").exists()
+    data = json.loads((config_dir / "config.json").read_text(encoding="utf-8"))
+    assert data["projects"]["main"]["path"] == str(proj_a)
+    assert data["projects"]["agent-shared"]["path"] == str(proj_b)
+    # 新目录里不该留下半成品
+    assert not (new_root / "projects" / "main").exists()
+
+
+@pytest.mark.asyncio
+async def test_set_notes_root_rejects_crossing_projects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """两个项目的新旧路径交叉（A 要搬到 B 的旧位置上）：直接拒绝，不动文件。"""
+    # main 现在在「将来 shared/ 的位置」，agent-shared 在别处 —— 搬迁顺序上冲突
+    old_root = tmp_path / "old"
+    proj_main = old_root / "shared"  # main 占着 shared 这个名字的位置
+    proj_shared = old_root / "shared-lib"
+    for proj in (proj_main, proj_shared):
+        proj.mkdir(parents=True)
+    config_dir = _write_config(
+        tmp_path,
+        {
+            "main": {"path": str(proj_main)},
+            "agent-shared": {"path": str(proj_shared)},
+        },
+    )
+    new_root = old_root  # 新根 = 旧根：agent-shared 要搬进 shared/，撞上 main 的旧位
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: config_dir)
+    monkeypatch.setattr(ms, "find_bm", lambda: "/fake/bm")
+    monkeypatch.setattr(ms, "validate_notes_root", lambda p: new_root)
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("交叉冲突应当在预检阶段拒绝，不该动任何文件")
+
+    monkeypatch.setattr(ms, "_run", boom)
+
+    with pytest.raises(ms.MemorySettingsError, match="交叉"):
+        await ms.set_notes_root(str(new_root))
+    # 文件原地未动
+    assert proj_main.is_dir() and proj_shared.is_dir()
+
+
+@pytest.mark.asyncio
+async def test_set_notes_root_without_projects_is_noop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """没有任何项目（新部署 / CI）：不跑 bm、不搬文件，直接落设置。"""
+    config_dir = _write_config(tmp_path, {})
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: config_dir)
+    new_root = tmp_path / "kb" / "notes"
+
+    async def boom(*args, **kwargs):
+        raise AssertionError("没有项目时不应起 bm 子进程")
+
+    monkeypatch.setattr(ms, "_run", boom)
+    monkeypatch.setattr(ms, "validate_notes_root", lambda p: new_root)
+    monkeypatch.setattr(ms, "_store_setting", _noop_store(monkeypatch))
+    monkeypatch.setattr(ms, "storage_view", _stub_view(new_root))
+
+    await ms.set_notes_root(str(new_root))  # 不应抛错
 
 
 # --- 一键安装 ---------------------------------------------------------------------

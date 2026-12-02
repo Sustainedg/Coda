@@ -21,6 +21,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -34,6 +35,20 @@ from ..settings import get_settings
 from . import kernel_network
 
 logger = logging.getLogger(__name__)
+
+#: 平台设置键：知识库笔记根目录（只影响新建项目；已有项目保持原位）。
+NOTES_ROOT_SETTING = "memory_notes_root"
+
+#: 平台设置键：知识库本体目录（config.json / memory.db / 模型缓存所在处）。
+#: 设置后所有 bm 子进程改用新目录；保存时把存量文件整体迁移过去。
+STATE_ROOT_SETTING = "memory_state_root"
+
+#: 平台设置同步缓存的 TTL（秒）：写入立刻失效，外部改动最多延迟这么久。
+_SETTINGS_CACHE_TTL_SECONDS = 30.0
+
+#: 同步读平台设置的进程内缓存（None = 还没读过；键 → 值）。
+_settings_cache: dict[str, str | None] | None = None
+_settings_cache_at: float = 0.0
 
 #: 视为敏感的配置键（值只回掩码，明文永不出接口）。
 _SECRET_MARKERS = ("api_key", "token", "secret", "password")
@@ -263,17 +278,28 @@ def bm_home() -> Path | None:
     return standard if standard.is_dir() else None
 
 
+def default_state_root() -> Path:
+    """默认本体目录：bm HOME 下的 ``.basic-memory``（basic-memory 的原生落点）。"""
+    base = bm_home() or Path(get_settings().data_dir)
+    return base / ".basic-memory"
+
+
 def bm_config_dir() -> Path:
-    """bm 的配置目录：显式 ``BASIC_MEMORY_CONFIG_DIR`` 优先，其次跟随 bm 的 HOME。"""
+    """bm 的配置目录（config.json / memory.db / 模型缓存的落点）。
+
+    优先级：平台「本体目录」设置（面板里改，保存时迁移）→ 显式
+    ``BASIC_MEMORY_CONFIG_DIR`` 环境变量（部署侧换库开关）→ bm HOME 下的
+    ``.basic-memory``（basic-memory 的原生落点）。平台值优先于环境变量，
+    是为了让「面板里改完立刻生效」不被部署期的旧环境变量压住。
+    """
+    stored = read_state_root_sync()
+    if stored:
+        return Path(stored).expanduser()
     explicit = (os.environ.get("BASIC_MEMORY_CONFIG_DIR") or "").strip()
     if explicit:
         return Path(explicit).expanduser()
     base = bm_home() or Path(os.environ.get("HOME") or "~").expanduser()
     return base / ".basic-memory"
-
-
-#: 平台设置键：知识库笔记根目录（只影响新建项目；已有项目保持原位）。
-NOTES_ROOT_SETTING = "memory_notes_root"
 
 
 def default_notes_root() -> Path:
@@ -301,22 +327,21 @@ def _overlaps(a: Path, b: Path) -> bool:
 
 
 def validate_notes_root(path: Path) -> Path:
-    """校验「笔记根目录」：绝对路径、可写、不与本体 / 已有项目目录重叠。"""
+    """校验「笔记根目录」：绝对路径、可写、不与本体目录重叠。
+
+    已有项目**不再要求避让**——保存时它们会整体迁移进新根目录（见
+    :func:`set_notes_root`）；与本体目录的互斥保留：两者必须互为兄弟
+    文件夹，谁也不许套住谁。
+    """
     path = path.expanduser()
     if not path.is_absolute():
         raise MemorySettingsError("笔记根目录必须是绝对路径")
     resolved = path.resolve()
     state = bm_config_dir().resolve()
     if _overlaps(resolved, state):
-        raise MemorySettingsError("笔记根目录不能与知识库本体目录 .basic-memory 重叠")
-    for name, raw in _config_projects().items():
-        if not raw:
-            continue
-        if _overlaps(resolved, Path(raw).expanduser().resolve()):
-            raise MemorySettingsError(
-                f"笔记根目录与已有项目「{name}」的路径重叠；"
-                "已有项目保持原位，请换一个根目录"
-            )
+        raise MemorySettingsError(
+            "笔记根目录不能与知识库本体目录（config.json / memory.db 所在处）重叠"
+        )
     try:
         resolved.mkdir(parents=True, exist_ok=True)
         probe = resolved / ".coda-write-test"
@@ -352,41 +377,328 @@ async def effective_notes_root() -> Path:
     return default_notes_root()
 
 
+async def _migrate_notes_projects(new_root: Path) -> None:
+    """把已有项目搬进新根目录（move 文件 + 改 config.json / memory.db 记录）。
+
+    basic-memory 的官方 ``bm project move`` **只改记录不搬文件**（官方提示
+    "your files remain in their original location"），所以这里采用
+    「平台搬文件 → bm 改记录」的分工：
+
+    * 每个项目按 :func:`notes_path` 的布局落位（``shared/`` / ``agents/<名>/`` /
+      ``projects/<名>/``）；
+    * ``entity.file_path`` 存的是相对路径，笔记搬家后**索引无需重建**——
+      只有 ``config.json`` 与 ``memory.db`` 的 ``project.path`` 是绝对路径，
+      由 ``bm project move`` 统一改掉；
+    * 任一步失败就**回滚全部已搬的项目**（文件与记录都放回去），维持
+      「要么全搬好、要么等于没搬」——半途状态会让 MCP 指向不存在的目录。
+
+    会先收掉常驻 HTTP MCP：它的文件监视器盯着旧目录，搬家会被当成
+    「笔记批量删除」写进索引。
+    """
+    plans: list[tuple[str, Path, Path]] = []
+    for name, raw in sorted(_config_projects().items()):
+        if not raw:
+            continue
+        old_path = Path(raw).expanduser()
+        new_path = notes_path(new_root, name)
+        if old_path.resolve() == new_path.resolve():
+            continue
+        plans.append((name, old_path, new_path))
+    if not plans:
+        return
+
+    # bm 不在就没法改记录（config.json / memory.db）：在动任何文件之前失败。
+    bm = find_bm()
+
+    # 交叉预检：某项目的新位置落在另一项目的旧路径上时，顺序搬迁会把刚搬好的
+    # 项目再搬走（A→B 的同时 B→A）。这种状态只能来自手工改 config，直接拒绝。
+    for name, _old, new in plans:
+        for other_name, other_old, _ in plans:
+            if other_name != name and _overlaps(new, other_old):
+                raise MemorySettingsError(
+                    f"项目「{name}」的新位置与项目「{other_name}」的现有路径交叉，"
+                    "无法自动迁移；请先在 Basic Memory 里整理项目路径"
+                )
+
+    # 常驻 HTTP MCP 的监视器盯着旧目录：先收掉（下次使用会按新配置自动重启）。
+    from . import memory_http
+
+    await memory_http.shutdown()
+    logger.info("知识库项目迁移开始：%d 个项目 → %s（bm=%s）", len(plans), new_root, bm)
+
+    completed: list[tuple[str, Path, Path]] = []
+    pending: tuple[str, Path, Path] | None = None  # 文件已搬、记录还没改的当前项目
+    try:
+        for name, old_path, new_path in plans:
+            if old_path.is_dir():
+                if new_path.exists():
+                    raise MemorySettingsError(
+                        f"项目「{name}」的目标位置已存在：{new_path}；请先处理后再迁移"
+                    )
+                new_path.parent.mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(shutil.move, str(old_path), str(new_path))
+                pending = (name, old_path, new_path)
+            # config 记录了路径但目录不存在（被手动删过）：只改记录，bm 会自建目录。
+            await _run(["project", "move", name, str(new_path)], timeout=120)
+            pending = None
+            completed.append((name, old_path, new_path))
+            # bm 的 sync 机制发现旧路径消失时会顺手重建一个空壳目录；里面没有
+            # 任何文件，但留着会让人误以为「没搬干净」。确认是空目录后清掉。
+            if old_path.is_dir() and not any(old_path.iterdir()):
+                with contextlib.suppress(OSError):
+                    old_path.rmdir()
+            logger.info("知识库项目已迁移：%s %s → %s", name, old_path, new_path)
+    except (MemorySettingsError, OSError) as exc:
+        # 回滚范围 = 已完成的项目 + 文件已搬走但记录没改成的当前项目：
+        # 后者的文件必须先搬回去，否则它悬在新位置、config 却指着旧路径。
+        to_undo = list(completed)
+        if pending is not None:
+            to_undo.append(pending)
+        logger.warning("知识库项目迁移失败，开始回滚（%d 个项目）：%s", len(to_undo), exc)
+        for name, old_path, new_path in reversed(to_undo):
+            with contextlib.suppress(OSError, MemorySettingsError):
+                if new_path.is_dir():
+                    await asyncio.to_thread(shutil.move, str(new_path), str(old_path))
+                await _run(["project", "move", name, str(old_path)], timeout=120)
+        if isinstance(exc, MemorySettingsError):
+            raise
+        raise MemorySettingsError(f"迁移笔记文件失败：{exc}") from exc
+
+
 async def set_notes_root(value: str | None) -> dict:
-    """保存 / 清除笔记根目录；返回最新存储视图。空值 = 恢复默认。"""
+    """保存 / 清除笔记根目录；已有项目随之迁移到新布局。空值 = 恢复默认。
+
+    与「本体目录」不同，笔记目录改了之后**已有项目必须跟着走**——否则
+    ``main`` 永远留在老位置，「改了根目录」就只是改了个默认值。迁移语义见
+    :func:`_migrate_notes_projects`（文件真实搬移 + 记录同步 + 失败回滚）。
+    恢复默认（空值）**不迁移**：它只决定之后新建项目的落点，已有项目留在
+    当前位置（视图里会标注哪些项目不在根目录内）。
+    """
     text = (value or "").strip()
     stored: str | None = None
     if text:
         stored = str(validate_notes_root(Path(text)))
-    async with SessionLocal() as session:
-        row = (
-            await session.execute(
-                select(PlatformSetting).where(PlatformSetting.key == NOTES_ROOT_SETTING)
-            )
-        ).scalar_one_or_none()
-        if row is None:
-            session.add(PlatformSetting(key=NOTES_ROOT_SETTING, value=stored))
-        else:
-            row.value = stored
-            row.updated_at = datetime.now(timezone.utc)
-        await session.commit()
+        await _migrate_notes_projects(Path(stored).expanduser())
+    await _store_setting(NOTES_ROOT_SETTING, stored)
     logger.info("知识库笔记根目录已更新为 %s", stored or default_notes_root())
     return await storage_view()
 
 
+# --- 本体目录（config.json / memory.db / 模型缓存的落点）-------------------------
+
+
+def validate_state_root(path: Path) -> Path:
+    """校验「本体目录」：绝对路径、可写、不与笔记根目录 / 已有项目目录重叠。
+
+    本体目录放 config.json、memory.db 与模型缓存（fastembed_cache）。db 是索引
+    层的东西，**移动它不影响笔记内容**——重建索引即可对上；但和笔记放同一个父目录
+    下时必须互为兄弟文件夹，谁也不许套住谁，否则换根时清理会把对方误删。
+    """
+    path = path.expanduser()
+    if not path.is_absolute():
+        raise MemorySettingsError("本体目录必须是绝对路径")
+    resolved = path.resolve()
+    notes = _effective_notes_root_sync()
+    if _overlaps(resolved, notes):
+        raise MemorySettingsError(
+            "本体目录不能与笔记根目录重叠：两者应互为兄弟文件夹（例如 "
+            "「知识库/notes」与「知识库/state」），不允许一方包含另一方"
+        )
+    for name, raw in _config_projects().items():
+        if not raw:
+            continue
+        if _overlaps(resolved, Path(raw).expanduser().resolve()):
+            raise MemorySettingsError(
+                f"本体目录与已有项目「{name}」的路径重叠；请换一个目录"
+            )
+    current = bm_config_dir().resolve()
+    if resolved != current:
+        # 只有真的要搬家时才做写探测；目录可以为空（bm 首次启动会自己建）。
+        try:
+            resolved.mkdir(parents=True, exist_ok=True)
+            probe = resolved / ".coda-write-test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+        except OSError as exc:
+            raise MemorySettingsError(f"本体目录不可写：{exc}") from None
+    return resolved
+
+
+async def _migrate_state_files(source: Path, target: Path) -> None:
+    """把旧本体目录里的内容搬到新目录（await 兼容位：文件操作本身是同步的）。
+
+    迁移的语义：**搬文件，不搬语义**。config.json / memory.db / 模型缓存 /
+    日志 / 锁文件全部按原名搬过去——它们的内容（包括 config.json 里的项目
+    路径）不需要改：项目路径指向的是笔记目录，与本体的位置无关。
+    """
+    if not source.is_dir():
+        target.mkdir(parents=True, exist_ok=True)
+        return
+
+    def _copy_tree() -> None:
+        source.mkdir(parents=True, exist_ok=True)
+        target.mkdir(parents=True, exist_ok=True)
+        for item in source.iterdir():
+            dest = target / item.name
+            if dest.exists():
+                continue  # 目标已有同名项：以目标为准（幂等重放）
+            if item.is_dir():
+                shutil.copytree(item, dest)
+            else:
+                shutil.copy2(item, dest)
+
+    await asyncio.to_thread(_copy_tree)
+
+
+def _state_migration_safety_check(target: Path) -> None:
+    """迁移前的安全检查：目标目录必须为空或不存在，避免覆盖未知数据。"""
+    if target.exists():
+        non_hidden = [p for p in target.iterdir() if not p.name.startswith(".")]
+        if non_hidden:
+            raise MemorySettingsError(
+                f"目标目录 {target} 不是空目录，无法安全迁移；"
+                "请换一个空目录或先备份清理"
+            )
+
+
+async def set_state_root(value: str | None) -> dict:
+    """保存 / 清除本体目录；保存时迁移存量文件。空值 = 恢复默认。"""
+    text = (value or "").strip()
+    stored: str | None = None
+    if text:
+        stored = str(validate_state_root(Path(text)))
+    old_dir = bm_config_dir()
+    old_dir_resolved = old_dir.resolve()
+    new_dir = Path(stored).expanduser().resolve() if stored else default_state_root()
+    if stored and new_dir != old_dir_resolved:
+        _state_migration_safety_check(new_dir)
+        await _migrate_state_files(old_dir_resolved, new_dir)
+        # 搬完立刻把设置写进库里：之后所有 bm_config_dir() 调用都指向新位置。
+        await _store_setting(STATE_ROOT_SETTING, stored)
+        # 常驻 HTTP MCP 的日志也写在旧目录下；进程环境已经指向旧值，收掉重启。
+        from . import memory_http
+
+        await memory_http.shutdown()
+        logger.info(
+            "知识库本体目录已迁移：%s → %s（数据库 / 索引 / 模型缓存随行）",
+            old_dir_resolved,
+            new_dir,
+        )
+    elif not stored:
+        # 恢复默认：只清设置，不搬文件（默认位置若已有旧本体，保持原位）。
+        await _store_setting(STATE_ROOT_SETTING, None)
+        if old_dir_resolved != default_state_root():
+            logger.info(
+                "知识库本体目录设置已清除；文件保留在 %s（不再自动迁移）",
+                old_dir_resolved,
+            )
+    invalidate_config_cache()
+    return await storage_view()
+
+
+async def _store_setting(key: str, value: str | None) -> None:
+    """写一条平台设置（upsert），并立刻失效同步缓存。"""
+    async with SessionLocal() as session:
+        row = (
+            await session.execute(
+                select(PlatformSetting).where(PlatformSetting.key == key)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            session.add(PlatformSetting(key=key, value=value))
+        else:
+            row.value = value
+            row.updated_at = datetime.now(timezone.utc)
+        await session.commit()
+    _invalidate_settings_cache()
+
+
+def _effective_notes_root_sync() -> Path:
+    """同步取当前生效的笔记根目录（校验用，读不到设置时走默认）。"""
+    raw = _read_setting_sync(NOTES_ROOT_SETTING)
+    if raw:
+        return Path(raw).expanduser()
+    return default_notes_root()
+
+
+def _read_setting_sync(key: str) -> str | None:
+    """同步读一条平台设置（只读 sqlite；读不到按 None 处理）。
+
+    带 30 秒进程内缓存：``bm_config_dir()`` 在高频路径上（每次构造 bm 子进程
+    环境、每次读 config.json 都要解析一次本体目录），不缓存的话每条请求都要
+    开一次 sqlite 连接。平台自己的写入（``_store_setting``）会立刻失效缓存，
+    外部改动（例如手工改库）最多延迟这个 TTL——与配置缓存同风格。
+    """
+    global _settings_cache, _settings_cache_at
+    now = time.monotonic()
+    if (
+        _settings_cache is not None
+        and now - _settings_cache_at <= _SETTINGS_CACHE_TTL_SECONDS
+    ):
+        return _settings_cache.get(key)
+    db_path = get_settings().data_dir / "coda.db"
+    values: dict[str, str | None] = {}
+    try:
+        if db_path.exists():
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                rows = con.execute(
+                    "SELECT key, value FROM platform_settings "
+                    "WHERE key IN (?, ?)",
+                    (NOTES_ROOT_SETTING, STATE_ROOT_SETTING),
+                ).fetchall()
+                values = {k: (v or None) for k, v in rows}
+            finally:
+                con.close()
+    except sqlite3.Error:
+        return None
+    _settings_cache = values
+    _settings_cache_at = now
+    return values.get(key)
+
+
+def _invalidate_settings_cache() -> None:
+    """平台设置写入后立刻失效同步缓存（同进程内马上能看到新值）。"""
+    global _settings_cache
+    _settings_cache = None
+
+
+def read_state_root_sync() -> str | None:
+    """同步读平台设置里的本体目录；没设 / 读不到时返回 None（走默认）。
+
+    ``bm_config_dir()`` 会被同步调用（构造 env、读 config.json），读路径不能
+    依赖事件循环，所以直接开只读 sqlite 连接查 ``platform_settings``。
+    读不到（表未建 / 测试隔离库 / 数据目录还没准备好）一律按「没设」处理。
+    """
+    return _read_setting_sync(STATE_ROOT_SETTING)
+
+
 async def storage_view() -> dict:
-    """记忆系统存储视图：笔记根目录 + 已有项目实际路径（只读）。"""
+    """记忆系统存储视图：笔记根目录 + 本体目录 + 项目路径与落位状态（只读）。"""
     raw = await read_notes_root()
     effective = Path(raw).expanduser() if raw else default_notes_root()
-    projects = [
-        {"name": name, "path": path}
-        for name, path in sorted(_config_projects().items())
-    ]
+    state_raw = read_state_root_sync()
+    state_effective = (
+        Path(state_raw).expanduser() if state_raw else default_state_root()
+    )
+    projects = []
+    outside = 0
+    for name, path in sorted(_config_projects().items()):
+        inside = bool(path) and _overlaps(
+            Path(path).expanduser().resolve(), effective.resolve()
+        )
+        if not inside:
+            outside += 1
+        projects.append({"name": name, "path": path, "inside_root": inside})
     return {
         "notes_root": str(effective),
         "default_notes_root": str(default_notes_root()),
         "customized": bool(raw),
+        "state_root": str(state_effective),
+        "default_state_root": str(default_state_root()),
+        "state_customized": bool(state_raw),
         "projects": projects,
+        "outside_root_count": outside,
     }
 
 
@@ -658,17 +970,22 @@ async def ensure_project(name: str) -> Path:
 
 
 def _bm_env() -> dict[str, str]:
-    """bm 子进程环境：把 HOME 对齐到 bm 的安装位置（显式换库配置优先）。
+    """bm 子进程环境：显式带上本体目录，把 HOME 对齐到 bm 的安装位置。
 
-    ``BASIC_MEMORY_CONFIG_DIR`` 是 basic-memory 官方的「换库」开关；部署若已显式
-    指定，就尊重它，不再改 HOME。
+    ``BASIC_MEMORY_CONFIG_DIR`` 是 basic-memory 官方的「换库」开关；
+    ``bm_config_dir()`` 已经解析了「平台设置 → 环境变量 → bm HOME」的优先级，
+    这里把它显式传给子进程 —— 否则设置了本体目录之后，bm 仍会去默认位置
+    开库（平台与 bm 两个进程各自看一个库，写进哪个取决于谁先起）。
+    HOME 对齐保持不变：bm 的安装位置（可执行文件 / venv）与库的位置无关。
     """
     env = {**os.environ}
     # 管理命令（config / project / doctor）不是 MCP 服务：MCP 的项目约束
     # 不应该影响它们，否则 `bm project info <其它项目>` 会被误判成 Project not found。
     env.pop("BASIC_MEMORY_MCP_PROJECT", None)
     env.pop("BASIC_MEMORY_MCP_PROJECTS", None)
-    if (env.get("BASIC_MEMORY_CONFIG_DIR") or "").strip():
+    env["BASIC_MEMORY_CONFIG_DIR"] = str(bm_config_dir())
+    if (os.environ.get("BASIC_MEMORY_CONFIG_DIR") or "").strip():
+        # 部署已显式指定换库位置：尊重它，不再改 HOME。
         return env
     home = bm_home()
     if home is not None:
@@ -1222,10 +1539,12 @@ __all__ = [
     "MemoryConfigItem",
     "MemorySettingsError",
     "NOTES_ROOT_SETTING",
+    "STATE_ROOT_SETTING",
     "bm_config_dir",
     "bm_home",
     "bm_python",
     "default_notes_root",
+    "default_state_root",
     "doctor",
     "effective_notes_root",
     "embedding_status",
@@ -1242,8 +1561,10 @@ __all__ = [
     "project_directory",
     "quick_health",
     "read_notes_root",
+    "read_state_root_sync",
     "set_config",
     "set_notes_root",
+    "set_state_root",
     "storage_stats",
     "storage_view",
     "stream_reindex",
@@ -1251,5 +1572,6 @@ __all__ = [
     "test_embedding_model",
     "unset_config",
     "validate_notes_root",
+    "validate_state_root",
     "warm_config_cache",
 ]

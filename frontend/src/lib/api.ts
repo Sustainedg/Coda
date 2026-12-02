@@ -500,13 +500,18 @@ export const api = {
     signal?: AbortSignal,
   ) =>
     streamPost<MemoryInstallEvent>('/api/system/memory/install', {}, onEvent, signal),
-  /** 知识库笔记存储位置（只影响新建项目）。 */
+  /** 知识库存储位置（笔记根目录只影响新建项目；本体目录含数据库）。 */
   getMemoryStorage: () => request<MemoryStorageInfo>('/api/system/memory/storage'),
-  setMemoryStorage: (notesRoot: string | null) =>
-    request<MemoryStorageInfo>('/api/system/memory/storage', {
+  /** 保存存储位置：字段出现 = 这次保存它（null / 空串 = 恢复默认）；不传 = 不动。 */
+  setMemoryStorage: (notesRoot?: string | null, stateRoot?: string | null) => {
+    const body: Record<string, string | null> = {}
+    if (notesRoot !== undefined) body.notes_root = notesRoot
+    if (stateRoot !== undefined) body.state_root = stateRoot
+    return request<MemoryStorageInfo>('/api/system/memory/storage', {
       method: 'PUT',
-      body: JSON.stringify({ notes_root: notesRoot }),
-    }),
+      body: JSON.stringify(body),
+    })
+  },
   /** 向量模型配置 + 各项目索引状态（默认命中 60 秒缓存）。 */
   getMemoryEmbedding: (refresh = false) =>
     request<MemoryEmbeddingStatus>(

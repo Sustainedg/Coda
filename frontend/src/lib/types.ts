@@ -588,8 +588,16 @@ export interface MemoryStorageInfo {
   default_notes_root: string
   /** 是否设置过自定义根目录 */
   customized: boolean
-  /** 已有项目（路径只读；不会随根目录设置移动） */
-  projects: { name: string; path: string }[]
+  /** 本体目录（config.json / memory.db / 模型缓存）当前生效位置 */
+  state_root: string
+  /** 默认本体目录（bm HOME 下的 .basic-memory） */
+  default_state_root: string
+  /** 是否设置过自定义本体目录 */
+  state_customized: boolean
+  /** 全部项目（保存笔记根目录时会整体迁移进布局内） */
+  projects: { name: string; path: string; inside_root: boolean }[]
+  /** 游离在根目录外的项目数（>0 时前端兜底展示） */
+  outside_root_count: number
 }
 
 /** 向量模型当前配置（密钥只给掩码预览）。 */

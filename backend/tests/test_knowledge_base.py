@@ -29,6 +29,21 @@ def _profile(**overrides) -> AgentProfile:
     return AgentProfile(**base)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_bm_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """把知识库本体指向每个用例独立的沙盒目录。
+
+    开发机上 bm 装在 /app/data/home，``bm_config_dir()`` 会解析到**真实的**
+    ``.basic-memory``（config.json 里登记着用户的真实记忆库路径）。存储位置
+    API 一旦触发迁移，就会把真实笔记 move 进测试临时目录——所以本文件所有
+    用例都必须在沙盒里读 config / 建项目。CI 干净 runner 上没有 bm，沙盒
+    同样成立（目录不存在 = 空项目清单）。
+    """
+    sandbox = tmp_path / "bm-state"
+    monkeypatch.setattr(memory_service, "bm_config_dir", lambda: sandbox)
+    yield sandbox
+
+
 # --- 模式与提示词 ------------------------------------------------------------
 
 
@@ -300,6 +315,41 @@ async def test_storage_api_roundtrip(client: httpx.AsyncClient, tmp_path: Path):
     reset = await client.put("/api/system/memory/storage", json={"notes_root": None})
     assert reset.status_code == 200
     assert reset.json()["customized"] is False
+
+
+async def test_storage_api_state_root_roundtrip(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """本体目录：视图带 state_root 字段；独立保存不影响笔记根设置。
+
+    字段语义：出现 = 保存它；缺省 = 不动（只改本体目录时笔记根设置原样保留）。
+    """
+    notes = tmp_path / "notes"
+    saved_notes = await client.put(
+        "/api/system/memory/storage", json={"notes_root": str(notes)}
+    )
+    assert saved_notes.status_code == 200, saved_notes.text
+    assert saved_notes.json()["customized"] is True
+
+    state = tmp_path / "state"
+    saved_state = await client.put(
+        "/api/system/memory/storage", json={"state_root": str(state)}
+    )
+    assert saved_state.status_code == 200, saved_state.text
+    body = saved_state.json()
+    assert body["state_root"] == str(state.resolve())
+    assert body["state_customized"] is True
+    # 只保存本体目录：笔记根设置不受影响（字段缺省 = 不动）。
+    assert body["notes_root"] == str(notes.resolve())
+    assert body["customized"] is True
+
+    bad = await client.put("/api/system/memory/storage", json={"state_root": "relative"})
+    assert bad.status_code == 422
+    assert "绝对路径" in bad.json()["detail"]
+
+    reset = await client.put("/api/system/memory/storage", json={"state_root": None})
+    assert reset.status_code == 200
+    assert reset.json()["state_customized"] is False
 
 
 async def test_enabling_memory_requires_mcp_capability(client: httpx.AsyncClient):

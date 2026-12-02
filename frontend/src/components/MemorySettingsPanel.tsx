@@ -70,6 +70,9 @@ export function MemorySettingsPanel() {
   const [storage, setStorage] = useState<MemoryStorageInfo | null>(null)
   const [notesRootDraft, setNotesRootDraft] = useState('')
   const [savingStorage, setSavingStorage] = useState(false)
+  /** 本体目录（config.json / memory.db / 模型缓存）：保存时迁移文件。 */
+  const [stateRootDraft, setStateRootDraft] = useState('')
+  const [savingState, setSavingState] = useState(false)
   /** 完整 bm doctor 自检很慢（20 秒+），只在用户点按钮时跑。 */
   const [checkingHealth, setCheckingHealth] = useState(false)
   /** 向量模型配置 + 真实向量化测试结果（按需检查）。 */
@@ -121,6 +124,7 @@ export function MemorySettingsPanel() {
       const info = await api.getMemoryStorage()
       setStorage(info)
       setNotesRootDraft(info.notes_root)
+      setStateRootDraft(info.state_root)
     } catch (e) {
       setError(describe(e))
     }
@@ -259,19 +263,71 @@ export function MemorySettingsPanel() {
     }
   }
 
-  /** 保存笔记根目录：只影响之后新建的项目，已有项目不移动。 */
+  /** 保存笔记根目录：已有项目整体迁移进新根目录的布局。 */
   const saveNotesRoot = async () => {
+    const target = notesRootDraft.trim()
+    if (
+      target &&
+      storage &&
+      target !== storage.notes_root &&
+      storage.projects.length > 0 &&
+      !confirm(
+        `把笔记根目录改到：\n${target}\n\n` +
+          `已有 ${storage.projects.length} 个项目会整体迁移到新位置（文件搬移 + 记录更新），` +
+          '失败会自动回滚。继续？',
+      )
+    ) {
+      return
+    }
     setSavingStorage(true)
     setError(null)
     try {
-      const info = await api.setMemoryStorage(notesRootDraft.trim() || null)
+      const info = await api.setMemoryStorage(target || null)
       setStorage(info)
       setNotesRootDraft(info.notes_root)
-      setNotice('笔记根目录已保存：之后新建的共享库 / 独立库会放到这里，已有项目保持原位。')
+      setStateRootDraft(info.state_root)
+      setNotice(
+        target
+          ? `笔记根目录已保存：${info.projects.length} 个项目已按布局迁移（shared/ 与 agents/）。`
+          : `已恢复默认笔记根目录：${info.default_notes_root}（已有项目保持原位）`,
+      )
     } catch (e) {
       setError(describe(e))
     } finally {
       setSavingStorage(false)
+    }
+  }
+
+  /** 保存本体目录：迁移 config.json / memory.db / 模型缓存到新位置。 */
+  const saveStateRoot = async () => {
+    const target = stateRootDraft.trim()
+    if (
+      target &&
+      storage &&
+      target !== storage.state_root &&
+      !confirm(
+        `把知识库本体（配置、索引数据库、模型缓存）迁移到：\n${target}\n\n` +
+          '保存后平台会把现有文件复制过去；原目录保留不动，确认新位置可用后可手动删除。继续？',
+      )
+    ) {
+      return
+    }
+    setSavingState(true)
+    setError(null)
+    try {
+      const info = await api.setMemoryStorage(undefined, target)
+      setStorage(info)
+      setStateRootDraft(info.state_root)
+      setNotesRootDraft(info.notes_root)
+      setNotice(
+        target
+          ? '本体目录已保存：config.json / memory.db / 模型缓存已迁移到新位置（原目录保留）。'
+          : '已恢复默认本体目录（文件保持原位，不自动迁移）。',
+      )
+    } catch (e) {
+      setError(describe(e))
+    } finally {
+      setSavingState(false)
     }
   }
 
@@ -342,14 +398,15 @@ export function MemorySettingsPanel() {
   }
 
   const resetNotesRoot = async () => {
-    if (!confirm('恢复默认笔记根目录？只影响之后新建的项目，已有项目不会移动。')) return
+    if (!confirm('恢复默认笔记根目录？已有项目保持在当前位置，不会移动。')) return
     setSavingStorage(true)
     setError(null)
     try {
       const info = await api.setMemoryStorage(null)
       setStorage(info)
       setNotesRootDraft(info.notes_root)
-      setNotice(`已恢复默认笔记根目录：${info.default_notes_root}`)
+      setStateRootDraft(info.state_root)
+      setNotice(`已恢复默认笔记根目录：${info.default_notes_root}（已有项目保持原位）`)
     } catch (e) {
       setError(describe(e))
     } finally {
@@ -474,11 +531,39 @@ export function MemorySettingsPanel() {
       {/* 笔记存储位置：本体固定，笔记根可配；只影响新建项目 */}
       {storage && (
         <section className="card">
-          <div className="card-title">笔记存储位置</div>
+          <div className="card-title">知识库存储位置</div>
           <p className="dim small" style={{ marginTop: -4 }}>
-            知识库本体（配置、索引、模型缓存）固定在 <code className="mono-sm">~/.basic-memory</code>；
-            这里只管理笔记文件。新建的共享库 / 独立库会放到下面的根目录，已有项目保持原位、不会自动搬迁。
+            笔记文件与知识库本体（配置、索引数据库、模型缓存）可以放在同一个父目录下、
+            用不同文件夹隔离（例如「知识库/notes」与「知识库/state」）。笔记根目录只影响
+            之后新建的项目；本体目录保存时会把现有文件迁移过去。
           </p>
+          <div className="field">
+            <label className="field-label">本体目录（config.json / memory.db / 模型缓存）</label>
+            <div className="row wrap" style={{ gap: 8 }}>
+              <input
+                className="input mono"
+                style={{ flex: 1, minWidth: 220 }}
+                value={stateRootDraft}
+                onChange={(e) => setStateRootDraft(e.target.value)}
+                placeholder={storage.default_state_root}
+                disabled={savingState}
+              />
+              <button
+                className="btn primary"
+                onClick={() => void saveStateRoot()}
+                disabled={savingState}
+              >
+                {savingState ? '迁移中…' : '保存并迁移'}
+              </button>
+            </div>
+            <span className="field-help">
+              当前：
+              <code className="mono-sm">{storage.state_root}</code>；默认（bm 安装位置旁的
+              <code className="mono-sm">.basic-memory</code>）：
+              <code className="mono-sm">{storage.default_state_root}</code>。
+              保存会把整个本体复制到新位置（原目录保留），数据库与笔记互为兄弟文件夹、不能重叠。
+            </span>
+          </div>
           <div className="field">
             <label className="field-label">笔记根目录</label>
             <div className="row wrap" style={{ gap: 8 }}>
@@ -495,7 +580,7 @@ export function MemorySettingsPanel() {
                 onClick={() => void saveNotesRoot()}
                 disabled={savingStorage}
               >
-                {savingStorage ? '保存中…' : '保存'}
+                {savingStorage ? '迁移中…' : '保存'}
               </button>
               {storage.customized && (
                 <button
@@ -510,22 +595,30 @@ export function MemorySettingsPanel() {
             <span className="field-help">
               默认：<code className="mono-sm">{storage.default_notes_root}</code>；
               共享库放在 <code className="mono-sm">shared/</code>，
-              独立库放在 <code className="mono-sm">agents/agent-&lt;id8&gt;/</code>。
-              根目录不能与 <code className="mono-sm">.basic-memory</code> 或已有项目路径重叠。
+              独立库放在 <code className="mono-sm">agents/agent-&lt;id8&gt;/</code>，
+              普通项目放在 <code className="mono-sm">projects/&lt;名&gt;/</code>。
+              保存时已有项目会整体迁移到新布局（失败自动回滚）；根目录不能与本体目录重叠。
             </span>
           </div>
-          {storage.projects.length > 0 && (
+          {storage.outside_root_count > 0 && (
             <div className="field">
-              <label className="field-label">已有项目（保持原位）</label>
+              <label className="field-label">
+                根目录外的项目（{storage.outside_root_count}）
+              </label>
+              <span className="field-help" style={{ marginBottom: 4 }}>
+                这些项目不在当前根目录下（可能由旧设置遗留）。再保存一次笔记根目录即可把它们迁进布局。
+              </span>
               <div className="stack" style={{ gap: 4 }}>
-                {storage.projects.map((project) => (
-                  <div key={project.name} className="row wrap" style={{ gap: 8 }}>
-                    <span className="pill">{project.name}</span>
-                    <span className="mono-sm dim" style={{ wordBreak: 'break-all' }}>
-                      {project.path || '（未记录路径）'}
-                    </span>
-                  </div>
-                ))}
+                {storage.projects
+                  .filter((project) => !project.inside_root)
+                  .map((project) => (
+                    <div key={project.name} className="row wrap" style={{ gap: 8 }}>
+                      <span className="pill">{project.name}</span>
+                      <span className="mono-sm dim" style={{ wordBreak: 'break-all' }}>
+                        {project.path || '（未记录路径）'}
+                      </span>
+                    </div>
+                  ))}
               </div>
             </div>
           )}

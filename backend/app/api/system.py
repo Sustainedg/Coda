@@ -262,9 +262,10 @@ class MemoryConfigSetBody(BaseModel):
 
 
 class MemoryStorageSettings(BaseModel):
-    """知识库笔记根目录；空值 = 恢复默认（只影响新建项目）。"""
+    """知识库存储位置：笔记根目录 + 本体目录；空值 = 恢复默认。"""
 
     notes_root: str | None = Field(default=None, max_length=1000)
+    state_root: str | None = Field(default=None, max_length=1000)
 
 
 class MemoryReindexBody(BaseModel):
@@ -339,7 +340,7 @@ async def unset_memory_config(
 async def get_memory_storage(
     admin: Annotated[User, Depends(require_admin)] = None,
 ) -> dict:
-    """知识库笔记存储位置：当前根目录 + 已有项目实际路径。仅管理员。"""
+    """知识库存储位置：笔记根目录 + 本体目录 + 已有项目实际路径。仅管理员。"""
     return await memory_service.storage_view()
 
 
@@ -348,9 +349,18 @@ async def set_memory_storage(
     payload: MemoryStorageSettings,
     admin: Annotated[User, Depends(require_admin)] = None,
 ) -> dict:
-    """保存笔记根目录（只影响新建项目；已有项目保持原位）。仅管理员。"""
+    """保存存储位置（笔记根目录只影响新建项目；本体目录会迁移存量文件）。仅管理员。
+
+    语义：字段出现 = 这次要保存它（``None`` / 空字符串 = 恢复默认）；字段缺省 = 不动。
+    本体目录先处理：迁移后 config.json 的解析位置就变了，笔记根的校验
+    （要读 config.json 里的项目路径）基于迁移后的状态才准确。
+    """
     try:
-        return await memory_service.set_notes_root(payload.notes_root)
+        if "state_root" in payload.model_fields_set:
+            await memory_service.set_state_root(payload.state_root)
+        if "notes_root" in payload.model_fields_set:
+            return await memory_service.set_notes_root(payload.notes_root)
+        return await memory_service.storage_view()
     except memory_service.MemorySettingsError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
 

@@ -1,0 +1,89 @@
+name: backend-tests
+
+# 后端测试主干（AGENTS.md 铁律 8 的强制执行层）：
+#   PR / push 到 main 且改动涉及 backend/** 或测试自身时，在干净 runner 上跑
+#   全量 pytest（1324+ 用例，含架构守卫、隔离守卫与真实子进程集成测试）。
+#
+#   之前测试只能靠开发者本地自觉跑 `bash scripts/test.sh`，这里补上强制力：
+#   守卫测试（test_architecture / test_collab_architecture / test_im_architecture /
+#   test_test_isolation）在 PR 上变红即拦截合并，铁律 1/2/5 的违反无处可藏。
+#
+#   与 desktop.yml 的分工：那边是「构建 + 打包冒烟」（桌面域物理隔离，自成一体）；
+#   这边是后端测试主干，与 scripts/test.sh 共用同一套 pytest 套件，但**不依赖
+#   本地 .venv**（CI 用 setup-python + pip 缓存干净安装 requirements-dev.txt）。
+#
+# 数据隔离：干净 runner 没有继承 CODA_* 变量，backend/conftest.py 会自行生成
+# 临时目录并强制覆盖 + _assert_isolated 断言；这里再显式设一层（与
+# scripts/test.sh 同策略），万一未来有 job 级环境注入也不至于碰非临时路径。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - '.github/workflows/backend-tests.yml'
+  pull_request:
+    paths:
+      - 'backend/**'
+      - '.github/workflows/backend-tests.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: backend-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: 后端全量测试（Python ${{ matrix.python }}）
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # 与 Dockerfile（python:3.11-slim）及桌面端 embedded Python（3.11.12）同口径
+        python: ['3.11']
+    env:
+      # 双保险：显式把数据 / 数据库指到 job 内临时路径（conftest 会再强制覆盖并断言）
+      CODA_DATA_DIR: /tmp/coda-ci-data
+      CODA_DATABASE_URL: sqlite+aiosqlite:////tmp/coda-ci-data/coda.db
+      CODA_WORKSPACE_DIR: /tmp/coda-ci-data/workspaces
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      - name: 安装依赖
+        working-directory: backend
+        run: pip install -r requirements-dev.txt
+
+      - name: 跑全量 pytest
+        working-directory: backend
+        run: python -m pytest tests -q
+
+      - name: 检出 PR 是否牵动前端
+        id: frontend
+        if: github.event_name == 'pull_request'
+        # scripts/test.sh 的口径：前端 tsc 只在真的改了前端时才跑（paths 过滤
+        # 已把纯前端 PR 挡在外面；后端 PR 偶尔会牵动前端类型——事件协议等——
+        # 此时补跑 tsc，别让后端合并把前端类型错误放进来）。
+        run: |
+          if gh pr diff "$PR" --name-only | grep -q '^frontend/'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+
+      - name: 前端类型检查（PR 牵动前端时）
+        if: steps.frontend.outputs.changed == 'true'
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck

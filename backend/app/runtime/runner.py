@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable
 
 from ..agents import AgentContext, AgentDefinition, AgentRun, Runtime
 from ..agents.events import AgentEvent, error, log, run_finished, run_started
@@ -111,6 +111,21 @@ def _run_secrets(ctx: AgentContext) -> list[str]:
 def run_secrets(ctx: AgentContext) -> list[str]:
     """公开别名：给需要自行擦除模型文本的调用方（如任务卡写入口）复用同一份口径。"""
     return _run_secrets(ctx)
+
+
+def _close_pipes(process: Any) -> None:
+    """收尾时显式关闭子进程的管道 transport（不把 close 留给 loop 关闭后的 GC）。
+
+    「内核已退出、后台孙进程还握着管道」的提前收工路径上，stdout transport 处于
+    半开状态；若只等 ``__del__`` 兜底，事件循环往往已关闭，``pipe.close()`` 内部的
+    ``call_soon`` 会抛 ``RuntimeError: Event loop is closed``（GC 期不可回收警告）。
+    在 loop 尚开着的 finally 里显式 close，transport 的回调能正常排队执行。
+    CPython 的 ``Process`` 没有公开 accessor，``_transport`` 字段自 3.8 起稳定。
+    """
+    transport = getattr(process, "_transport", None)
+    if transport is not None:
+        with contextlib.suppress(Exception):
+            transport.close()
 
 
 class _StreamLines:
@@ -481,6 +496,7 @@ async def stream_cli_run(
                 stderr_task,
                 timeout=0.05 if process.returncode == 0 else _EXIT_STDERR_SECONDS,
             )
+        _close_pipes(process)
         stderr_text = "".join(stderr_chunks).strip()
         shutil.rmtree(run_dir, ignore_errors=True)
 

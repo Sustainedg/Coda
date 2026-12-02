@@ -81,11 +81,13 @@ def test_collab_modules_stay_inside_their_layer(path: Path):
 
 
 def test_execution_is_the_only_door_to_the_runtime():
-    """执行层边界必须存在且只有它一处：防止框架知识散落到引擎与路由里。"""
+    """执行层边界必须存在且只有它一处：防止框架知识散落到引擎与路由里。
+
+    execution.py 已在 M1 落地，这里直接断言它存在并调 runtime 的执行入口，
+    其余协作模块一律不得绕过它。
+    """
     execution = COLLAB_DIR / COLLAB_EXECUTION_EDGE
-    if not execution.exists():
-        # M0 只冻结契约，执行边界在 M1 落地（docs/计划任务/collaboration-design.md §11）
-        pytest.skip("execution.py 属于 M1 里程碑")
+    assert execution.exists(), f"{execution} 应已落地（M1 早已交付）"
     refs = _refs(execution)
     assert any(ref.startswith("runtime") for ref in refs), "execution.py 应当调用 runtime 的执行入口"
     for path in _collab_files():
@@ -112,8 +114,7 @@ def test_framework_layers_do_not_depend_on_collab():
 @pytest.mark.parametrize("name", COLLAB_PURE_MODULES)
 def test_pure_modules_do_not_touch_storage_or_http(name: str):
     path = COLLAB_DIR / name
-    if not path.exists():  # prompt.py 在 M1 才出现
-        pytest.skip(f"{name} 尚未实现")
+    assert path.exists(), f"{name} 应已落地（M1 早已交付）"
     offenders = [
         ref for ref in _refs(path) if ref.split(".")[0] in PURE_FORBIDDEN_ROOTS
     ]

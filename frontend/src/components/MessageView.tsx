@@ -473,7 +473,8 @@ function AttachmentGallery({ paths }: { paths: string[] }) {
   return (
     <div className="bubble-attachments">
       {paths.map((relPath) => {
-        const name = relPath.split('/').pop() ?? relPath
+        // `/` 与 `\` 都算目录分隔符：Windows 盘符路径失败降级时不能把整条路径当文件名。
+        const name = relPath.split(/[\\/]/).pop() ?? relPath
         const url = mediaUrl?.(relPath) ?? null
         const thumb = url && isImagePath(relPath) && !failed.includes(relPath)
         if (thumb) {

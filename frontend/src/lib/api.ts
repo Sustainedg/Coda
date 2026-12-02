@@ -729,6 +729,8 @@ function fileUrl(prefix: string, id: string, relPath: string): string {
   const clean = relPath.replace(/\\/g, '/')
   // 绝对路径整体编码：既保留开头的 `/`，又不会拼出 `/files//app/...` 这种
   // 可能被反向代理折叠成相对路径的地址。相对路径仍按段编码、保留分隔符。
+  // Windows 盘符路径（`D:/…`）不以 `/` 开头，走按段编码：`D:` → `D%3A`，
+  // 后端路径参数会解码回盘符，同样能取到工作目录内的文件。
   const encoded = clean.startsWith('/')
     ? encodeURIComponent(clean)
     : clean.split('/').map((segment) => encodeURIComponent(segment)).join('/')

@@ -751,6 +751,12 @@ http(s) 图片地址。本地文件由服务器读成 base64 data URL 再发给�
 只读文件出口；后端 `attachments.resolve_workspace_file()` 仍严格校验路径必须位于当前工作目录内
 （容器内的绝对路径只要确实在当前工作目录下也能直接取到）。这条兜底只影响展示，不改变生成/落盘格式。
 
+**Windows 盘符路径**（`D:\coda_data\…\a.png`、`D:/coda_data/…/a.png`）走同一条链路，
+但盘符里的 `:` 不是 URL 协议分隔符，前端两处入口都单独放行：`MarkdownView` 用自定义
+`urlTransform` 跳过 react-markdown 的默认协议过滤（否则 `D:` 不在白名单，`src` 会被清空），
+`extractImagePaths()` 在跳过「协议头」前先判断 `isWindowsDrivePath()`。后端在 Windows 上
+照常按工作目录校验；自定义数据目录到其它盘符时不会再退化成纯文字。
+
 服务器内部按「协议层 → 工具层 → 客户端层 → 配置层」单向分层，测试见
 `backend/tests/test_image_mcp.py`。
 

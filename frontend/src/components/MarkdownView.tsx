@@ -5,18 +5,34 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import Markdown, { type Components } from 'react-markdown'
+import Markdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { copyText } from '../lib/clipboard'
-import { resolveImageSrc, useMediaUrl } from '../lib/media'
+import { isWindowsDrivePath, resolveImageSrc, useMediaUrl } from '../lib/media'
 import { ZoomableImage } from './ZoomableImage'
 
 const remarkPlugins = [remarkGfm]
 
+/**
+ * 放行 Windows 盘符路径，其余仍交给 react-markdown 的默认过滤器。
+ *
+ * 默认过滤会把「冒号前的片段」当成 URL 协议名；`D:` 不在安全协议白名单里，
+ * `![](D:\coda_data\…\a.png)` 的 `src` 会被直接清空，图片连加载的机会都没有。
+ * 盘符不是协议，原样放行；真正的路径解析仍由 `MarkdownImage` 交给对话文件出口。
+ */
+function markdownUrlTransform(value: string): string {
+  return isWindowsDrivePath(value) ? value : defaultUrlTransform(value)
+}
+
 export function MarkdownView({ text }: { text: string }) {
   return (
     <div className="markdown-body">
-      <Markdown remarkPlugins={remarkPlugins} components={markdownComponents} skipHtml>
+      <Markdown
+        remarkPlugins={remarkPlugins}
+        components={markdownComponents}
+        urlTransform={markdownUrlTransform}
+        skipHtml
+      >
         {text}
       </Markdown>
     </div>

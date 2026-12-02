@@ -6,7 +6,7 @@
  * （`PUT /teams/{id}`）。每次改动都会防抖地调一次 `POST /teams/{id}/validate`，把「人话提示」
  * 实时显示出来 —— 校验在服务端（与运行时同一套规则），前端不重复实现一遍。
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { CollabCanvas, type CollabSelection } from './CollabCanvas'
 import { NodeInspector } from './NodeInspector'
 import { Modal } from './Modal'
@@ -27,6 +27,13 @@ import type {
 } from '../lib/types'
 import { AgentAvatar } from './AgentAvatar'
 import { TeamAvatarStack } from './TeamAvatarStack'
+
+/** 右侧属性栏的固定宽度，与 index.css 里 `.collab-workbench` 的第二列保持一致。 */
+const INSPECTOR_WIDTH = 330
+/** 窄屏下画布至少留这么宽；再窄就自动把属性栏折成画布内的底部抽屉。 */
+const MIN_CANVAS_WIDTH = 520
+/** 工作台宽度低于「属性栏 + 画布最小宽」即进入窄屏折叠模式。 */
+const NARROW_BREAKPOINT = INSPECTOR_WIDTH + MIN_CANVAS_WIDTH
 
 interface Props {
   teamId?: string
@@ -52,6 +59,11 @@ export function CollabSettingsPanel({
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
   const versionRef = useRef(0)
+  /** 工作台是否窄到放不下「画布 + 右侧属性栏」：窄屏时属性栏改成画布内的底部抽屉。 */
+  const [narrow, setNarrow] = useState(false)
+  /** 窄屏下属性栏是否收起（默认收起；选中节点 / 连线时自动展开）。 */
+  const [inspectorCollapsed, setInspectorCollapsed] = useState(false)
+  const workbenchRef = useRef<HTMLDivElement>(null)
 
   const loadTeam = useCallback(async (id: string) => {
     try {
@@ -75,6 +87,34 @@ export function CollabSettingsPanel({
       setIssues([])
     }
   }, [teamId, loadTeam])
+
+  // 窄屏判定量的是工作台自身宽度（侧栏、协作组列表都会吃掉宽度），不是视口宽度 ——
+  // 否则侧栏一展开，画布早被挤扁了，属性栏还赖在右边。折叠 / 展开本身不改工作台
+  // 宽度（属性栏是绝对定位的抽屉），不会和 ResizeObserver 互相触发。
+  // 依赖只用「是否已加载草稿」而不整个 draft：拖动节点时 draft 每帧都变，
+  // 不能因此把 ResizeObserver 拆了重装。
+  const workbenchReady = draft !== null
+  useLayoutEffect(() => {
+    const el = workbenchRef.current
+    if (!el) return
+    const measure = () => setNarrow(el.getBoundingClientRect().width < NARROW_BREAKPOINT)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [workbenchReady, teamId])
+
+  // 进入窄屏默认收起、回到宽屏恢复常驻；之后用户手动展开 / 收起不会被反复覆盖。
+  useLayoutEffect(() => {
+    setInspectorCollapsed(narrow)
+  }, [narrow])
+
+  /** 选中节点 / 连线时自动展开属性栏 —— 窄屏下用户可能刚把它收起来看画布。 */
+  const selectAndReveal = useCallback((next: CollabSelection | null) => {
+    setSelection(next)
+    if (next) setInspectorCollapsed(false)
+  }, [])
 
   // 实时校验：改动后防抖 500ms 调一次服务端校验（与运行时同一套规则）
   useEffect(() => {
@@ -242,7 +282,7 @@ export function CollabSettingsPanel({
             </button>
           </div>
 
-          <div className="collab-workbench">
+          <div className={`collab-workbench${narrow ? ' narrow' : ''}`} ref={workbenchRef}>
             <CollabCanvas
               nodes={draft.nodes}
               edges={draft.edges}
@@ -254,7 +294,7 @@ export function CollabSettingsPanel({
                 setDraft((prev) => (prev ? { ...prev, nodes: graph.nodes, edges: graph.edges } : prev))
                 setDirty(true)
               }}
-              onSelect={setSelection}
+              onSelect={selectAndReveal}
               onDropAgent={(agentId, at) => {
                 const agent = agents.find((item) => item.id === agentId)
                 if (agent) addNode(agent, at)
@@ -268,6 +308,9 @@ export function CollabSettingsPanel({
               mcpServers={mcpServers}
               types={types}
               issues={issues}
+              narrow={narrow}
+              collapsed={inspectorCollapsed}
+              onToggleCollapsed={() => setInspectorCollapsed((value) => !value)}
               onPatchTeam={patchTeam}
               onPatchNode={patchNode}
               onPatchEdge={patchEdge}

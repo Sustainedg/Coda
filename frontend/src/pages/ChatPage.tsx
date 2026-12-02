@@ -57,6 +57,8 @@ interface LiveTurn extends AgentStreamState {
   userText: string
   /** 这一轮用户消息带上的附件（rel_path）：落库前先把缩略图画进「你」的气泡里 */
   userAttachments: string[]
+  /** 本轮开始时间（ISO）：气泡底部时间与「只看最终回复」的运行计时用 */
+  createdAt: string
   agentName: string
   avatar: string
   /** 本轮作答者的内置头像包编号：与 avatar 一并传递，气泡才能画出真头像 */
@@ -374,6 +376,8 @@ export function ChatPage() {
       // 用户消息已经在数据库里（详情会拉到），这里只渲染正在生成的助手回复。
       userText: '',
       userAttachments: [],
+      // 运行快照只带已运行秒数：反推开始时刻，重连后的气泡时间和计时才不会从 0 重来。
+      createdAt: new Date(Date.now() - Math.max(0, activeRun.elapsed_seconds) * 1000).toISOString(),
       // 运行快照里带的是**本轮作答者**（@ 召唤轮＝被召唤者），不能用对话归属者顶替；
       // 另一台设备 / 刷新后重连时，头像和名字也要跟当前这一轮保持一致。
       agentName: activeRun.agent_name ?? conversation?.agent_name ?? '智能体',
@@ -514,6 +518,7 @@ export function ChatPage() {
       ...emptyAgentStream(),
       userText: content,
       userAttachments: pending.map((item) => item.rel_path),
+      createdAt: new Date().toISOString(),
       agentName: summonAgent?.name ?? conversation.agent_name ?? '智能体',
       avatar: summonAgent?.avatar ?? conversation.agent_avatar ?? '',
       avatarPreset: summonAgent?.avatar_preset ?? conversation.agent_avatar_preset ?? null,
@@ -937,6 +942,7 @@ export function ChatPage() {
         status: live.error ? 'error' : 'streaming',
         error: live.error,
         usage: live.usage,
+        created_at: live.createdAt,
         streaming: live.status === 'running',
         logs: live.logs,
       }
@@ -999,6 +1005,7 @@ export function ChatPage() {
         content: composeWithAttachments(live.userText, live.userAttachments),
         parts: [],
         status: 'complete',
+        created_at: live.createdAt,
       },
     })
   }

@@ -87,11 +87,13 @@
 | [`conversation-members.md`](计划任务/conversation-members.md) | 对话成员（多用户共聊 + 成员智能体）方案，待开工 |
 | [`desktop-remote-device.md`](计划任务/desktop-remote-device.md) | 桌面端免登录 + 连接远程设备方案：M1（本机免登录、数据目录可迁移）已实现，远程设备待开工 |
 | [`skills-versioning-plan.md`](计划任务/skills-versioning-plan.md) | 技能版本管理方案，待开工 |
+| [`技能市场多源接入方案.md`](计划任务/技能市场多源接入方案.md) | 技能市场多源（腾讯 SkillHub + ClawHub + GitHub 等）：Provider 抽象、复合身份、游标分页与兼容迁移，待拍板 / 开工 |
 | [`openai-harness-mcp-skills-plan.md`](计划任务/openai-harness-mcp-skills-plan.md) | 进程内 OpenAI 兼容内核接入 MCP 与技能：P1–P4 已实现（2026-11-30），文档保留为设计记录 |
 | [`统一内容存储设计方案.md`](计划任务/统一内容存储设计方案.md) | 内容库（按 owner 隔离 + 内容寻址）方案，待产品拍板「项目」边界 |
 | [`统一凭据池与轮询层方案.md`](计划任务/统一凭据池与轮询层方案.md) | 内核级账号池 + 网关级密钥池、选号策略、健康冷却与跨内核接入方案，待开工 |
 | [`自更新多源方案.md`](计划任务/自更新多源方案.md) | 平台自更新多源（GitHub + OpenList 公开分享）：硬编码源、并行竞速、签名清单与隐藏配置，待开工 |
 | [`weixin-ilink-im-plan.md`](计划任务/weixin-ilink-im-plan.md) | 微信个人号 iLink Bot 接入 IM 域：扫码登录、长轮询收发、媒体与会话过期处理，待开工 |
+| [`可维护性改进方案.md`](计划任务/可维护性改进方案.md) | 大文件 · 胖 API · 双端逻辑 · 契约自动化：P0 立规矩、P1 收逻辑、P2 拆热点，待开工 |
 
 ---
 

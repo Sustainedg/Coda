@@ -661,6 +661,25 @@ code, pre, .mono { font-family: var(--mono); }
   padding: 12px 15px; white-space: pre-wrap; word-break: break-word; line-height: 1.62;
 }
 .bubble-row.user .bubble-body { background: linear-gradient(135deg, rgba(217, 79, 208, 0.16), rgba(123, 92, 255, 0.12)); border-color: rgba(217, 79, 208, 0.3); }
+/* 气泡底部：发送时间常显，复制按钮在桌面端悬停 / 键盘聚焦时才出现。
+   触屏没有 hover：用 `@media (hover: hover)` 包住隐藏规则，手机上按钮直接可见。 */
+.bubble-foot {
+  display: flex; align-items: center; gap: 8px; margin-top: 5px;
+  min-height: 18px; font-size: 11px; color: var(--text-dim);
+}
+.bubble-row.user .bubble-foot { justify-content: flex-end; }
+.bubble-time { font-variant-numeric: tabular-nums; }
+.bubble-copy {
+  padding: 0 6px; border: 1px solid transparent; border-radius: 999px;
+  background: none; color: var(--text-dim); font: inherit; font-size: 11px;
+  line-height: 16px; cursor: pointer;
+}
+.bubble-copy:hover { color: var(--text); border-color: var(--border); background: var(--bg-hover); }
+@media (hover: hover) {
+  .bubble-copy { opacity: 0; transition: opacity 0.15s ease; }
+  .bubble-row:hover .bubble-copy,
+  .bubble-row:focus-within .bubble-copy { opacity: 1; }
+}
 
 /* 对话线程里的气泡：只占内容宽度，发送方靠右并换底色，形成「微信」式对话。
    上限跟着限宽一起放宽，长回复才能铺到两边，而不是缩在中间一小列。 */
@@ -695,6 +714,8 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .thinking-dot:nth-child(2) { animation-delay: 0.16s; }
 .thinking-dot:nth-child(3) { animation-delay: 0.32s; }
+/* 「只看最终回复」时的运行计时：小点右侧的小字，等宽数字避免每秒跳动时抖动。 */
+.thinking-timer { margin-left: 3px; font-size: 11.5px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
 @keyframes thinking-wave {
   0%, 60%, 100% { transform: translateY(0) scale(1); opacity: 0.4; }
   30% { transform: translateY(-5px) scale(1.08); opacity: 1; }
@@ -943,6 +964,12 @@ code, pre, .mono { font-family: var(--mono); }
 .composer-tool.send { color: #fff; background: var(--brand); font-size: 15px; }
 .composer-tool.send:disabled { background: var(--bg-hover); color: var(--text-dim); }
 .composer-tool.stop { color: #fff; background: var(--danger); font-size: 13px; }
+/* 变体按钮按下时保持各自底色：上面的通用 :active 会把背景统一改成 --bg-hover
+   （浅色主题下接近纯白），把发送 / 停止 / 录音 / 齿轮的语义色盖掉。 */
+.composer-tool.send:active:not(:disabled) { background: var(--brand); }
+.composer-tool.stop:active:not(:disabled) { background: var(--danger); }
+.composer-tool.on:active:not(:disabled) { background: rgba(248, 113, 113, 0.22); }
+.composer-tool.open:active:not(:disabled) { background: var(--brand-soft); }
 /* 框内右侧一组（模型胶囊 + 语音 + 发送 / 停止）：自成一块，窄屏放不下时整组一起换行 */
 .composer-actions { display: flex; align-items: center; gap: 2px; flex: none; }
 @keyframes composer-recording { 50% { opacity: 0.5; } }
@@ -1520,7 +1547,9 @@ code, pre, .mono { font-family: var(--mono); }
 .btn:hover:not(:disabled) { background: var(--bg-hover); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn.primary { background: linear-gradient(135deg, var(--brand), #9d54ff); border-color: transparent; color: #fff; }
-.btn.primary:hover:not(:disabled) { filter: brightness(1.1); }
+/* 主按钮 hover 只提亮、不换底：上面的通用 `.btn:hover` 会把背景改成 --bg-hover
+   （浅色主题下接近纯白，而文字是白的），所以这里必须把品牌渐变重新写回来。 */
+.btn.primary:hover:not(:disabled) { background: linear-gradient(135deg, var(--brand), #9d54ff); filter: brightness(1.1); }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--text-muted); }
 .btn.ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
 .btn.danger { color: var(--danger); border-color: rgba(248, 113, 113, 0.35); }
@@ -1563,6 +1592,9 @@ code, pre, .mono { font-family: var(--mono); }
 .icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 /* 「已开启」态：实心品牌底 + 白色线条图标，一眼看出这个开关是开着的 */
 .icon-btn.on { color: #fff; background: var(--brand); border-color: transparent; }
+/* 已开启的图标按钮 hover 保持品牌底：通用 `.icon-btn:hover` 会把它改成 --bg-hover
+   （浅色主题下接近纯白），紫色状态就看不出来了；用提亮一档表达可点。 */
+.icon-btn.on:hover:not(:disabled) { color: #fff; background: var(--brand); border-color: transparent; filter: brightness(1.1); }
 
 .pill { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; padding: 2px 9px; border-radius: 20px; background: var(--bg-hover); color: var(--text-muted); font-weight: 550; }
 /* 平铺视图里「同一份库技能挂到多个内核」的跳转徽章：可点，点了切到那一行的详情。 */
@@ -2123,7 +2155,7 @@ code, pre, .mono { font-family: var(--mono); }
 .collab-agent-chip:hover { border-color: var(--brand); background: var(--bg-hover); }
 .collab-agent-chip:active { cursor: grabbing; }
 
-.collab-workbench { display: grid; grid-template-columns: minmax(0, 1fr) 330px; flex: 1; min-height: 0; }
+.collab-workbench { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 330px; flex: 1; min-height: 0; }
 .collab-canvas {
   position: relative; overflow: auto; min-height: 0;
   background-color: var(--canvas-bg);
@@ -2211,9 +2243,54 @@ code, pre, .mono { font-family: var(--mono); }
 .collab-port-out { cursor: crosshair; }
 
 .collab-inspector {
-  border-left: 1px solid var(--border); overflow: auto; padding: 16px 16px 30px;
-  display: flex; flex-direction: column; gap: 16px; background: rgba(23, 22, 42, 0.45);
+  border-left: 1px solid var(--border); overflow: hidden; padding: 0;
+  display: flex; flex-direction: column; min-height: 0; background: rgba(23, 22, 42, 0.45);
 }
+/* 面板内容自己滚：外框可以带折叠把手，滚动的只有下面的内容区。 */
+.collab-inspector-content {
+  flex: 1; min-height: 0; overflow: auto;
+  padding: 16px 16px 30px; display: flex; flex-direction: column; gap: 16px;
+}
+/* 收起时只隐藏内容、不卸载：面板里的选择器 / 滚动位置留着，展开不用重来。 */
+.collab-inspector.collapsed .collab-inspector-content { display: none; }
+
+/* 窄屏（由 CollabSettingsPanel 按工作台自身宽度加 .narrow）：属性栏不再是网格第二列，
+   而是贴在画布内部的底部抽屉 —— 展开时遮住画布下半部分，收起时只留一条把手。
+   这样窄窗里画布仍有完整宽度，流程图不再被一条常驻底栏吃掉。 */
+.collab-workbench.narrow { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.collab-workbench.narrow .collab-inspector {
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 6;
+  max-height: min(58%, 460px);
+  border-left: none; border-top: 1px solid var(--border);
+  background: var(--bg-panel); box-shadow: 0 -12px 28px rgba(0, 0, 0, 0.3);
+}
+.collab-workbench.narrow .collab-inspector.collapsed {
+  max-height: none;
+  background: var(--canvas-hud-bg); backdrop-filter: blur(10px);
+  box-shadow: 0 -6px 18px rgba(0, 0, 0, 0.22);
+}
+.collab-inspector-handle {
+  flex: none; width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 9px 14px; border: none; background: transparent; color: var(--text);
+  font-size: 12px; cursor: pointer; text-align: left;
+}
+.collab-inspector-handle:hover { background: var(--bg-hover); }
+.collab-inspector-handle-label { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.collab-inspector-handle-icon { display: inline-flex; align-items: center; color: var(--brand); flex: none; }
+.collab-inspector-handle-text {
+  font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.collab-inspector-handle-action {
+  display: inline-flex; align-items: center; gap: 5px;
+  color: var(--text-dim); font-size: 11.5px; white-space: nowrap; flex: none;
+}
+/* 展开 / 收起的小三角（纯 CSS，不占 emoji 名额）。 */
+.collab-inspector-handle-chev {
+  width: 0; height: 0; flex: none;
+  border-left: 4px solid transparent; border-right: 4px solid transparent;
+  border-top: 5px solid currentColor;
+}
+.collab-inspector-handle-chev.up { border-top: none; border-bottom: 5px solid currentColor; }
 .collab-inspector-head { display: flex; align-items: center; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
 .collab-inspector-title { font-weight: 600; font-size: 14px; }
 .collab-section { display: flex; flex-direction: column; gap: 12px; }
@@ -2238,7 +2315,6 @@ code, pre, .mono { font-family: var(--mono); }
   .skill-shell { grid-template-columns: 1fr; }
   .collab-shell, .collab-settings { grid-template-columns: 1fr; }
   .collab-list { display: none; }
-  .collab-workbench { grid-template-columns: 1fr; }
   .collab-drawer-body { grid-template-columns: 1fr; }
   .collab-tree { border-right: none; border-bottom: 1px solid var(--border); max-height: 38%; }
   .collab-detail-grid { grid-template-columns: 1fr; }
@@ -2250,7 +2326,6 @@ code, pre, .mono { font-family: var(--mono); }
   }
   .collab-agent-panel-head { flex-wrap: wrap; }
   .collab-agent-panel-close { margin-left: auto; }
-  .collab-inspector { border-left: none; border-top: 1px solid var(--border); }
   .chat-list { display: none; }
   .form-grid { grid-template-columns: 1fr; }
   .form-grid .span-2 { grid-column: span 1; }
@@ -2899,10 +2974,12 @@ code, pre, .mono { font-family: var(--mono); }
   color: var(--text-muted); font-weight: 600; line-height: 1;
   background: var(--bg-hover);
 }
-/* 没有成员时的兜底图标（新组 / 智能体列表还没到）：同样大小的圆片 */
-.team-avatar-stack.empty {
-  display: grid; place-items: center; border-radius: 50%;
-  background: var(--bg-panel); border: 1px solid var(--border);
+/* 没有成员时的兜底图标（新组 / 智能体列表还没到）：
+   只放一枚跟文字同色的协作图标，不画空头像圆。修饰类不能叫 `.empty` ——
+   那会撞上全局空状态 `.empty` 的 `padding: 60px 20px`，
+   把 40px 的头像撑成一条竖椭圆。 */
+.team-avatar-stack.team-avatar-stack-empty {
+  display: grid; place-items: center; color: var(--text-dim);
 }
 
 /* 全屏看原图：蒙层铺满，图片居中且不超出视口；点蒙层或按 Esc 关闭 */

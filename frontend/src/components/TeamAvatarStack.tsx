@@ -13,6 +13,7 @@
  * 样式类 `team-avatar-stack` 在 index.css / mobile.css 各写一份、逐字一致。
  */
 import { AgentAvatar } from './AgentAvatar'
+import { WorkspaceGroupIcon } from './Icons'
 import type { AgentProfile, CollabTeam } from '../lib/types'
 
 /** 头像堆叠：`teams` 与 `agents` 都来自各自的列表接口，按 `agent_profile_id` 对上号。 */
@@ -41,15 +42,17 @@ export function TeamAvatarStack({
     if (agent) members.push(agent)
   }
 
-  // 没有智能体可显示（新组 / 智能体列表还没加载）时退回原来的握手图标，卡片不会空一块。
+  // 没有智能体可显示（新组 / 智能体列表还没加载）时放一枚淡淡的协作图标：
+  // 不画空头像圆，也不再用 emoji —— 空圆看起来像加载失败，
+  // emoji 还会因系统字体缺失变成豆腐块。
   if (members.length === 0) {
     return (
       <span
-        className="team-avatar-stack empty"
-        style={{ width: size, height: size, fontSize: Math.round(size * 0.47) }}
+        className="team-avatar-stack team-avatar-stack-empty"
+        style={{ width: size, height: size }}
         aria-hidden="true"
       >
-        🤝
+        <WorkspaceGroupIcon size={Math.round(size * 0.6)} />
       </span>
     )
   }

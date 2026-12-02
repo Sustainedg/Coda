@@ -1,5 +1,7 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { AuthUser, MessagePart } from '../lib/types'
+import { copyText } from '../lib/clipboard'
+import { formatElapsedSeconds, formatMessageTime } from '../lib/datetime'
 import { extractImagePaths, isImagePath, splitAttachmentBlock, useMediaUrl } from '../lib/media'
 import { stripTaskCardFence } from '../lib/taskCardFence'
 import { MarkdownView } from './MarkdownView'
@@ -15,7 +17,7 @@ export interface RenderMessage {
   status: string
   error?: string | null
   usage?: Record<string, unknown>
-  /** 消息创建时间（导出对话时写进文件；界面上不显示） */
+  /** 消息创建时间：气泡底部显示，导出对话时也写进文件 */
   created_at?: string | null
   streaming?: boolean
   logs?: string[]
@@ -50,6 +52,15 @@ export function MessageView({ message, avatar, avatarPreset, avatarFile, agentId
   finalOnly?: boolean
 }) {
   const isUser = message.role === 'user'
+  /** 复制按钮的短暂反馈（已复制 / 失败）：1.6 秒后回到「复制」 */
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const copyTimerRef = useRef<number | null>(null)
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current)
+    },
+    [],
+  )
   // 发消息时附件被后端写进正文末尾的「📎 附件」清单；这里把它拆出来，图片画缩略图，
   // 正文照常渲染 —— 否则自己发出去的图，在气泡里只剩一行看不到的路径。
   const split = isUser
@@ -108,6 +119,28 @@ export function MessageView({ message, avatar, avatarPreset, avatarFile, agentId
   // 最终正文里提到的生成图片：只从这一段提取（图片属于回复内容，不算「过程」）。
   const finalImagePaths = finalTextPart ? extractImagePaths(finalTextPart.text ?? '') : []
 
+  // 复制按钮复制「当前气泡里看得见的正文」：普通模式是全部正文段，「只看最终回复」时
+  // 只复制最终回复；用户消息不复制正文末尾的附件内部清单。没有可见文字就不出按钮。
+  // 流式输出中不提供复制：内容还在变，复制到的半截文字没有意义。
+  const copyableText = message.streaming
+    ? ''
+    : (isUser
+      ? bodyText
+      : finalOnly
+        ? (finalTextPart?.text ?? '')
+        : visibleTimeline
+            .filter((part) => part.kind === 'text')
+            .map((part) => part.text ?? '')
+            .join('\n\n')
+    ).trim()
+  const createdLabel = formatMessageTime(message.created_at)
+  const copyMessage = async () => {
+    const ok = await copyText(copyableText)
+    setCopyState(ok ? 'copied' : 'failed')
+    if (copyTimerRef.current != null) window.clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = window.setTimeout(() => setCopyState('idle'), 1600)
+  }
+
   return (
     <div className={`bubble-row${isUser ? ' user' : ''}`}>
       <div className={`avatar${isUser ? ' user' : ''}`}>
@@ -128,7 +161,7 @@ export function MessageView({ message, avatar, avatarPreset, avatarFile, agentId
           <>
             {/* 运行中：无论正在推理 / 调工具 / 吐字，一律只有思考气泡 ——
                 中途亮字再消失会像出了 bug，索性等跑完一次性亮最终回复。 */}
-            {message.streaming && <ThinkingBubble />}
+            {message.streaming && <ThinkingBubble startedAt={message.created_at} timed />}
             {!message.streaming && finalTextPart && (
               <>
                 {/* 被藏起来的段落统计：让用户知道有东西被藏了（答案偶尔落在中间段），一键可切回。
@@ -193,6 +226,31 @@ export function MessageView({ message, avatar, avatarPreset, avatarFile, agentId
 
             {message.error && <div className="banner err" style={{ marginTop: 8 }}>{message.error}</div>}
           </>
+        )}
+
+        {(createdLabel || copyableText) && (
+          <div className="bubble-foot">
+            {createdLabel && (
+              <time
+                className="bubble-time"
+                dateTime={message.created_at ?? undefined}
+                title={exactTime(message.created_at)}
+              >
+                {createdLabel}
+              </time>
+            )}
+            {copyableText && (
+              <button
+                type="button"
+                className="bubble-copy"
+                onClick={() => void copyMessage()}
+                aria-label="复制这条消息"
+                title="复制这条消息"
+              >
+                {copyState === 'copied' ? '已复制 ✓' : copyState === 'failed' ? '复制失败' : '复制'}
+              </button>
+            )}
+          </div>
         )}
       </div>
     </div>
@@ -443,15 +501,39 @@ function AttachmentGallery({ paths }: { paths: string[] }) {
  * AI 还没吐出正文（在思考 / 调工具）时的等待气泡：三个品牌色小点依次升起再落下。
  * 以前这里是一个一闪一闪的「▍」输入光标，硬闪像坏的输入框；换成这个柔和得多。
  * 正文一旦开始流出，光标由 `.bubble-body.streaming::after` 那条渐变竖条接手。
+ *
+ * `timed` 打开时旁边带一个运行计时（「只看最终回复」模式用）：优先拿消息的
+ * `created_at` 当起点，刷新 / 重连后也不会从 0 重新数；没有时间戳时以挂载时刻起算。
  */
-function ThinkingBubble() {
+function ThinkingBubble({ startedAt, timed = false }: { startedAt?: string | null; timed?: boolean }) {
+  const mountedAtRef = useRef(Date.now())
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!timed) return
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [timed])
+  const start = startedAt ? Date.parse(startedAt) : mountedAtRef.current
+  const elapsed = Number.isFinite(start) ? (now - start) / 1000 : 0
   return (
     <div className="bubble-body thinking-bubble" role="status" aria-label="正在生成回复">
       <span className="thinking-dot" />
       <span className="thinking-dot" />
       <span className="thinking-dot" />
+      {timed && (
+        <span className="thinking-timer" aria-hidden>
+          {formatElapsedSeconds(elapsed)}
+        </span>
+      )}
     </div>
   )
+}
+
+/** 气泡底部时间的完整版（鼠标悬停看精确到秒的本地时间）；解析失败就不给 title。 */
+function exactTime(iso?: string | null): string | undefined {
+  if (!iso) return undefined
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) ? undefined : date.toLocaleString()
 }
 
 /** 折叠箭头：收起时指右，展开时转 90°。纯装饰，点击由原生 details 处理。 */

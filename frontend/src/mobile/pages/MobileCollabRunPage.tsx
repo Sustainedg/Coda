@@ -564,7 +564,14 @@ export function MobileCollabRunPage() {
             return {
               id: step.id,
               label: '你',
-              message: { id: step.id, role: 'user' as const, content: step.content, parts: [], status: 'complete' },
+              message: {
+                id: step.id,
+                role: 'user' as const,
+                content: step.content,
+                parts: [],
+                status: 'complete',
+                created_at: step.started_at,
+              },
             }
           }
           const node = graph?.nodes.find((item) => item.key === step.role_key)
@@ -581,6 +588,7 @@ export function MobileCollabRunPage() {
               status: step.status,
               error: step.error,
               usage: step.usage,
+              created_at: step.started_at,
               // 详情不再携带 parts 本体：点开「过程」折叠块时按需拉这一步的完整流水
               loadParts: () => api.getCollabStepParts(step.run_id, step.id).then((r) => r.parts),
               partsCount: step.parts_count ?? 0,
@@ -594,7 +602,14 @@ export function MobileCollabRunPage() {
           ? {
               id: row.id,
               label: '你',
-              message: { id: row.id, role: 'user' as const, content: row.content, parts: [], status: 'complete' },
+              message: {
+                id: row.id,
+                role: 'user' as const,
+                content: row.content,
+                parts: [],
+                status: 'complete',
+                created_at: row.created_at,
+              },
             }
           : {
               id: row.id,
@@ -608,6 +623,7 @@ export function MobileCollabRunPage() {
                 status: row.status,
                 error: row.error,
                 usage: row.usage,
+                created_at: row.created_at,
               },
               // 这条 CEO 消息把新要求同步进了工单：气泡下方挂小卡片，点开看完整工单。
               ticketUpdate: ticketUpdateOf(row.meta),

@@ -53,6 +53,8 @@ interface LiveTurn extends AgentStreamState {
   userText: string
   /** 这一轮用户消息带上的附件（rel_path）：落库前先把缩略图画进「你」的气泡里 */
   userAttachments: string[]
+  /** 本轮开始时间（ISO）：气泡底部时间与「只看最终回复」的运行计时用 */
+  createdAt: string
   /** @ 召唤轮：正在回答的智能体名（气泡上亮「✦ 某某正在回答」） */
   summonName?: string
   /** @ 召唤轮：被召唤者的老 emoji 字段（已下线，仅作兜底种子；气泡左侧也跟着换人） */
@@ -397,6 +399,8 @@ export function MobileChatPage() {
       // 用户消息已经在数据库里（详情会拉到），这里只渲染正在生成的助手回复。
       userText: '',
       userAttachments: [],
+      // 运行快照只带已运行秒数：反推开始时刻，重连后的气泡时间和计时才不会从 0 重来。
+      createdAt: new Date(Date.now() - Math.max(0, activeRun.elapsed_seconds) * 1000).toISOString(),
       summonName: runIsSummon ? activeRun.agent_name : undefined,
       summonAvatar: runIsSummon ? activeRun.agent_avatar ?? undefined : undefined,
       summonAvatarPreset: runIsSummon ? activeRun.agent_avatar_preset ?? undefined : undefined,
@@ -493,6 +497,7 @@ export function MobileChatPage() {
       ...emptyAgentStream(),
       userText: regenerate ? '' : content,
       userAttachments: regenerate ? [] : pending.map((item) => item.rel_path),
+      createdAt: new Date().toISOString(),
       summonName: summonAgent?.name,
       summonAvatar: summonAgent?.avatar,
       summonAvatarPreset: summonAgent?.avatar_preset,
@@ -960,6 +965,7 @@ export function MobileChatPage() {
         status: live.error ? 'error' : 'streaming',
         error: live.error,
         usage: live.usage,
+        created_at: live.createdAt,
         streaming: live.status === 'running',
         logs: live.logs,
       }
@@ -1109,6 +1115,7 @@ export function MobileChatPage() {
               content: composeWithAttachments(live.userText, live.userAttachments),
               parts: [],
               status: 'complete',
+              created_at: live.createdAt,
             }}
             user={user}
           />

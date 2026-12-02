@@ -147,7 +147,14 @@ export function CollabAgentThread({
     if (entry.kind === 'user') {
       threadItems.push({
         id: entry.id,
-        message: { id: entry.id, role: 'user', content: entry.text ?? '', parts: [], status: 'complete' },
+        message: {
+          id: entry.id,
+          role: 'user',
+          content: entry.text ?? '',
+          parts: [],
+          status: 'complete',
+          created_at: entry.startedAt,
+        },
       })
       continue
     }
@@ -220,6 +227,7 @@ export function CollabAgentThread({
         status: step.status,
         error: step.error,
         usage: step.usage,
+        created_at: step.started_at,
         // 详情不再携带 parts 本体：点开「过程」折叠块时按需拉这一步的完整流水
         loadParts: () => api.getCollabStepParts(step.run_id, step.id).then((r) => r.parts),
         partsCount: step.parts_count ?? 0,

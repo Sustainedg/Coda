@@ -187,32 +187,3 @@ export function exportTraceFile(
     URL.revokeObjectURL(url)
   }
 }
-
-/**
- * 复制一段文本：优先剪贴板 API，失败退回临时 textarea + execCommand
- * （Webkit 全屏 / 非安全上下文里 clipboard 会拿不到权限）。
- */
-export async function copyTraceText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-  } catch {
-    // 落到下面的兜底
-  }
-  try {
-    const area = document.createElement('textarea')
-    area.value = text
-    area.setAttribute('readonly', '')
-    area.style.position = 'fixed'
-    area.style.opacity = '0'
-    document.body.appendChild(area)
-    area.select()
-    const ok = document.execCommand('copy')
-    area.remove()
-    return ok
-  } catch {
-    return false
-  }
-}

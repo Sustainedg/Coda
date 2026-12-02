@@ -362,6 +362,8 @@ code, pre, .mono { font-family: var(--mono); }
 .m-icon-btn:active { background: var(--bg-hover); color: var(--text); }
 /* 顶栏里的「已开启」态：目前只有朗读开关用 —— 实心品牌底 + 白色线条图标，一眼看出会不会出声 */
 .m-icon-btn.on { color: #fff; background: var(--brand); border-color: transparent; }
+/* 已开启的实心品牌按钮按下时保持品牌底：不依赖 `.on` 与 `:active` 的书写先后顺序 */
+.m-icon-btn.on:active { background: var(--brand); color: #fff; border-color: transparent; }
 .m-icon-btn:disabled { opacity: 0.4; }
 
 /* ---------- 左侧抽屉：主导航 + 对话列表（移动端唯一的主导航，无底部 Tab） ---------- */
@@ -533,6 +535,9 @@ code, pre, .mono { font-family: var(--mono); }
 .btn:active:not(:disabled) { background: var(--bg-hover); }
 .btn:disabled { opacity: 0.45; }
 .btn.primary { background: linear-gradient(135deg, var(--brand), #9d54ff); border-color: transparent; color: #fff; }
+/* 主按钮按下只提亮、不换底：上面的通用 `.btn:active` 会把背景改成 --bg-hover
+   （浅色主题下接近纯白，而文字是白的），所以这里必须把品牌渐变重新写回来。 */
+.btn.primary:active:not(:disabled) { background: linear-gradient(135deg, var(--brand), #9d54ff); filter: brightness(1.1); }
 .btn.ghost { background: transparent; border-color: transparent; color: var(--text-muted); }
 .btn.danger { color: var(--danger); border-color: rgba(248, 113, 113, 0.35); background: rgba(248, 113, 113, 0.08); }
 .btn.sm { min-height: 32px; padding: 5px 11px; font-size: 12.5px; }
@@ -977,6 +982,25 @@ code, pre, .mono { font-family: var(--mono); }
   padding: 10px 12px; font-size: 14.5px; line-height: 1.62; overflow-wrap: anywhere;
 }
 .bubble-row.user .bubble-body { background: linear-gradient(135deg, rgba(217, 79, 208, 0.18), rgba(123, 92, 255, 0.12)); border-color: rgba(217, 79, 208, 0.32); }
+/* 气泡底部：发送时间常显，复制按钮在桌面端悬停 / 键盘聚焦时才出现。
+   触屏没有 hover：用 `@media (hover: hover)` 包住隐藏规则，手机上按钮直接可见。 */
+.bubble-foot {
+  display: flex; align-items: center; gap: 7px; margin-top: 4px;
+  min-height: 18px; font-size: 11px; color: var(--text-dim);
+}
+.bubble-row.user .bubble-foot { justify-content: flex-end; }
+.bubble-time { font-variant-numeric: tabular-nums; }
+.bubble-copy {
+  padding: 0 6px; border: 1px solid transparent; border-radius: 999px;
+  background: none; color: var(--text-dim); font: inherit; font-size: 11px;
+  line-height: 16px; cursor: pointer;
+}
+.bubble-copy:hover { color: var(--text); border-color: var(--border); background: var(--bg-hover); }
+@media (hover: hover) {
+  .bubble-copy { opacity: 0; transition: opacity 0.15s ease; }
+  .bubble-row:hover .bubble-copy,
+  .bubble-row:focus-within .bubble-copy { opacity: 1; }
+}
 /* 正文正在流式输出时的尾光标：一条品牌色渐变竖条在缓缓呼吸，替掉原来硬闪的「▍」。
    （AI 还没出正文、只在思考 / 调工具时走的是 `.thinking-bubble` 那三点动画。） */
 .bubble-body.streaming::after {
@@ -998,6 +1022,8 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .thinking-dot:nth-child(2) { animation-delay: 0.16s; }
 .thinking-dot:nth-child(3) { animation-delay: 0.32s; }
+/* 「只看最终回复」时的运行计时：小点右侧的小字，等宽数字避免每秒跳动时抖动。 */
+.thinking-timer { margin-left: 3px; font-size: 11.5px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
 @keyframes thinking-wave {
   0%, 60%, 100% { transform: translateY(0) scale(1); opacity: 0.4; }
   30% { transform: translateY(-5px) scale(1.08); opacity: 1; }
@@ -1225,6 +1251,12 @@ code, pre, .mono { font-family: var(--mono); }
 .composer-tool.send { color: #fff; background: var(--brand); font-size: 15px; }
 .composer-tool.send:disabled { background: var(--bg-hover); color: var(--text-dim); }
 .composer-tool.stop { color: #fff; background: var(--danger); font-size: 13px; }
+/* 变体按钮按下时保持各自底色：上面的通用 :active 会把背景统一改成 --bg-hover
+   （浅色主题下接近纯白），把发送 / 停止 / 录音 / 齿轮的语义色盖掉。 */
+.composer-tool.send:active:not(:disabled) { background: var(--brand); }
+.composer-tool.stop:active:not(:disabled) { background: var(--danger); }
+.composer-tool.on:active:not(:disabled) { background: rgba(248, 113, 113, 0.22); }
+.composer-tool.open:active:not(:disabled) { background: var(--brand-soft); }
 /* 框内右侧一组（模型胶囊 + 语音 + 发送 / 停止）：自成一块，窄屏放不下时整组一起换行 */
 .composer-actions { display: flex; align-items: center; gap: 2px; flex: none; }
 @keyframes composer-recording { 50% { opacity: 0.5; } }
@@ -1836,10 +1868,12 @@ code, pre, .mono { font-family: var(--mono); }
   color: var(--text-muted); font-weight: 600; line-height: 1;
   background: var(--bg-hover);
 }
-/* 没有成员时的兜底图标（新组 / 智能体列表还没到）：同样大小的圆片 */
-.team-avatar-stack.empty {
-  display: grid; place-items: center; border-radius: 50%;
-  background: var(--bg-panel); border: 1px solid var(--border);
+/* 没有成员时的兜底图标（新组 / 智能体列表还没到）：
+   只放一枚跟文字同色的协作图标，不画空头像圆。修饰类不能叫 `.empty` ——
+   那会撞上全局空状态 `.empty` 的 `padding: 60px 20px`，
+   把 40px 的头像撑成一条竖椭圆。 */
+.team-avatar-stack.team-avatar-stack-empty {
+  display: grid; place-items: center; color: var(--text-dim);
 }
 
 /* 全屏看原图：蒙层铺满，图片居中且不超出视口；点蒙层或按 Esc 关闭 */

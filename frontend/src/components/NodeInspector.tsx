@@ -9,6 +9,7 @@ import { useState } from 'react'
 import type { ReactNode } from 'react'
 import type { CollabSelection } from './CollabCanvas'
 import { AgentAvatar } from './AgentAvatar'
+import { SettingsIcon } from './Icons'
 import { SkillPicker } from './SkillPicker'
 import { McpPicker } from './McpPicker'
 import { Modal } from './Modal'
@@ -33,42 +34,73 @@ interface Props {
   onRenameNode: (oldKey: string, newKey: string) => void
   onDeleteNode: (key: string) => void
   onDeleteEdge: (id: string) => void
+  /** 窄屏下属性栏变成画布内的底部抽屉：显示折叠 / 展开把手 */
+  narrow?: boolean
+  /** 窄屏下是否收起（收起时只留一条把手） */
+  collapsed?: boolean
+  onToggleCollapsed?: () => void
 }
 
 export function NodeInspector({
   draft, selection, agents, skills, mcpServers, types, issues,
   onPatchTeam, onPatchNode, onPatchEdge, onRenameNode, onDeleteNode, onDeleteEdge,
+  narrow = false, collapsed = false, onToggleCollapsed,
 }: Props) {
   const node = selection?.kind === 'node' ? draft.nodes.find((item) => item.key === selection.id) : undefined
   const edge = selection?.kind === 'edge' ? draft.edges.find((item) => item.id === selection.id) : undefined
+  const nodeAgent = node ? agents.find((item) => item.id === node.agent_profile_id) : undefined
+  /** 把手上的标题：收起后至少还能看出当前是在调什么。 */
+  const panelLabel = node ? node.label || nodeAgent?.name || node.key : edge ? '连线' : '协作组设置'
+  const folded = narrow && collapsed
 
   return (
-    <aside className="collab-inspector">
-      {node ? (
-        <NodePanel
-          node={node}
-          nodes={draft.nodes}
-          entryKey={draft.entry_key}
-          agents={agents}
-          skills={skills}
-          mcpServers={mcpServers}
-          types={types}
-          issues={issues}
-          onPatch={(patch) => onPatchNode(node.key, patch)}
-          onRename={(next) => onRenameNode(node.key, next)}
-          onDelete={() => onDeleteNode(node.key)}
-          onSetEntry={() => onPatchTeam({ entry_key: node.key })}
-        />
-      ) : edge ? (
-        <EdgePanel
-          edge={edge}
-          nodes={draft.nodes}
-          onPatch={(patch) => onPatchEdge(edge.id, patch)}
-          onDelete={() => onDeleteEdge(edge.id)}
-        />
-      ) : (
-        <TeamPanel draft={draft} issues={issues} onPatchTeam={onPatchTeam} />
+    <aside className={`collab-inspector${narrow ? ' narrow' : ''}${folded ? ' collapsed' : ''}`}>
+      {narrow && (
+        <button
+          type="button"
+          className="collab-inspector-handle"
+          onClick={onToggleCollapsed}
+          aria-expanded={!folded}
+          aria-controls="collab-inspector-content"
+          title={folded ? '展开设置面板' : '收起设置面板'}
+        >
+          <span className="collab-inspector-handle-label">
+            <span className="collab-inspector-handle-icon"><SettingsIcon size={14} /></span>
+            <span className="collab-inspector-handle-text">{panelLabel}</span>
+          </span>
+          <span className="collab-inspector-handle-action">
+            {folded ? '展开' : '收起'}
+            <span className={`collab-inspector-handle-chev${folded ? ' up' : ''}`} aria-hidden="true" />
+          </span>
+        </button>
       )}
+      <div className="collab-inspector-content" id="collab-inspector-content">
+        {node ? (
+          <NodePanel
+            node={node}
+            nodes={draft.nodes}
+            entryKey={draft.entry_key}
+            agents={agents}
+            skills={skills}
+            mcpServers={mcpServers}
+            types={types}
+            issues={issues}
+            onPatch={(patch) => onPatchNode(node.key, patch)}
+            onRename={(next) => onRenameNode(node.key, next)}
+            onDelete={() => onDeleteNode(node.key)}
+            onSetEntry={() => onPatchTeam({ entry_key: node.key })}
+          />
+        ) : edge ? (
+          <EdgePanel
+            edge={edge}
+            nodes={draft.nodes}
+            onPatch={(patch) => onPatchEdge(edge.id, patch)}
+            onDelete={() => onDeleteEdge(edge.id)}
+          />
+        ) : (
+          <TeamPanel draft={draft} issues={issues} onPatchTeam={onPatchTeam} />
+        )}
+      </div>
     </aside>
   )
 }

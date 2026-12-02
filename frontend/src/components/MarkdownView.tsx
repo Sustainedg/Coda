@@ -7,6 +7,7 @@ import {
 } from 'react'
 import Markdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { copyText } from '../lib/clipboard'
 import { resolveImageSrc, useMediaUrl } from '../lib/media'
 import { ZoomableImage } from './ZoomableImage'
 
@@ -78,12 +79,7 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
   }, [copyState])
 
   const copy = async () => {
-    try {
-      await copyText(code)
-      setCopyState('copied')
-    } catch {
-      setCopyState('failed')
-    }
+    setCopyState((await copyText(code)) ? 'copied' : 'failed')
   }
 
   return (
@@ -112,21 +108,4 @@ function childrenToText(value: ReactNode): string {
   if (Array.isArray(value)) return value.map(childrenToText).join('')
   if (isValidElement<{ children?: ReactNode }>(value)) return childrenToText(value.props.children)
   return ''
-}
-
-async function copyText(text: string) {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text)
-    return
-  }
-
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.style.position = 'fixed'
-  textarea.style.opacity = '0'
-  document.body.appendChild(textarea)
-  textarea.select()
-  const copied = document.execCommand('copy')
-  textarea.remove()
-  if (!copied) throw new Error('复制失败')
 }

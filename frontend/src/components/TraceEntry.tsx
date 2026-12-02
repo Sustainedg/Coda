@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ClipboardIcon } from './Icons'
+import { copyText } from '../lib/clipboard'
 import {
-  copyTraceText,
   formatDuration,
   formatTraceTime,
   traceSource,
@@ -40,7 +40,7 @@ export function TraceEntry({ event }: { event: TraceEvent }) {
   const shown = clipped ? [...lines.slice(0, JSON_PREVIEW_LINES), '…'] : lines
 
   const copy = async () => {
-    const ok = await copyTraceText(JSON.stringify(event, null, 2))
+    const ok = await copyText(JSON.stringify(event, null, 2))
     setCopied(ok)
     if (timerRef.current != null) window.clearTimeout(timerRef.current)
     timerRef.current = window.setTimeout(() => setCopied(false), 1600)

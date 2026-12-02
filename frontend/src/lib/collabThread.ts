@@ -13,6 +13,8 @@ export interface AgentThreadEntry {
   id: string
   kind: AgentThreadKind
   sequence: number
+  /** 这段话开始的时间（ISO）：气泡底部显示用；老数据缺省就不显示 */
+  startedAt?: string
   /** user / handoff：来源节点 key 与显示名（用户没有 key） */
   fromKey?: string
   fromLabel?: string
@@ -61,7 +63,7 @@ export function buildAgentThread({
 
   for (const step of steps) {
     if (step.role_key === nodeKey) {
-      entries.push({ id: step.id, kind: 'work', sequence: step.sequence, step })
+      entries.push({ id: step.id, kind: 'work', sequence: step.sequence, startedAt: step.started_at, step })
       continue
     }
     if (step.role_key === 'user') {
@@ -70,6 +72,7 @@ export function buildAgentThread({
           id: step.id,
           kind: 'user',
           sequence: step.sequence,
+          startedAt: step.started_at,
           fromLabel: '你',
           fromAvatar: '🧑',
           text: readableMessage(step.content),
@@ -92,6 +95,7 @@ export function buildAgentThread({
       kind: 'handoff',
       // 排在这一步之后、本岗位动手之前
       sequence: step.sequence + 0.5,
+      startedAt: step.started_at,
       fromKey: step.role_key,
       fromLabel: labelOf(step.role_key),
       fromAvatar: avatarOf(step.role_key),

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { AgentAvatar } from '../../components/AgentAvatar'
+import { AgentCreateDialog } from '../../components/AgentCreateDialog'
 import { CollapsibleGroup } from '../../components/CollapsibleGroup'
 import { StarIcon } from '../../components/Icons'
 import { api } from '../../lib/api'
@@ -16,6 +17,8 @@ export function MobileAgentsPage() {
   const navigate = useNavigate()
   const [agents, setAgents] = useState<AgentProfile[]>([])
   const [error, setError] = useState<string | null>(null)
+  // 新建智能体是弹窗（底部弹层）：只填基础信息，创建完进设定页完善。
+  const [creating, setCreating] = useState(false)
   const [testing, setTesting] = useState<{ agent: AgentProfile; result: TestResult | null; busy: boolean } | null>(null)
 
   const reload = useCallback(async () => {
@@ -147,7 +150,7 @@ export function MobileAgentsPage() {
         title="智能体"
         subtitle="内核 + 网关 + 模型 + 人格"
         actions={
-          <button className="m-icon-btn" onClick={() => navigate('/agents/new')} aria-label="新建智能体">
+          <button className="m-icon-btn" onClick={() => setCreating(true)} aria-label="新建智能体">
             ＋
           </button>
         }
@@ -161,7 +164,7 @@ export function MobileAgentsPage() {
             <div className="m-empty">
               <div className="m-empty-icon">🤖</div>
               <p>还没有智能体</p>
-              <button className="btn primary" onClick={() => navigate('/agents/new')}>
+              <button className="btn primary" onClick={() => setCreating(true)}>
                 ＋ 新建智能体
               </button>
             </div>
@@ -182,6 +185,17 @@ export function MobileAgentsPage() {
           )}
         </div>
       </div>
+
+      {creating && (
+        <AgentCreateDialog
+          onClose={() => setCreating(false)}
+          onCreated={(agent) => {
+            setCreating(false)
+            // 创建完直接进设定页：剩下的设定（网关、记忆、环境变量……）都在那里。
+            navigate(`/agents/${agent.id}`)
+          }}
+        />
+      )}
 
       {testing && (
         <MobileSheet title={`连通性测试 · ${testing.agent.name}`} onClose={() => setTesting(null)}>

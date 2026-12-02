@@ -1,4 +1,7 @@
 import { useId } from 'react'
+import type { KnowledgeBaseMode } from '../lib/types'
+
+export type { KnowledgeBaseMode } from '../lib/types'
 
 /**
  * 记忆字段编辑框：核心记忆 + 用户偏好（两端共用这一份）。
@@ -7,6 +10,9 @@ import { useId } from 'react'
  * （协作与 IM 同样生效）。字段有软上限（后端 `MAX_MEMORY_CHARS`）：这里只做
  * 纯前端的字符计数提示（超限变色），不叫 tokens——真实占用以「上下文用量」面板的
  * 后端口径为准，不在前端另起一套估算。
+ *
+ * 知识库（Basic Memory）开关另立一块：它管的是「挂不挂那个 MCP」，与「记住什么」
+ * 是两件事，拆开后各自说得清。
  */
 const MEMORY_HINT =
   '这段记忆会注入该智能体所有对话的最前方（协作与 IM 同样生效）。建议记长期有效的事实，临时内容放对话里说。'
@@ -21,10 +27,22 @@ type MemoryFieldProps = {
   onChange: (value: string) => void
   /** 移动端表单不用 form-grid 栅格：传 true 时不加 span-2（宽度交给外层） */
   flat?: boolean
+  /**
+   * 字段下方的说明。两个记忆字段的说明本来是同一句，整段贴两遍反而啰嗦 ——
+   * 分区里已经讲过一次，这里可以只留第一条（`null` = 不显示）。
+   */
+  hint?: string | null
 }
 
 /** 单个记忆字段：多行输入 + 字符数（超过软上限变色提醒，不拦截输入）。 */
-function MemoryField({ label, value, placeholder, onChange, flat = false }: MemoryFieldProps) {
+export function MemoryField({
+  label,
+  value,
+  placeholder,
+  onChange,
+  flat = false,
+  hint = MEMORY_HINT,
+}: MemoryFieldProps) {
   const inputId = useId()
   const over = value.length > MAX_MEMORY_CHARS
   return (
@@ -42,12 +60,10 @@ function MemoryField({ label, value, placeholder, onChange, flat = false }: Memo
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
       />
-      <span className="field-help">{MEMORY_HINT}</span>
+      {hint ? <span className="field-help">{hint}</span> : null}
     </div>
   )
 }
-
-export type KnowledgeBaseMode = 'shared' | 'private'
 
 type KnowledgeBaseFieldsProps = {
   enabled: boolean
@@ -58,23 +74,37 @@ type KnowledgeBaseFieldsProps = {
   mcpSupported: boolean
   /** 移动端表单：不占 span-2 */
   flat?: boolean
+  /**
+   * 字段标题。放在「知识库」分区里时传 `null` —— 标题已经写过分区名，
+   * 再重复一遍「知识库（Basic Memory）」只是噪音。
+   */
+  label?: string | null
 }
 
 /** 知识库启用 + 共享 / 独立模式（新建 / 编辑两处表单共用）。 */
-function KnowledgeBaseFields({
+export function KnowledgeBaseFields({
   enabled,
   mode,
   onEnabledChange,
   onModeChange,
   mcpSupported,
   flat = false,
+  label = '知识库（Basic Memory）',
 }: KnowledgeBaseFieldsProps) {
   return (
     <div className={`field${flat ? '' : ' span-2'}`}>
-      <label className="field-label">
-        知识库（Basic Memory）
-        {!mcpSupported && <span className="pill" style={{ marginLeft: 6 }}>当前内核不支持 MCP</span>}
-      </label>
+      {label ? (
+        <label className="field-label">
+          {label}
+          {!mcpSupported && <span className="pill" style={{ marginLeft: 6 }}>当前内核不支持 MCP</span>}
+        </label>
+      ) : (
+        !mcpSupported && (
+          <span className="field-label">
+            <span className="pill">当前内核不支持 MCP</span>
+          </span>
+        )
+      )}
       <label className="row" style={{ gap: 8, alignItems: 'center' }}>
         <input
           type="checkbox"
@@ -121,63 +151,5 @@ function KnowledgeBaseFields({
         </div>
       )}
     </div>
-  )
-}
-
-type MemoryFieldsProps = {
-  coreMemory: string
-  userPreferences: string
-  onCoreMemoryChange: (value: string) => void
-  onUserPreferencesChange: (value: string) => void
-  /** 知识库：不传则不展示这一块（保持旧调用方兼容）。 */
-  memoryEnabled?: boolean
-  memoryMode?: KnowledgeBaseMode
-  onMemoryEnabledChange?: (value: boolean) => void
-  onMemoryModeChange?: (value: KnowledgeBaseMode) => void
-  mcpSupported?: boolean
-  /** 移动端表单不用 form-grid 栅格：传 true 时字段不占 span-2 */
-  flat?: boolean
-}
-
-/** 核心记忆 + 用户偏好 + 知识库（新建 / 编辑两处表单共用）。 */
-export function MemoryFields({
-  coreMemory,
-  userPreferences,
-  onCoreMemoryChange,
-  onUserPreferencesChange,
-  memoryEnabled = false,
-  memoryMode = 'shared',
-  onMemoryEnabledChange,
-  onMemoryModeChange,
-  mcpSupported = true,
-  flat = false,
-}: MemoryFieldsProps) {
-  return (
-    <>
-      <MemoryField
-        label="核心记忆"
-        value={coreMemory}
-        placeholder="这个智能体要长期记住的重要事实：比如项目背景、约定、术语…"
-        onChange={onCoreMemoryChange}
-        flat={flat}
-      />
-      <MemoryField
-        label="用户偏好"
-        value={userPreferences}
-        placeholder="跨对话记住的用户习惯与喜好：比如称呼、语言偏好、输出风格…"
-        onChange={onUserPreferencesChange}
-        flat={flat}
-      />
-      {onMemoryEnabledChange && onMemoryModeChange && (
-        <KnowledgeBaseFields
-          enabled={memoryEnabled}
-          mode={memoryMode}
-          onEnabledChange={onMemoryEnabledChange}
-          onModeChange={onMemoryModeChange}
-          mcpSupported={mcpSupported}
-          flat={flat}
-        />
-      )}
-    </>
   )
 }

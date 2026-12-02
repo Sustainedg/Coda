@@ -132,6 +132,12 @@ TASK_CARD_STYLE_BANNER = (
 )
 DESKTOP_TASK_CARD_TUNING = "/* ---------- 桌面端：任务进度卡片"
 MOBILE_TASK_CARD_TUNING = "/* ---------- 移动端：任务进度卡片"
+#: 「智能体设定页」：分区卡片 + 标签图标（组件见 `components/AgentSettingsSection.tsx`）。
+AGENT_SETTINGS_STYLE_BANNER = (
+    "/* ================= 智能体设定页：分区卡片 + 标签图标（两端共用这一份）================= */"
+)
+DESKTOP_AGENT_SETTINGS_TUNING = "/* ---------- 桌面端：智能体设定页微调 ---------- */"
+MOBILE_AGENT_SETTINGS_TUNING = "/* ---------- 移动端：智能体设定页微调 ---------- */"
 
 
 def _shared_style_block(path: Path, banner: str, cut: str | None = None) -> str:
@@ -240,6 +246,27 @@ def test_collapsible_group_styles_are_identical_on_both_ends():
     # 关键规则必须真的在共享段里，不然「逐字一致」可能只是两边一起空着。
     assert ".collapse-head.open .collapse-caret" in desktop
     assert ".collapse-count" in desktop
+
+
+@needs_frontend
+def test_agent_settings_styles_are_identical_on_both_ends():
+    """智能体设定页的分区卡片样式两端各一份，共享段必须逐字一致。
+
+    `components/AgentSettingsSection.tsx` 两端共用；移动端不加载 index.css，
+    忘了同步那一边，手机上的卡片圆角、图标底色与标题间距就会跟桌面端不一样。
+    """
+    desktop = _shared_style_block(
+        FRONTEND / "src" / "index.css", AGENT_SETTINGS_STYLE_BANNER, DESKTOP_AGENT_SETTINGS_TUNING
+    )
+    mobile = _shared_style_block(
+        MOBILE_SRC / "mobile.css", AGENT_SETTINGS_STYLE_BANNER, MOBILE_AGENT_SETTINGS_TUNING
+    )
+    assert desktop == mobile, (
+        "index.css 与 mobile.css 的「智能体设定页」样式不一致：改了一边记得把另一边同步（共享段逐字一致）"
+    )
+    # 关键规则必须真的在共享段里，不然「逐字一致」可能只是两边一起空着。
+    for selector in (".as-section", ".as-section-title", ".as-section-hint", ".tab-icon"):
+        assert selector in desktop, f"智能体设定页共享样式段里少了 {selector}"
 
 
 @needs_frontend

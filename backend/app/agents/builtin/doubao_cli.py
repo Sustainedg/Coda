@@ -326,7 +326,7 @@ class DoubaoCliAgent(AgentDefinition):
             ],
         ),
         ConfigField("extra_args", "额外命令行参数", FieldType.STRING_LIST, advanced=True),
-        ConfigField("env", "环境变量", FieldType.KEYVALUE, advanced=True),
+        ConfigField("env", "环境变量", FieldType.KEYVALUE, advanced=True, group="env"),
     )
 
     # -- 登录状态 ------------------------------------------------------------

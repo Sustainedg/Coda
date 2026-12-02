@@ -8,10 +8,23 @@ interface Props {
   onChange: (next: Record<string, unknown>) => void
   /** 追加在「高级设置」里的额外字段（例如凭据编辑器），与适配器的高级项同一个折叠区。 */
   advancedExtra?: ReactNode
+  /**
+   * 直接摊开高级项，不再套一层「高级设置」折叠。
+   *
+   * 用在「环境变量」这类**整页都是高级项**的地方：那一页的字段全是环境变量，
+   * 再让用户点一次折叠区才能看到，等于多绕一道。
+   */
+  expandAdvanced?: boolean
 }
 
 /** 依据智能体的 `config_fields` schema 渲染表单 —— 新增智能体无需改动前端代码。 */
-export function DynamicForm({ fields, value, onChange, advancedExtra }: Props) {
+export function DynamicForm({
+  fields,
+  value,
+  onChange,
+  advancedExtra,
+  expandAdvanced = false,
+}: Props) {
   const [showAdvanced, setShowAdvanced] = useState(false)
   const basics = fields.filter((f) => !f.advanced)
   const advanced = fields.filter((f) => f.advanced)
@@ -25,21 +38,30 @@ export function DynamicForm({ fields, value, onChange, advancedExtra }: Props) {
           <Field key={field.key} field={field} value={value[field.key]} onChange={(v) => set(field.key, v)} />
         ))}
       </div>
-      {(advanced.length > 0 || advancedExtra) && (
-        <>
-          <button type="button" className="advanced-toggle" onClick={() => setShowAdvanced((v) => !v)}>
-            <span>{showAdvanced ? '▾' : '▸'}</span>
-            <span>高级设置（{advanced.length + (advancedExtra ? 1 : 0)}）</span>
-          </button>
-          {showAdvanced && (
-            <div className="form-grid">
-              {advanced.map((field) => (
-                <Field key={field.key} field={field} value={value[field.key]} onChange={(v) => set(field.key, v)} />
-              ))}
-              {advancedExtra}
-            </div>
-          )}
-        </>
+      {expandAdvanced ? (
+        <div className="form-grid">
+          {advanced.map((field) => (
+            <Field key={field.key} field={field} value={value[field.key]} onChange={(v) => set(field.key, v)} />
+          ))}
+          {advancedExtra}
+        </div>
+      ) : (
+        (advanced.length > 0 || advancedExtra) && (
+          <>
+            <button type="button" className="advanced-toggle" onClick={() => setShowAdvanced((v) => !v)}>
+              <span>{showAdvanced ? '▾' : '▸'}</span>
+              <span>高级设置（{advanced.length + (advancedExtra ? 1 : 0)}）</span>
+            </button>
+            {showAdvanced && (
+              <div className="form-grid">
+                {advanced.map((field) => (
+                  <Field key={field.key} field={field} value={value[field.key]} onChange={(v) => set(field.key, v)} />
+                ))}
+                {advancedExtra}
+              </div>
+            )}
+          </>
+        )
       )}
     </div>
   )

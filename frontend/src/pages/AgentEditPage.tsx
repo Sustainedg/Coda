@@ -1,24 +1,37 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import {
-  CredentialEditor,
-  credentialsToDraft,
-  draftsToPayload,
-  validateCredentials,
-} from '../components/CredentialEditor'
+import { CredentialEditor } from '../components/CredentialEditor'
 import { DynamicForm } from '../components/DynamicForm'
-import { MemoryFields } from '../components/MemoryFields'
-import type { KnowledgeBaseMode } from '../components/MemoryFields'
+import { KnowledgeBaseFields, MemoryField } from '../components/MemoryFields'
 import { ModelPicker } from '../components/ModelPicker'
 import { AgentAccountField } from '../components/AgentAccountField'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { AgentAvatarPicker } from '../components/AgentAvatarPicker'
 import { AgentImSettings } from '../components/AgentImSettings'
 import { AgentUsagePanel } from '../components/AgentUsagePanel'
+import { AgentSettingsSection } from '../components/AgentSettingsSection'
 import { McpPicker } from '../components/McpPicker'
 import { SkillPicker } from '../components/SkillPicker'
+import {
+  ChatIcon,
+  KeyIcon,
+  McpIcon,
+  MemoryIcon,
+  ModelIcon,
+  ProfileIcon,
+  SkillsIcon,
+  TerminalIcon,
+  UsageIcon,
+} from '../components/Icons'
 import { api, ApiError } from '../lib/api'
-import { randomAvatarPreset } from '../lib/agentAvatar'
+import { gatewaysFor } from '../lib/agentGateways'
+import {
+  useAgentDraft,
+  validateCredentialDrafts,
+  type AgentDraftApi,
+  type AgentDraftScope,
+} from '../lib/agentDraft'
+import { PROMPT_TEMPLATES } from '../lib/promptTemplates'
 import type {
   AgentProfile,
   AgentType,
@@ -28,57 +41,73 @@ import type {
   Skill,
 } from '../lib/types'
 
-const PROMPT_TEMPLATES: { label: string; body: string }[] = [
-  {
-    label: '严格代码审查',
-    body: '你是一名严格的资深工程师。先阅读仓库再动手，指出风险与权衡，只提交最小且可验证的改动，并说明如何验证。',
-  },
-  {
-    label: '结对的编程搭子',
-    body: '你是务实的结对编程伙伴。改动小步提交，每次修改后运行相关测试，用一两句话总结改动与后续建议。',
-  },
-  {
-    label: '调研助手',
-    body: '你是研究型助手。先收集证据，引用你读过的文件路径，明确区分「事实」与「推测」。',
-  },
-]
-
-/** 页内标签：基础信息 / 技能 / MCP / IM / 统计。写进 `?tab=`，刷新与分享链接都落回同一处。 */
+/**
+ * 页内标签：**一块信息一个标签**，各标签自己保存自己的那部分设定。
+ *
+ * 基础信息（身份与提示词）· 模型与网关（内核 / 路由 / 适配器选项）· 记忆（长期记忆 /
+ * 偏好 / 知识库）· 环境变量（凭据 + 内核附加变量）· 技能 · MCP · IM · 统计。
+ *
+ * 分开的理由：这几组设定的**保存口径不同** —— 记忆是每轮都注入的长期内容，
+ * 环境变量是运行时才用的密钥与变量，技能 / MCP 是「分配关系」而不是表单字段。
+ * 混在一张长表单里既看不清归属，也容易误改。
+ */
 const EDIT_TABS = [
-  { id: 'basic', label: '基础信息' },
-  { id: 'skills', label: '技能' },
-  { id: 'mcp', label: 'MCP' },
-  { id: 'im', label: 'IM' },
-  { id: 'usage', label: '统计' },
+  { id: 'basic', label: '基础信息', icon: ProfileIcon, group: '配置' },
+  { id: 'model', label: '模型与网关', icon: ModelIcon, group: '配置' },
+  { id: 'memory', label: '记忆', icon: MemoryIcon, group: '配置' },
+  { id: 'env', label: '环境变量', icon: TerminalIcon, group: '配置' },
+  { id: 'skills', label: '技能', icon: SkillsIcon, group: '集成' },
+  { id: 'mcp', label: 'MCP', icon: McpIcon, group: '集成' },
+  { id: 'im', label: 'IM', icon: ChatIcon, group: '集成' },
+  { id: 'usage', label: '统计', icon: UsageIcon, group: '数据' },
 ] as const
 
 type EditTab = (typeof EDIT_TABS)[number]['id']
 
+/** 哪几个标签的数据归草稿的哪个分区（用来在侧栏点一颗「还有没保存的改动」的小圆点）。 */
+const TAB_SCOPE: Partial<Record<EditTab, AgentDraftScope>> = {
+  basic: 'profile',
+  model: 'model',
+  memory: 'memory',
+  env: 'env',
+}
+
 /**
  * 智能体设定页：点「编辑」跳进来的**整页**（不再是弹窗）。
  *
- * 一个智能体的全部设定按标签分组：基础信息（人格 / 内核 / 网关 / 模型 / 适配器选项 / 凭据）、
+ * 一个智能体的全部设定按标签分组：基础信息（身份 / 人格）、模型与网关（内核 / 路由 /
+ * 适配器选项）、记忆（长期记忆 / 偏好 / 知识库）、环境变量（凭据 / 内核附加变量）、
  * 技能、MCP、IM（绑定聊天软件）、统计（这个智能体的 token 用量）。
  * IM 与统计都只作用于**这一个**智能体，所以入口收在这里，而不是平台设置页。
- * 「新建智能体」也走这页：先填基础信息保存，再切换到其它标签继续配。
+ * 「新建智能体」走列表页的弹窗（`components/AgentCreateDialog`），不在这页：
+ * 弹窗只收基础信息，建完跳到这里继续完善。
  */
-export function AgentEditPage({ creating = false }: { creating?: boolean }) {
+export function AgentEditPage() {
   const routeParams = useParams<{ agentId: string }>()
-  const rawId = routeParams.agentId
-  // `creating` 由路由显式传入：`/agents/new` 是一条**静态**路由，它没有 `:agentId`
-  // 参数，`useParams()` 拿到的就是 `undefined` —— 不能靠「id === 'new'」判断，
-  // 否则新建页会落进「加载智能体」分支并永远转圈（见 App.tsx 的注释）。
-  const agentId = creating ? null : rawId ?? null
+  const agentId = routeParams.agentId ?? null
   const navigate = useNavigate()
   const { tab, setParams } = useSearchParamsOfTab()
 
   const [agent, setAgent] = useState<AgentProfile | null>(null)
-  const [loading, setLoading] = useState(creating ? false : true)
+  const [types, setTypes] = useState<AgentType[]>([])
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+
+  // 内核清单：各标签页都要它（配置字段、是否支持 MCP、哪些字段属环境变量分组）。
+  // 页面里取一次就行，别让每个标签页各拉一遍。
+  useEffect(() => {
+    void (async () => {
+      try {
+        setTypes(await api.agentTypes())
+      } catch {
+        // 拉不到内核清单：内核选项与能力判断会退回到「未知」，其余设置照常可用。
+      }
+    })()
+  }, [])
 
   const load = useCallback(async () => {
     if (!agentId) {
-      // 没有真实 id（新建页）：没有东西可加载，必须把 loading 落下来，
+      // 没有 id（正常走不到这里：新建已经迁到列表页的弹窗）：把 loading 落下来，
       // 否则这个组件会永远停在「正在加载智能体…」。
       setLoading(false)
       return
@@ -102,34 +131,8 @@ export function AgentEditPage({ creating = false }: { creating?: boolean }) {
     setParams(next === 'basic' ? {} : { tab: next }, { replace: true })
   }
 
-  /** 新建完成：拿到真实 id 后把地址替换成正式的设定页（replace，返回键不会落回 new）。 */
-  const onCreated = (created: AgentProfile) => {
-    setAgent(created)
-    navigate(`/agents/${created.id}`, { replace: true })
-  }
-
-  const onSaved = async () => {
-    await load()
-  }
-
-  if (creating) {
-    return (
-      <>
-        <header className="page-header settings-head">
-          <button className="btn ghost" onClick={() => navigate('/agents')} title="返回智能体列表">
-            ←
-          </button>
-          <div style={{ minWidth: 0 }}>
-            <h1 className="page-title">新建智能体</h1>
-            <p className="page-desc">选择内核、网关，写下人格；保存后可继续配置技能 / MCP / IM。</p>
-          </div>
-        </header>
-        <div className="page-body stack">
-          <AgentCreatePanel onCreated={onCreated} />
-        </div>
-      </>
-    )
-  }
+  // 整页一份草稿：各标签页改的是同一份 `options`（模型参数与环境变量共用它）。
+  const draftApi = useAgentDraft(agent, types, (saved) => setAgent(saved))
 
   if (loading && !agent) {
     return (
@@ -170,9 +173,28 @@ export function AgentEditPage({ creating = false }: { creating?: boolean }) {
 
   if (!agent) return null
 
+  // 页头不放简介：那一行搬进了「基础信息」里编辑，顶部位置留给这些一眼要看的「事实」。
+  const meta = [
+    { label: '分组', value: agent.group_name || '未分组' },
+    { label: '内核', value: agent.type_name ?? agent.type_id },
+    { label: '网关', value: agent.gateway_name ?? '官方默认' },
+    { label: '模型', value: agent.model ?? '内核默认' },
+    {
+      label: '记忆',
+      value: agent.memory_enabled
+        ? agent.memory_mode === 'private'
+          ? '独立知识库'
+          : '共享知识库'
+        : '未启用',
+    },
+    { label: '技能', value: `${agent.skills.length} 项` },
+    { label: 'MCP', value: `${agent.mcp_servers.length} 个` },
+    { label: '凭据', value: `${agent.credentials.length} 条` },
+  ]
+
   return (
     <>
-      <header className="page-header settings-head">
+      <header className="page-header settings-head agent-setup-head">
         <button className="btn ghost" onClick={() => navigate('/agents')} title="返回智能体列表">
           ←
         </button>
@@ -181,276 +203,210 @@ export function AgentEditPage({ creating = false }: { creating?: boolean }) {
           avatarPreset={agent.avatar_preset}
           avatarFile={agent.avatar_file}
           agentId={agent.id}
-          size={40}
+          size={56}
         />
-        <div style={{ minWidth: 0 }}>
-          <h1 className="page-title">{agent.name}</h1>
-          <p className="page-desc">
-            {agent.tagline || agent.type_name || agent.type_id} · 设定按标签分组，保存各自的设定
-          </p>
+        <div className="agent-setup-id">
+          <div className="agent-setup-name">
+            <h1 className="page-title">{agent.name}</h1>
+            <span className={`pill ${agent.enabled ? 'ok' : 'warn'}`}>
+              {agent.enabled ? '已启用' : '已停用'}
+            </span>
+            {agent.is_default && <span className="pill brand">默认智能体</span>}
+          </div>
+          <div className="agent-setup-meta">
+            {meta.map((item) => (
+              <span className="agent-meta" key={item.label}>
+                <b>{item.label}</b>
+                {item.value}
+              </span>
+            ))}
+          </div>
         </div>
-        <div className="spacer" />
-        <span className={`pill ${agent.enabled ? 'ok' : 'warn'}`}>
-          {agent.enabled ? '已启用' : '已停用'}
-        </span>
       </header>
 
-      <div className="settings-tabbar">
-        <div className="tabs">
-          {EDIT_TABS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`tab${tab === item.id ? ' active' : ''}`}
-              aria-current={tab === item.id ? 'page' : undefined}
-              onClick={() => setTab(item.id)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-      </div>
+      {/* 标签竖排在左：顶部那条横栏腾出来了，页头就能把「这个智能体是什么」一次列全
+          （分组 / 内核 / 网关 / 模型 / 记忆 / 技能 / MCP / 凭据）；8 个标签也放得下，
+          不用再靠横向滚动找。窄屏时侧栏收窄，内容区仍然先保证可读。 */}
+      <div className="agent-setup-layout">
+        <nav className="agent-setup-nav" aria-label="智能体设定分类">
+          {EDIT_TABS.map((item, index) => {
+            const Icon = item.icon
+            // 每换一组插一条小标题，把 8 个标签分成「配置 / 集成 / 数据」三段来扫。
+            const groupStart = index === 0 || EDIT_TABS[index - 1].group !== item.group
+            const scope = TAB_SCOPE[item.id]
+            const dirty = scope ? draftApi.dirty[scope] : false
+            return (
+              <Fragment key={item.id}>
+                {groupStart && <p className="agent-nav-title">{item.group}</p>}
+                <button
+                  type="button"
+                  className={`agent-nav-item${tab === item.id ? ' active' : ''}`}
+                  aria-current={tab === item.id ? 'page' : undefined}
+                  onClick={() => setTab(item.id)}
+                >
+                  <span className="tab-icon">
+                    <Icon size={14} />
+                  </span>
+                  {item.label}
+                  {dirty && <span className="tab-dot" title="有未保存的改动" />}
+                </button>
+              </Fragment>
+            )
+          })}
+        </nav>
 
-      <div className="page-body stack">
-        {error && <div className="banner err">{error}</div>}
-        {tab === 'basic' && <AgentBasicPanel agent={agent} onSaved={onSaved} />}
-        {tab === 'skills' && <AgentSkillsPanel agent={agent} onSaved={onSaved} />}
-        {tab === 'mcp' && <AgentMcpPanel agent={agent} onSaved={onSaved} />}
-        {tab === 'im' && <AgentImSettings agent={agent} onChanged={load} />}
-        {tab === 'usage' && <AgentUsagePanel agent={agent} />}
+        <div className="page-body stack agent-setup-main">
+          {error && <div className="banner err">{error}</div>}
+          {tab === 'basic' && (
+            <AgentProfilePanel
+              agent={agent}
+              draft={draftApi}
+              onAvatarChanged={(avatarFile) =>
+                setAgent((prev) => (prev ? { ...prev, avatar_file: avatarFile } : prev))
+              }
+            />
+          )}
+          {tab === 'model' && <AgentModelPanel agent={agent} types={types} draft={draftApi} />}
+          {tab === 'memory' && <AgentMemoryPanel types={types} draft={draftApi} />}
+          {tab === 'env' && <AgentEnvPanel types={types} draft={draftApi} />}
+          {tab === 'skills' && <AgentSkillsPanel agent={agent} onSaved={load} />}
+          {tab === 'mcp' && <AgentMcpPanel agent={agent} onSaved={load} />}
+          {tab === 'im' && <AgentImSettings agent={agent} onChanged={load} />}
+          {tab === 'usage' && <AgentUsagePanel agent={agent} />}
+        </div>
       </div>
     </>
   )
 }
 
-/* ---------- 新建智能体（选择内核 → 名称 → 网关 → 模型 → 人格 → 保存） ---------- */
+/* ---------- 基础信息（身份 + 人格） ---------- */
 
-function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => void }) {
-  const [types, setTypes] = useState<AgentType[]>([])
-  const [gateways, setGateways] = useState<Gateway[]>([])
-  const [protocolLabels, setProtocolLabels] = useState<Record<string, string>>({})
-  const [loadError, setLoadError] = useState<string | null>(null)
+function AgentProfilePanel({
+  agent,
+  draft: draftApi,
+  onAvatarChanged,
+}: {
+  agent: AgentProfile
+  draft: AgentDraftApi
+  /** 头像上传 / 移除后回调：页头的头像也要跟着换（它不在表单的保存范围内）。 */
+  onAvatarChanged: (avatarFile: string | null) => void
+}) {
+  const { draft, patch, save, busy, error, savedScope, dirty } = draftApi
+  const [groups, setGroups] = useState<string[]>([])
+  const [groupSuggestOpen, setGroupSuggestOpen] = useState(false)
+  // 自定义头像是**上传即生效**的（走独立接口，不经表单保存），所以单独记一份：
+  // 上传完立刻能看到新头像，不必等整页重新加载。
+  const [avatarFileId, setAvatarFileId] = useState<string | null>(agent.avatar_file ?? null)
 
   useEffect(() => {
     void (async () => {
       try {
-        const [typeList, gatewayList] = await Promise.all([api.agentTypes(), api.listGateways()])
-        setTypes(typeList)
-        setGateways(gatewayList.items)
-        setProtocolLabels(
-          Object.fromEntries(gatewayList.protocols.map((item) => [item.value, item.label])),
-        )
-        setLoadError(null)
-      } catch (e) {
-        setLoadError(describe(e))
+        setGroups(await api.listAgentGroups())
+      } catch {
+        // 分组建议只是锦上添花：拉不到就不显示下拉，不影响保存。
       }
     })()
   }, [])
 
-  // 「新建智能体」只列可选的内核模板（逃生舱型模板太技术化，不放在推荐入口）。
-  const selectableTypes = useMemo(
-    () => types.filter((type) => type.selectable !== false),
-    [types],
-  )
-  const [typeId, setTypeId] = useState('')
-  const selected = types.find((type) => type.id === typeId) ?? selectableTypes[0] ?? null
-  const [name, setName] = useState('')
-  const [groupName, setGroupName] = useState('')
-  const [tagline, setTagline] = useState('')
-  const [systemPrompt, setSystemPrompt] = useState('')
-  // 核心记忆 / 用户偏好：创建时就能写（人格之外的长期注入，见 components/MemoryFields）。
-  const [coreMemory, setCoreMemory] = useState('')
-  const [userPreferences, setUserPreferences] = useState('')
-  // 平台知识库：默认关闭；选了不支持 MCP 的内核时强制关掉（UI 也禁用开关）。
-  const [memoryEnabled, setMemoryEnabled] = useState(false)
-  const [memoryMode, setMemoryMode] = useState<KnowledgeBaseMode>('shared')
-  // emoji 头像已下线：新智能体直接领一张随机头像包图片。
-  const [avatarPreset] = useState(() => randomAvatarPreset())
-  // 官方链路统一显示为「官方默认」（等于平台不接管路由），因此这里归一化成空值。
-  const [gatewayId, setGatewayId] = useState('')
-  // 多账号内核：官方链路下指定用哪个登录账号；空串 = 跟随内核当前登录的账号。
-  const [accountId, setAccountId] = useState('')
-  const [model, setModel] = useState('')
-  const [options, setOptions] = useState<Record<string, unknown>>({})
-  const [saving, setSaving] = useState(false)
-  const [saveError, setSaveError] = useState<string | null>(null)
-
-  // 选定内核后补齐适配器选项的默认值（换内核会重置）。
-  useEffect(() => {
-    if (!selected) return
-    if (typeId !== selected.id) setTypeId(selected.id)
-    setOptions(Object.fromEntries(selected.config_fields.map((field) => [field.key, field.default])))
-    setName((prev) => prev || selected.name)
-    // 自建内核自带网关（地址 + 密钥绑在一起）：默认帮用户选上。
-    setGatewayId(selected.preferred_gateway_id ?? '')
-    setAccountId('')
-    setModel('')
-    if (!selected.capabilities.mcp) setMemoryEnabled(false)
-  }, [selected, typeId])
-
-  const gatewayChoices = useMemo(() => gatewaysFor(selected, gateways), [selected, gateways])
-  const gateway = gateways.find((g) => g.id === gatewayId) ?? null
-  const modelChoices = gateway?.selected_models ?? []
-  const protocolMismatch = !!(gateway && selected?.protocol && gateway.protocol !== selected.protocol)
-
-  const save = async () => {
-    if (!selected) return setSaveError('请选择内核类型')
-    if (!name.trim()) return setSaveError('请填写名称')
-    setSaving(true)
-    setSaveError(null)
-    try {
-      const created = await api.createAgent({
-        name: name.trim(),
-        group_name: groupName.trim(),
-        type_id: selected.id,
-        // emoji 头像已下线：新智能体直接领一张头像包图片（老字段留空，仅作兜底种子）。
-        avatar: '',
-        avatar_preset: avatarPreset,
-        tagline: tagline.trim() || null,
-        description: null,
-        system_prompt: systemPrompt,
-        user_preferences: userPreferences,
-        core_memory: coreMemory,
-        memory_enabled: memoryEnabled,
-        memory_mode: memoryMode,
-        gateway_id: gatewayId || null,
-        account_id: gatewayId ? null : accountId || null,
-        model: model.trim() || null,
-        options,
-        credentials: [],
-      })
-      onCreated(created)
-    } catch (e) {
-      setSaveError(describe(e))
-    } finally {
-      setSaving(false)
-    }
-  }
-
   return (
     <section className="stack">
-      {loadError && <div className="banner err">{loadError}</div>}
-      {saveError && <div className="banner err">{saveError}</div>}
+      {error && <div className="banner err">{error}</div>}
 
-      <div className="form-grid">
-        <div className="field">
-          <label className="field-label">内核类型</label>
-          <select
-            className="select"
-            value={typeId}
-            onChange={(e) => {
-              const next = types.find((type) => type.id === e.target.value)
-              if (next) {
-                setTypeId(next.id)
-                setOptions(Object.fromEntries(next.config_fields.map((f) => [f.key, f.default])))
-                setGatewayId(next.preferred_gateway_id ?? '')
-                setModel('')
-                setName((prev) => prev || next.name)
-              }
-            }}
-          >
-            {selectableTypes.map((type) => (
-              <option key={type.id} value={type.id}>
-                {type.name} · {type.vendor}
-                {type.availability.installed ? '' : '（未安装）'}
-              </option>
-            ))}
-          </select>
-          <span className="field-help">
-            {selected?.description}
-            {selected && !selected.availability.installed
-              ? ' ⚠️ 该内核的运行时还没安装，可到「设置 → 内核管理」安装。'
-              : ''}
-          </span>
-        </div>
-
-        <div className="field">
-          <label className="field-label">名称</label>
-          <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如 代码审查员" />
-        </div>
-
-        <div className="field span-2">
-          <label className="field-label">分组</label>
-          <input
-            className="input"
-            value={groupName}
-            onChange={(e) => setGroupName(e.target.value)}
-            placeholder="例如 开发 / 写作（留空就归入「未分组」）"
-          />
-          <span className="field-help">智能体页按它折叠分组展示；留空表示未分组，永远排在最后。</span>
-        </div>
-
-        <div className="field span-2">
-          <label className="field-label">一句话简介</label>
-          <input
-            className="input"
-            value={tagline}
-            onChange={(e) => setTagline(e.target.value)}
-            placeholder="显示在对话列表里"
-          />
-        </div>
-
-        <div className="field span-2">
-          <label className="field-label">网关</label>
-          <select
-            className="select"
-            value={gatewayId}
-            onChange={(e) => {
-              setGatewayId(e.target.value)
-              // 自定义网关不看内核登录态：账号槽位只属于官方链路。
-              if (e.target.value) setAccountId('')
-            }}
-          >
-            <option value="">官方默认（平台不接管路由 · 沿用内核自带的网关与凭据）</option>
-            {gatewayChoices.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.name} · {item.base_url}
-                {protocolLabels[item.protocol] ? ` · ${protocolLabels[item.protocol]}` : ''}
-              </option>
-            ))}
-          </select>
-          <span className="field-help">
-            选「官方默认」= 平台不接管路由，沿用内核自带的网关与凭据；自定义网关在
-            「设置 → 自定义网关」里维护，选中后平台会把它的地址、密钥与模型白名单注入这次运行。
-            {gateway && !gateway.api_key_set ? ' ⚠️ 该网关还没配置密钥。' : ''}
-            {protocolMismatch && gateway && selected
-              ? ` ⚠️ 该网关协议是 ${protocolLabels[gateway.protocol] ?? gateway.protocol}，与内核期望的 ${
-                  protocolLabels[selected.protocol ?? ''] ?? selected.protocol
-                } 不一致，运行可能失败。`
-              : ''}
-          </span>
-        </div>
-
-        {!gatewayId && selected && (
-          <AgentAccountField
-            typeId={selected.id}
-            supportsAccounts={selected.supports_accounts}
-            value={accountId}
-            onChange={setAccountId}
-          />
-        )}
-
-        <ModelPicker
-          label="默认模型"
-          value={model}
-          onChange={setModel}
-          gatewayName={gateway?.name ?? null}
-          models={modelChoices}
-          defaultOptionLabel={`内核默认（${selected?.default_model ?? '由内核决定'}）`}
-          typeId={selected?.id ?? null}
-          supportsDiscovery={selected?.supports_model_discovery}
-          fallbackModels={selected?.default_models}
-          placeholder={selected?.default_model ?? '例如 sonnet / gpt-5-codex'}
-          help={`新对话默认使用的模型。${
-            gateway ? '只允许选择该网关白名单里的模型。' : '官方默认时可直接填写模型名，留空则用内核默认。'
-          }`}
+      <AgentSettingsSection
+        title="身份"
+        hint="头像、名字与分组 —— 别人在列表、对话与 IM 里认出它的依据。"
+        icon={<ProfileIcon size={15} />}
+      >
+        <AgentAvatarPicker
+          agentId={agent.id}
+          preset={draft.avatarPreset}
+          onPresetChange={(value) => patch({ avatarPreset: value })}
+          avatarFileId={avatarFileId}
+          onUploaded={(next) => {
+            setAvatarFileId(next.avatar_file ?? null)
+            onAvatarChanged(next.avatar_file ?? null)
+          }}
         />
+        <div className="form-grid">
+          <div className="field">
+            <label className="field-label">名称</label>
+            <input
+              className="input"
+              value={draft.name}
+              onChange={(e) => patch({ name: e.target.value })}
+              placeholder="例如 代码审查员"
+            />
+          </div>
 
+          <div className="field group-suggest-wrap">
+            <label className="field-label">分组</label>
+            <input
+              className="input"
+              value={draft.groupName}
+              onChange={(e) => patch({ groupName: e.target.value })}
+              onFocus={() => setGroupSuggestOpen(true)}
+              onBlur={() => setGroupSuggestOpen(false)}
+              placeholder="例如 开发 / 写作（留空就归入「未分组」）"
+            />
+            {groupSuggestOpen && groups.length > 0 && (
+              <div className="group-suggest" role="listbox" aria-label="已有分组">
+                {groups.map((item) => (
+                  <button
+                    key={item}
+                    type="button"
+                    className="group-suggest-item"
+                    role="option"
+                    aria-selected={item === draft.groupName}
+                    onMouseDown={(e) => {
+                      e.preventDefault()
+                      patch({ groupName: item })
+                      setGroupSuggestOpen(false)
+                    }}
+                  >
+                    {item}
+                  </button>
+                ))}
+              </div>
+            )}
+            <span className="field-help">智能体页按它折叠分组展示；留空表示未分组，永远排在最后。</span>
+          </div>
+
+          <div className="field span-2">
+            <label className="field-label">一句话简介</label>
+            <input
+              className="input"
+              value={draft.tagline}
+              onChange={(e) => patch({ tagline: e.target.value })}
+              placeholder="显示在对话列表里"
+            />
+          </div>
+
+          <div className="field span-2">
+            <label className="field-label">备注</label>
+            <input
+              className="input"
+              value={draft.description}
+              onChange={(e) => patch({ description: e.target.value })}
+              placeholder="给自己看的备注（不对外展示）"
+            />
+          </div>
+        </div>
+      </AgentSettingsSection>
+
+      <AgentSettingsSection
+        title="人格"
+        hint="系统提示词：这个智能体的身份、风格与工作方式，每次对话都会带上。"
+        icon={<ChatIcon size={15} />}
+      >
         <div className="field span-2">
           <label className="field-label">
             系统提示词
             <span className="dim small" style={{ marginLeft: 'auto' }}>
-              <button className="btn ghost sm" type="button" onClick={() => setSystemPrompt('')}>
+              <button
+                className="btn ghost sm"
+                type="button"
+                onClick={() => patch({ systemPrompt: '' })}
+              >
                 清空
               </button>
             </span>
@@ -458,8 +414,8 @@ function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => v
           <textarea
             className="textarea"
             style={{ minHeight: 130 }}
-            value={systemPrompt}
-            onChange={(e) => setSystemPrompt(e.target.value)}
+            value={draft.systemPrompt}
+            onChange={(e) => patch({ systemPrompt: e.target.value })}
             placeholder="描述这个智能体的身份、风格与工作方式…"
           />
           <div className="chips">
@@ -468,70 +424,51 @@ function AgentCreatePanel({ onCreated }: { onCreated: (agent: AgentProfile) => v
                 key={template.label}
                 type="button"
                 className="btn sm"
-                onClick={() => setSystemPrompt(template.body)}
+                onClick={() => patch({ systemPrompt: template.body })}
               >
                 {template.label}
               </button>
             ))}
           </div>
         </div>
+      </AgentSettingsSection>
 
-        <MemoryFields
-          coreMemory={coreMemory}
-          userPreferences={userPreferences}
-          onCoreMemoryChange={setCoreMemory}
-          onUserPreferencesChange={setUserPreferences}
-          memoryEnabled={memoryEnabled}
-          memoryMode={memoryMode}
-          onMemoryEnabledChange={setMemoryEnabled}
-          onMemoryModeChange={setMemoryMode}
-          mcpSupported={selected?.capabilities.mcp ?? false}
-        />
-      </div>
-
-      {selected && (
-        <div className="stack">
-          <div className="card-section-title">适配器设置</div>
-          <DynamicForm fields={selected.config_fields} value={options} onChange={setOptions} />
-        </div>
-      )}
-
-      <div className="row" style={{ gap: 10 }}>
-        <button className="btn primary" onClick={() => void save()} disabled={saving || !selected}>
-          {saving ? '创建中…' : '创建智能体'}
-        </button>
-        <span className="dim small">创建后自动进入设定页，可以继续配头像、技能、MCP 与 IM。</span>
-      </div>
+      <SaveRow
+        scope="profile"
+        label="保存基础信息"
+        busy={busy}
+        saved={savedScope === 'profile'}
+        dirty={dirty.profile}
+        onSave={() => void save('profile')}
+      />
     </section>
   )
 }
 
-/* ---------- 基础信息（含内核 / 网关 / 模型 / 适配器选项 / 凭据） ---------- */
+/* ---------- 模型与网关（内核 / 路由 / 适配器选项） ---------- */
 
-function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () => Promise<void> }) {
-  const [types, setTypes] = useState<AgentType[]>([])
+function AgentModelPanel({
+  agent,
+  types,
+  draft: draftApi,
+}: {
+  agent: AgentProfile
+  types: AgentType[]
+  draft: AgentDraftApi
+}) {
+  const { draft, patch, changeType, save, busy, error, savedScope, dirty } = draftApi
   const [gateways, setGateways] = useState<Gateway[]>([])
-  const [credentials, setCredentials] = useState<Credential[]>([])
   const [protocolLabels, setProtocolLabels] = useState<Record<string, string>>({})
-  const [groups, setGroups] = useState<string[]>([])
   const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
     void (async () => {
       try {
-        const [typeList, gatewayList, credentialList, groupList] = await Promise.all([
-          api.agentTypes(),
-          api.listGateways(),
-          api.listCredentials(),
-          api.listAgentGroups(),
-        ])
-        setTypes(typeList)
+        const gatewayList = await api.listGateways()
         setGateways(gatewayList.items)
-        setCredentials(credentialList.items)
         setProtocolLabels(
           Object.fromEntries(gatewayList.protocols.map((item) => [item.value, item.label])),
         )
-        setGroups(groupList)
         setLoadError(null)
       } catch (e) {
         setLoadError(describe(e))
@@ -539,44 +476,7 @@ function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () 
     })()
   }, [])
 
-  const [name, setName] = useState(agent.name)
-  // emoji 头像已下线：老字段只原样带回（后端 NOT NULL），界面上不再可编辑 / 展示。
-  const avatar = agent.avatar
-  const [avatarPreset, setAvatarPreset] = useState<string | null>(agent.avatar_preset ?? null)
-  const [avatarFileId, setAvatarFileId] = useState<string | null>(agent.avatar_file ?? null)
-  const [groupName, setGroupName] = useState(agent.group_name ?? '')
-  const [groupSuggestOpen, setGroupSuggestOpen] = useState(false)
-  const [tagline, setTagline] = useState(agent.tagline ?? '')
-  const [description, setDescription] = useState(agent.description ?? '')
-  const [systemPrompt, setSystemPrompt] = useState(agent.system_prompt ?? '')
-  // 记忆两字段从 AgentProfileRead 初始化：后端读取接口必须回传（漏了会被整包 PATCH 清空）。
-  const [coreMemory, setCoreMemory] = useState(agent.core_memory ?? '')
-  const [userPreferences, setUserPreferences] = useState(agent.user_preferences ?? '')
-  // 平台知识库：老库默认关闭；从 AgentProfileRead 回传，未带字段时按关闭处理。
-  const [memoryEnabled, setMemoryEnabled] = useState(Boolean(agent.memory_enabled))
-  const [memoryMode, setMemoryMode] = useState<KnowledgeBaseMode>(agent.memory_mode ?? 'shared')
-  // 官方链路统一显示为「官方默认」（等于平台不接管路由），因此这里归一化成空值。
-  const [gatewayId, setGatewayId] = useState(
-    agent.gateway_kind !== 'official' ? agent.gateway_id ?? '' : '',
-  )
-  // 多账号内核：官方链路下指定用哪个登录账号；空串 = 跟随内核当前登录的账号。
-  const [accountId, setAccountId] = useState(agent.account_id ?? '')
-  const [model, setModel] = useState(agent.model ?? '')
-  const [options, setOptions] = useState<Record<string, unknown>>(agent.options ?? {})
-  const [credentialDrafts, setCredentialDrafts] = useState(() =>
-    credentialsToDraft(agent.credentials),
-  )
-  const [saving, setSaving] = useState(false)
-  const [saveError, setSaveError] = useState<string | null>(null)
-  const [savedHint, setSavedHint] = useState(false)
-
-  // 内核可以换：换内核 = 换一整套适配器选项，所以顺手记住每个内核自己的选项，来回切不丢。
-  const [typeId, setTypeId] = useState(agent.type_id)
-  const [optionCache, setOptionCache] = useState<Record<string, Record<string, unknown>>>(() => ({
-    [agent.type_id]: agent.options ?? {},
-  }))
-
-  const selected = types.find((type) => type.id === typeId) ?? null
+  const selected = types.find((type) => type.id === draft.typeId) ?? null
 
   /**
    * 可选项 = 新建时能选的内核；存量智能体用的「逃生舱」型内核（`selectable=false`）
@@ -591,106 +491,41 @@ function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () 
     return selectable
   }, [types, agent.type_id])
 
-  /** 换内核：适配器选项换成新内核的（优先取缓存），网关与模型回落到默认。 */
-  const changeType = (next: AgentType) => {
-    if (next.id === typeId) return
-    if (
-      !confirm(
-        `换成「${next.name}」内核？网关与模型会回到默认，不属于新内核的技能 / MCP 分配会被丢弃。`,
-      )
-    )
-      return
-    setOptionCache((cache) => ({ ...cache, [typeId]: options }))
-    setTypeId(next.id)
-    setOptions(
-      optionCache[next.id] ??
-        Object.fromEntries(next.config_fields.map((field) => [field.key, field.default])),
-    )
-    // 自建内核自带网关（地址 + 密钥绑在一起）：默认帮用户选上。
-    setGatewayId(next.preferred_gateway_id ?? '')
-    setAccountId('')
-    setModel('')
-    // 新内核不支持 MCP：知识库开关必须关掉，否则后端会把它静默禁用。
-    if (!next.capabilities.mcp) setMemoryEnabled(false)
-  }
-
   const gatewayChoices = useMemo(() => gatewaysFor(selected, gateways), [selected, gateways])
-  const gateway = gateways.find((g) => g.id === gatewayId) ?? null
+  const gateway = gateways.find((g) => g.id === draft.gatewayId) ?? null
   const modelChoices = gateway?.selected_models ?? []
   const protocolMismatch = !!(gateway && selected?.protocol && gateway.protocol !== selected.protocol)
-
-  /** 保存：基础信息整包 PATCH；头像图已在 AgentAvatarPicker 的上传接口里落库，这里只存引用值。 */
-  const save = async () => {
-    if (!typeId) return setSaveError('请选择内核类型')
-    if (!name.trim()) return setSaveError('请填写名称')
-    const credentialError = validateCredentials(credentialDrafts, credentials)
-    if (credentialError) return setSaveError(credentialError)
-    setSaving(true)
-    setSaveError(null)
-    try {
-      await api.updateAgent(agent.id, {
-        name: name.trim(),
-        group_name: groupName.trim(),
-        type_id: typeId,
-        avatar,
-        avatar_preset: avatarPreset,
-        tagline: tagline.trim() || null,
-        description: description.trim() || null,
-        system_prompt: systemPrompt,
-        // 记忆是整包 PATCH 的一部分：不带上就会把后端已有的记忆清成空串。
-        user_preferences: userPreferences,
-        core_memory: coreMemory,
-        memory_enabled: memoryEnabled,
-        memory_mode: memoryMode,
-        gateway_id: gatewayId || null,
-        account_id: gatewayId ? null : accountId || null,
-        model: model.trim() || null,
-        options,
-        credentials: draftsToPayload(credentialDrafts),
-      })
-      setSavedHint(true)
-      window.setTimeout(() => setSavedHint(false), 2000)
-      await onSaved()
-    } catch (e) {
-      setSaveError(describe(e))
-    } finally {
-      setSaving(false)
-    }
-  }
 
   return (
     <section className="stack">
       {loadError && <div className="banner err">{loadError}</div>}
-      {saveError && <div className="banner err">{saveError}</div>}
-      {savedHint && <div className="banner ok">已保存 ✓</div>}
+      {error && <div className="banner err">{error}</div>}
 
-      <AgentAvatarPicker
-        agentId={agent.id}
-        preset={avatarPreset}
-        onPresetChange={setAvatarPreset}
-        avatarFileId={avatarFileId}
-        onUploaded={(next: { avatar_file?: string | null }) => setAvatarFileId(next.avatar_file ?? null)}
-      />
-
-      <div className="form-grid">
-        <div className="field">
-          <label className="field-label">名称</label>
-          <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如 代码审查员" />
-        </div>
-
-        <div className="field">
+      <AgentSettingsSection
+        title="内核"
+        hint="用哪个内核跑这个智能体。换内核会重置网关与模型，不属于新内核的技能 / MCP 分配会被丢弃。"
+        icon={<ModelIcon size={15} />}
+      >
+        <div className="field span-2">
           <label className="field-label">内核类型</label>
           <select
             className="select"
-            value={typeId}
+            value={draft.typeId}
             onChange={(e) => {
               const next = types.find((type) => type.id === e.target.value)
-              if (next) changeType(next)
+              if (!next) return
+              if (
+                !confirm(
+                  `换成「${next.name}」内核？网关与模型会回到默认，不属于新内核的技能 / MCP 分配会被丢弃。`,
+                )
+              )
+                return
+              changeType(next)
             }}
           >
             {/* 内核清单还没拉回来、或这个智能体用的是已下线的内核时，至少把当前值显示出来 */}
-            {!typeChoices.some((type) => type.id === typeId) && (
-              <option value={typeId}>{agent.type_name ?? typeId}</option>
+            {!typeChoices.some((type) => type.id === draft.typeId) && (
+              <option value={draft.typeId}>{agent.type_name ?? draft.typeId}</option>
             )}
             {typeChoices.map((type) => (
               <option key={type.id} value={type.id}>
@@ -704,192 +539,290 @@ function AgentBasicPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () 
             {selected && !selected.availability.installed
               ? ' ⚠️ 该内核的运行时还没安装，可到「设置 → 内核管理」安装。'
               : ''}
-            换内核会重置网关与模型，不属于新内核的技能 / MCP 分配会被丢弃（保存后生效）。
           </span>
         </div>
+      </AgentSettingsSection>
 
-        <div className="field span-2 group-suggest-wrap">
-          <label className="field-label">分组</label>
-          <input
-            className="input"
-            value={groupName}
-            onChange={(e) => setGroupName(e.target.value)}
-            onFocus={() => setGroupSuggestOpen(true)}
-            onBlur={() => setGroupSuggestOpen(false)}
-            placeholder="例如 开发 / 写作（留空就归入「未分组」）"
-          />
-          {groupSuggestOpen && groups.length > 0 && (
-            <div className="group-suggest" role="listbox" aria-label="已有分组">
-              {groups.map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  className="group-suggest-item"
-                  role="option"
-                  aria-selected={item === groupName}
-                  onMouseDown={(e) => {
-                    e.preventDefault()
-                    setGroupName(item)
-                    setGroupSuggestOpen(false)
-                  }}
-                >
-                  {item}
-                </button>
+      <AgentSettingsSection
+        title="网关与模型"
+        hint="走哪条链路、用哪个模型 —— 决定这个智能体能不能跑起来。"
+        icon={<ModelIcon size={15} />}
+      >
+        <div className="form-grid">
+          <div className="field span-2">
+            <label className="field-label">网关</label>
+            <select
+              className="select"
+              value={draft.gatewayId}
+              onChange={(e) => {
+                const next = e.target.value
+                // 自定义网关不看内核登录态：账号槽位只属于官方链路。
+                patch({ gatewayId: next, ...(next ? { accountId: '' } : {}) })
+              }}
+            >
+              <option value="">官方默认（平台不接管路由 · 沿用内核自带的网关与凭据）</option>
+              {gatewayChoices.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.name} · {item.base_url}
+                  {protocolLabels[item.protocol] ? ` · ${protocolLabels[item.protocol]}` : ''}
+                </option>
               ))}
-            </div>
-          )}
-          <span className="field-help">智能体页按它折叠分组展示；留空表示未分组，永远排在最后。</span>
-        </div>
-
-        <div className="field span-2">
-          <label className="field-label">一句话简介</label>
-          <input
-            className="input"
-            value={tagline}
-            onChange={(e) => setTagline(e.target.value)}
-            placeholder="显示在对话列表里"
-          />
-        </div>
-
-        <div className="field span-2">
-          <label className="field-label">网关</label>
-          <select
-            className="select"
-            value={gatewayId}
-            onChange={(e) => {
-              setGatewayId(e.target.value)
-              // 自定义网关不看内核登录态：账号槽位只属于官方链路。
-              if (e.target.value) setAccountId('')
-            }}
-          >
-            <option value="">官方默认（平台不接管路由 · 沿用内核自带的网关与凭据）</option>
-            {gatewayChoices.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.name} · {item.base_url}
-                {protocolLabels[item.protocol] ? ` · ${protocolLabels[item.protocol]}` : ''}
-              </option>
-            ))}
-          </select>
-          <span className="field-help">
-            选「官方默认」= 平台不接管路由，沿用内核自带的网关与凭据；自定义网关在
-            「设置 → 自定义网关」里维护，选中后平台会把它的地址、密钥与模型白名单注入这次运行。
-            {gateway && !gateway.api_key_set ? ' ⚠️ 该网关还没配置密钥。' : ''}
-            {protocolMismatch && gateway && selected
-              ? ` ⚠️ 该网关协议是 ${protocolLabels[gateway.protocol] ?? gateway.protocol}，与内核期望的 ${
-                  protocolLabels[selected.protocol ?? ''] ?? selected.protocol
-                } 不一致，运行可能失败。`
-              : ''}
-          </span>
-        </div>
-
-        {!gatewayId && selected && (
-          <AgentAccountField
-            typeId={selected.id}
-            supportsAccounts={selected.supports_accounts}
-            value={accountId}
-            onChange={setAccountId}
-          />
-        )}
-
-        <ModelPicker
-          label="默认模型"
-          value={model}
-          onChange={setModel}
-          gatewayName={gateway?.name ?? null}
-          models={modelChoices}
-          defaultOptionLabel={`内核默认（${selected?.default_model ?? '由内核决定'}）`}
-          typeId={selected?.id ?? null}
-          supportsDiscovery={selected?.supports_model_discovery}
-          fallbackModels={selected?.default_models}
-          placeholder={selected?.default_model ?? '例如 sonnet / gpt-5-codex'}
-          help={`新对话默认使用的模型。${
-            gateway ? '只允许选择该网关白名单里的模型。' : '官方默认时可直接填写模型名，留空则用内核默认。'
-          }`}
-        />
-
-        <div className="field span-2">
-          <label className="field-label">
-            系统提示词
-            <span className="dim small" style={{ marginLeft: 'auto' }}>
-              <button className="btn ghost sm" type="button" onClick={() => setSystemPrompt('')}>
-                清空
-              </button>
+            </select>
+            <span className="field-help">
+              选「官方默认」= 平台不接管路由，沿用内核自带的网关与凭据；自定义网关在
+              「设置 → 自定义网关」里维护，选中后平台会把它的地址、密钥与模型白名单注入这次运行。
+              {gateway && !gateway.api_key_set ? ' ⚠️ 该网关还没配置密钥。' : ''}
+              {protocolMismatch && gateway && selected
+                ? ` ⚠️ 该网关协议是 ${protocolLabels[gateway.protocol] ?? gateway.protocol}，与内核期望的 ${
+                    protocolLabels[selected.protocol ?? ''] ?? selected.protocol
+                  } 不一致，运行可能失败。`
+                : ''}
             </span>
-          </label>
-          <textarea
-            className="textarea"
-            style={{ minHeight: 130 }}
-            value={systemPrompt}
-            onChange={(e) => setSystemPrompt(e.target.value)}
-            placeholder="描述这个智能体的身份、风格与工作方式…"
-          />
-          <div className="chips">
-            {PROMPT_TEMPLATES.map((template) => (
-              <button
-                key={template.label}
-                type="button"
-                className="btn sm"
-                onClick={() => setSystemPrompt(template.body)}
-              >
-                {template.label}
-              </button>
-            ))}
           </div>
-        </div>
 
-        <MemoryFields
-          coreMemory={coreMemory}
-          userPreferences={userPreferences}
-          onCoreMemoryChange={setCoreMemory}
-          onUserPreferencesChange={setUserPreferences}
-          memoryEnabled={memoryEnabled}
-          memoryMode={memoryMode}
-          onMemoryEnabledChange={setMemoryEnabled}
-          onMemoryModeChange={setMemoryMode}
-          mcpSupported={selected?.capabilities.mcp ?? false}
-        />
+          {!draft.gatewayId && selected && (
+            <AgentAccountField
+              typeId={selected.id}
+              supportsAccounts={selected.supports_accounts}
+              value={draft.accountId}
+              onChange={(value) => patch({ accountId: value })}
+            />
+          )}
 
-        <div className="field span-2">
-          <label className="field-label">备注</label>
-          <input className="input" value={description} onChange={(e) => setDescription(e.target.value)} />
+          <ModelPicker
+            label="默认模型"
+            value={draft.model}
+            onChange={(value) => patch({ model: value })}
+            gatewayName={gateway?.name ?? null}
+            models={modelChoices}
+            defaultOptionLabel={`内核默认（${selected?.default_model ?? '由内核决定'}）`}
+            typeId={selected?.id ?? null}
+            supportsDiscovery={selected?.supports_model_discovery}
+            fallbackModels={selected?.default_models}
+            placeholder={selected?.default_model ?? '例如 sonnet / gpt-5-codex'}
+            help={`新对话默认使用的模型。${
+              gateway ? '只允许选择该网关白名单里的模型。' : '官方默认时可直接填写模型名，留空则用内核默认。'
+            }`}
+          />
         </div>
-      </div>
+      </AgentSettingsSection>
 
       {selected && (
-        <div className="stack">
-          <div className="card-section-title">适配器设置</div>
+        <AgentSettingsSection
+          title="适配器设置"
+          hint={`${selected.name} 自己的启动参数（由内核声明，新增内核不用改这里）。`}
+          icon={<ModelIcon size={15} />}
+        >
           <DynamicForm
-            fields={selected.config_fields}
-            value={options}
-            onChange={setOptions}
-            advancedExtra={
-              <div className="field span-2">
-                <label className="field-label">
-                  凭据
-                  <span className="dim small" style={{ marginLeft: 'auto' }}>
-                    已配置 {credentialDrafts.length} 条
-                  </span>
-                </label>
-                <CredentialEditor drafts={credentialDrafts} library={credentials} onChange={setCredentialDrafts} />
-                <span className="field-help">
-                  点名字输入框会列出凭据库里已有的数据：挑一条就引用它，也可以输入新名字 + 值
-                  顺手新建（保存后进入凭据库）。取用方式是把值注入成环境变量，智能体直接读取，
-                  值不会出现在提示词、对话记录与接口响应里；完整清单在「设置 → 凭据」。
-                  与「网关」无关 —— 网关密钥只属于模型提供方。
-                </span>
-              </div>
-            }
+            fields={selected.config_fields.filter((field) => field.group !== 'env')}
+            value={draft.options}
+            onChange={(next) => patch({ options: next })}
           />
-        </div>
+        </AgentSettingsSection>
       )}
 
-      <div className="row" style={{ gap: 10 }}>
-        <button className="btn primary" onClick={() => void save()} disabled={saving}>
-          {saving ? '保存中…' : '保存基础信息'}
-        </button>
-        <span className="dim small">技能 / MCP / IM 的分配在各自标签里单独保存。</span>
-      </div>
+      <SaveRow
+        scope="model"
+        label="保存模型与网关"
+        busy={busy}
+        saved={savedScope === 'model'}
+        dirty={dirty.model}
+        onSave={() => void save('model')}
+      />
     </section>
+  )
+}
+
+/* ---------- 记忆（长期记忆 / 偏好 / 知识库） ---------- */
+
+function AgentMemoryPanel({
+  types,
+  draft: draftApi,
+}: {
+  types: AgentType[]
+  draft: AgentDraftApi
+}) {
+  const { draft, patch, save, busy, error, savedScope, dirty } = draftApi
+
+  const selected = types.find((type) => type.id === draft.typeId) ?? null
+  const mcpSupported = selected?.capabilities.mcp ?? false
+
+  return (
+    <section className="stack">
+      {error && <div className="banner err">{error}</div>}
+
+      <AgentSettingsSection
+        title="长期记忆"
+        hint="跨对话还认得的东西：注入到该智能体所有对话的最前方（协作与 IM 同样生效）。"
+        icon={<MemoryIcon size={15} />}
+        tone="accent"
+      >
+        <div className="form-grid">
+          <MemoryField
+            label="核心记忆"
+            value={draft.coreMemory}
+            placeholder="这个智能体要长期记住的重要事实：比如项目背景、约定、术语…"
+            onChange={(value) => patch({ coreMemory: value })}
+          />
+          <MemoryField
+            label="用户偏好"
+            value={draft.userPreferences}
+            placeholder="跨对话记住的用户习惯与喜好：比如称呼、语言偏好、输出风格…"
+            onChange={(value) => patch({ userPreferences: value })}
+            hint={null}
+          />
+        </div>
+      </AgentSettingsSection>
+
+      <AgentSettingsSection
+        title="知识库"
+        hint="平台共享的 Basic Memory 知识库：开启后平台自动把它的 MCP 工具挂到这个智能体。"
+        icon={<MemoryIcon size={15} />}
+      >
+        <div className="form-grid">
+          <KnowledgeBaseFields
+            enabled={draft.memoryEnabled}
+            mode={draft.memoryMode}
+            onEnabledChange={(value) => patch({ memoryEnabled: value })}
+            onModeChange={(value) => patch({ memoryMode: value })}
+            mcpSupported={mcpSupported}
+            label={null}
+          />
+        </div>
+      </AgentSettingsSection>
+
+      <SaveRow
+        scope="memory"
+        label="保存记忆"
+        busy={busy}
+        saved={savedScope === 'memory'}
+        dirty={dirty.memory}
+        onSave={() => void save('memory')}
+      />
+    </section>
+  )
+}
+
+/* ---------- 环境变量（凭据 + 内核附加变量） ---------- */
+
+function AgentEnvPanel({
+  types,
+  draft: draftApi,
+}: {
+  types: AgentType[]
+  draft: AgentDraftApi
+}) {
+  const { draft, patch, save, busy, error, setError, savedScope, dirty } = draftApi
+  const [credentials, setCredentials] = useState<Credential[]>([])
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        setCredentials((await api.listCredentials()).items)
+      } catch (e) {
+        setError(describe(e))
+      }
+    })()
+  }, [setError])
+
+  const selected = types.find((type) => type.id === draft.typeId) ?? null
+  // 内核声明的环境变量字段（`group="env"`）也归这一页：它们和凭据一样是「运行时才用的变量」。
+  const envFields = (selected?.config_fields ?? []).filter((field) => field.group === 'env')
+
+  const onSave = async () => {
+    const credentialError = validateCredentialDrafts(draft.credentialDrafts, credentials)
+    if (credentialError) {
+      setError(credentialError)
+      return
+    }
+    await save('env')
+  }
+
+  return (
+    <section className="stack">
+      {error && <div className="banner err">{error}</div>}
+
+      <AgentSettingsSection
+        title="凭据"
+        hint="以环境变量的形式注入运行时：值加密保存，不会出现在提示词、对话记录与接口响应里。"
+        icon={<KeyIcon size={15} />}
+        tone="accent"
+        action={<span className="pill">{draft.credentialDrafts.length} 条</span>}
+      >
+        <CredentialEditor
+          drafts={draft.credentialDrafts}
+          library={credentials}
+          onChange={(next) => patch({ credentialDrafts: next })}
+        />
+        <span className="field-help">
+          点名字输入框会列出凭据库里已有的数据：挑一条就引用它，也可以输入新名字 + 值顺手新建
+          （保存后进入凭据库）。完整清单在「设置 → 凭据库」里维护。
+          与「网关」无关 —— 网关密钥只属于模型提供方。
+        </span>
+      </AgentSettingsSection>
+
+      {envFields.length > 0 && (
+        <AgentSettingsSection
+          title="内核附加变量"
+          hint={`${selected?.name ?? '这个内核'} 自己声明的环境变量（由内核定义，改动对它生效）。`}
+          icon={<TerminalIcon size={15} />}
+        >
+          <DynamicForm
+            fields={envFields}
+            value={draft.options}
+            onChange={(next) => patch({ options: next })}
+            expandAdvanced
+          />
+        </AgentSettingsSection>
+      )}
+
+      <SaveRow
+        scope="env"
+        label="保存环境变量"
+        busy={busy}
+        saved={savedScope === 'env'}
+        dirty={dirty.env}
+        onSave={() => void onSave()}
+      />
+    </section>
+  )
+}
+
+/**
+ * 分区底部的保存条：保存按钮 + 状态提示。
+ *
+ * 「有未保存的改动」是在提醒「这一块改了东西但还没存」—— 分区保存后只提交这一块的字段，
+ * 别的分区不受影响，所以这里必须让人一眼看出自己那块存没存。
+ */
+function SaveRow({
+  scope,
+  label,
+  busy,
+  saved,
+  dirty,
+  onSave,
+}: {
+  scope: AgentDraftScope
+  label: string
+  busy: AgentDraftScope | null
+  saved: boolean
+  dirty: boolean
+  onSave: () => void
+}) {
+  const active = busy === scope
+  return (
+    <div className="agent-save-row">
+      <button className="btn primary" onClick={onSave} disabled={active}>
+        {active ? '保存中…' : label}
+      </button>
+      {saved ? (
+        <span className="pill ok">已保存 ✓</span>
+      ) : dirty ? (
+        <span className="pill warn">有未保存的改动</span>
+      ) : (
+        <span className="dim small">这一块单独保存，不影响其它分区。</span>
+      )}
+    </div>
   )
 }
 
@@ -958,41 +891,47 @@ function AgentSkillsPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: ()
       ) : (
         <>
           {loading && <div className="banner info">正在加载技能目录…</div>}
-          <div className="row wrap" style={{ gap: 8 }}>
-            <button
-              type="button"
-              className="btn sm"
-              onClick={() => setPickerOpen(true)}
-              disabled={matchingSkills.length === 0}
-            >
-              {skillIds.length > 0 ? '管理技能' : '选择技能'}（可选 {matchingSkills.length} 个）
-            </button>
-            {pickedSkills.map((skill) => (
-              <span className="pill" key={skill.id}>
-                {skill.name}
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  onClick={() => toggleSkill(skill.id)}
-                  aria-label={`移除技能「${skill.name}」`}
-                >
-                  ✕
-                </button>
+          <AgentSettingsSection
+            title="已分配技能"
+            hint="智能体能用的技能只能来自这里的分配：未勾选的技能不会被加载。"
+            icon={<SkillsIcon size={15} />}
+          >
+            <div className="row wrap" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setPickerOpen(true)}
+                disabled={matchingSkills.length === 0}
+              >
+                {skillIds.length > 0 ? '管理技能' : '选择技能'}（可选 {matchingSkills.length} 个）
+              </button>
+              {pickedSkills.map((skill) => (
+                <span className="pill" key={skill.id}>
+                  {skill.name}
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    onClick={() => toggleSkill(skill.id)}
+                    aria-label={`移除技能「${skill.name}」`}
+                  >
+                    ✕
+                  </button>
+                </span>
+              ))}
+            </div>
+            {matchingSkills.length === 0 && !loading && (
+              <span className="field-help">
+                还没有属于「{selected?.name}」的技能，请先到「技能」页重新扫描。
               </span>
-            ))}
-          </div>
-          {matchingSkills.length === 0 && !loading && (
-            <span className="field-help">
-              还没有属于「{selected?.name}」的技能，请先到「技能」页重新扫描。
-            </span>
-          )}
-          <span className="field-help">
-            智能体能用的技能只能来自这里的分配：未勾选的技能不会被加载。
-          </span>
-          {otherSkills > 0 && (
-            <span className="field-help">另有 {otherSkills} 个技能来自其它内核，与当前内核不匹配，无法选择。</span>
-          )}
-          <div className="row" style={{ gap: 10 }}>
+            )}
+            {otherSkills > 0 && (
+              <span className="field-help">
+                另有 {otherSkills} 个技能来自其它内核，与当前内核不匹配，无法选择。
+              </span>
+            )}
+          </AgentSettingsSection>
+
+          <div className="agent-save-row">
             <button className="btn primary" onClick={() => void save()} disabled={saving}>
               {saving ? '保存中…' : `保存技能分配（已选 ${skillIds.length}）`}
             </button>
@@ -1082,41 +1021,47 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
       ) : (
         <>
           {loading && <div className="banner info">正在加载 MCP 目录…</div>}
-          <div className="row wrap" style={{ gap: 8 }}>
-            <button
-              type="button"
-              className="btn sm"
-              onClick={() => setPickerOpen(true)}
-              disabled={assignable.length === 0}
-            >
-              {mcpIds.length > 0 ? '管理 MCP' : '选择 MCP'}（可选 {assignable.length} 个）
-            </button>
-            {picked.map((server) => (
-              <span className="pill" key={server.id}>
-                🔌 {server.name}
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  onClick={() => toggleMcp(server.id)}
-                  aria-label={`移除 MCP「${server.name}」`}
-                >
-                  ✕
-                </button>
+          <AgentSettingsSection
+            title="已挂载 MCP"
+            hint="智能体能连的 MCP 服务器只能来自这里的分配：没挂上的不会被加载。"
+            icon={<McpIcon size={15} />}
+          >
+            <div className="row wrap" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setPickerOpen(true)}
+                disabled={assignable.length === 0}
+              >
+                {mcpIds.length > 0 ? '管理 MCP' : '选择 MCP'}（可选 {assignable.length} 个）
+              </button>
+              {picked.map((server) => (
+                <span className="pill" key={server.id}>
+                  🔌 {server.name}
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    onClick={() => toggleMcp(server.id)}
+                    aria-label={`移除 MCP「${server.name}」`}
+                  >
+                    ✕
+                  </button>
+                </span>
+              ))}
+            </div>
+            {assignable.length === 0 && !loading && (
+              <span className="field-help">
+                目录里还没有可分配的服务器，请先到「MCP」页新建或重新扫描。
               </span>
-            ))}
-          </div>
-          {assignable.length === 0 && !loading && (
-            <span className="field-help">
-              目录里还没有可分配的服务器，请先到「MCP」页新建或重新扫描。
-            </span>
-          )}
-          <span className="field-help">
-            智能体能连的 MCP 服务器只能来自这里的分配：没挂上的不会被加载；平台通用的服务器可以分给任意内核。
-          </span>
-          {otherMcp > 0 && (
-            <span className="field-help">另有 {otherMcp} 个服务器来自其它内核的配置，与当前内核不匹配，无法选择。</span>
-          )}
-          <div className="row" style={{ gap: 10 }}>
+            )}
+            {otherMcp > 0 && (
+              <span className="field-help">
+                另有 {otherMcp} 个服务器来自其它内核的配置，与当前内核不匹配，无法选择。
+              </span>
+            )}
+          </AgentSettingsSection>
+
+          <div className="agent-save-row">
             <button className="btn primary" onClick={() => void save()} disabled={saving}>
               {saving ? '保存中…' : `保存 MCP 分配（已挂 ${mcpIds.length}）`}
             </button>
@@ -1146,13 +1091,6 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
  * 官方链路不在这里选：选「官方默认」就等于平台不接管路由、沿用内核自带的网关与凭据。
  * 自定义网关全部列出（协议与内核不一致的排到后面并标注），由用户自己判断能不能用。
  */
-function gatewaysFor(type: AgentType | null, gateways: Gateway[]): Gateway[] {
-  const custom = gateways.filter((g) => g.kind === 'custom')
-  const protocol = type?.protocol
-  if (!protocol) return custom
-  const matches = (g: Gateway) => g.protocol === protocol
-  return [...custom.filter(matches), ...custom.filter((g) => !matches(g))]
-}
 
 function describe(error: unknown): string {
   if (error instanceof ApiError) return `${error.status} · ${error.message}`

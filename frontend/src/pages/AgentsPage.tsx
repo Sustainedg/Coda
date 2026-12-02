@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { CollapsibleGroup } from '../components/CollapsibleGroup'
 import { CollabSettingsPanel } from '../components/CollabSettingsPanel'
 import { AgentAvatar } from '../components/AgentAvatar'
+import { AgentCreateDialog } from '../components/AgentCreateDialog'
 import { TeamAvatarStack } from '../components/TeamAvatarStack'
 import { Modal } from '../components/Modal'
 import { StarIcon } from '../components/Icons'
@@ -43,6 +44,8 @@ export function AgentsPage() {
   const tab = params.get('tab') === 'collab' ? 'collab' : 'agents'
   const editingTeamId = tab === 'collab' ? params.get('team') ?? undefined : undefined
 
+  // 新建智能体是**弹窗**（只收头像 / 名称 / 内核 / 模型 / 身份介绍），创建完进设定页完善。
+  const [agentCreating, setAgentCreating] = useState(false)
   const [teamCreating, setTeamCreating] = useState(false)
   const [newTeamName, setNewTeamName] = useState('')
   const [testing, setTesting] = useState<{ agent: AgentProfile; result: TestResult | null; busy: boolean } | null>(null)
@@ -334,7 +337,7 @@ export function AgentsPage() {
             <button className="btn" onClick={() => void reload()} disabled={loading}>
               {loading ? <span className="spin">◌</span> : '↻'} 刷新
             </button>
-            <button className="btn primary" onClick={() => navigate('/agents/new')}>
+            <button className="btn primary" onClick={() => setAgentCreating(true)}>
               + 新建智能体
             </button>
           </>
@@ -376,7 +379,8 @@ export function AgentsPage() {
                   <div className="empty-icon">🤖</div>
                   <p>还没有配置任何智能体。</p>
                   <p className="dim small" style={{ marginTop: 6 }}>
-                    点击「新建智能体」，选择内核与网关，写下它的人格设定。
+                    点击「新建智能体」：选个内核、起个名字、写下身份介绍就够了，
+                    其余设定进去之后慢慢配。
                   </p>
                 </div>
               ) : (
@@ -426,6 +430,17 @@ export function AgentsPage() {
             </>
           )}
         </div>
+      )}
+
+      {agentCreating && (
+        <AgentCreateDialog
+          onClose={() => setAgentCreating(false)}
+          onCreated={(agent) => {
+            setAgentCreating(false)
+            // 创建完直接进设定页：剩下那些设定（网关、记忆、环境变量……）都在那里。
+            navigate(`/agents/${agent.id}`)
+          }}
+        />
       )}
 
       {teamCreating && (

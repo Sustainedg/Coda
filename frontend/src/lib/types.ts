@@ -11,9 +11,30 @@ export interface ConfigField {
   help?: string | null
   options?: { value: string; label: string }[] | null
   advanced: boolean
+  /**
+   * 所属分组（后端声明，前端只按它摆放字段，不认识任何具体智能体）。
+   * `'env'` = 这是一条环境变量，界面把它单独放进「环境变量」那一页。
+   */
+  group?: string | null
   /** 键值对字段（`keyvalue`）里每个键对应的「值」占位提示（键 → 提示文字）。
    *  密钥类的值不下发到浏览器，只能把掩码当占位符，编辑时才分得清「空着」还是「已填好」。 */
   entryPlaceholders?: Record<string, string | null> | null
+}
+
+/** 平台知识库（Basic Memory）的两种归属方式。 */
+export type KnowledgeBaseMode = 'shared' | 'private'
+
+/**
+ * 凭据编辑器里的一行草稿。
+ *
+ * `id` 有值 = 引用了凭据库里已有的那条（值只读，改值去「设置 → 凭据库」）；
+ * 没有 `id` 但 `name` 命中库里的名字时，保存时也会解析成引用那条；
+ * 都不命中就是「新凭据」—— 保存时连同 `value` 一起写进凭据库。
+ */
+export interface CredentialDraft {
+  id?: string
+  name: string
+  value: string
 }
 
 export interface Capabilities {
@@ -374,17 +395,19 @@ export interface AgentProfile {
   mcp_servers: AgentMcpBrief[]
 }
 
-/** 「设置 → 对话标题」：自动生成对话标题用哪个智能体、哪个模型（留空即跟随默认智能体）。 */
+/** 「设置 → 对话标题」：自动生成对话标题用哪个网关、哪个模型（留空即默认网关 + 默认模型）。 */
 export interface TitleSettings {
   /** 开着才会自动起标题（默认开） */
   enabled: boolean
-  agent_profile_id?: string | null
+  gateway_id?: string | null
   model?: string | null
-  /** 派生字段：解析后的「默认智能体」与最终生效的智能体（界面只用来显示名字） */
-  default_agent_id?: string | null
-  default_agent_name?: string | null
-  effective_agent_id?: string | null
-  effective_agent_name?: string | null
+  /** 派生字段：解析后的「默认网关」与最终生效的网关 / 模型（界面只用来显示名字） */
+  default_gateway_id?: string | null
+  default_gateway_name?: string | null
+  default_model?: string | null
+  effective_gateway_id?: string | null
+  effective_gateway_name?: string | null
+  effective_model?: string | null
   /** 上一次自动起标题失败的原因与时间（成功一次就清掉）；用于界面上自查 */
   last_error?: string | null
   last_error_at?: string | null

@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -59,7 +60,7 @@ def test_im_lives_in_the_agent_settings_page():
     page = edit.read_text(encoding="utf-8")
     for marker in ("id: 'im', label: 'IM'", "AgentImSettings", "AgentUsagePanel"):
         assert marker in page, f"智能体设定页少了 {marker}"
-    # 五个标签齐全：基础信息 / 技能 / MCP / IM / 统计。
+    # 关键标签齐全（其中 IM 与统计只属于单个智能体，所以入口在这页）。
     for tab_id, label in (
         ("basic", "基础信息"),
         ("skills", "技能"),
@@ -71,39 +72,125 @@ def test_im_lives_in_the_agent_settings_page():
 
     app = (FRONTEND / "src" / "App.tsx").read_text(encoding="utf-8")
     assert 'path="/agents/:agentId"' in app, "桌面端要挂上智能体设定页路由"
-    assert 'path="/agents/new"' in app, "「新建智能体」也走设定页"
 
     # 编辑入口是跳转路由，不再有编辑弹窗。
     agents = (FRONTEND / "src" / "pages" / "AgentsPage.tsx").read_text(encoding="utf-8")
     assert "AgentModal" not in agents, "编辑弹窗 AgentModal 应已删除（改为整页路由）"
     assert "/agents/${agent.id}" in agents, "智能体卡片的「设定」要跳转整页"
+    # 「新建」是弹窗（见 test_new_agent_is_created_from_a_dialog），不再跳独立页面。
+    assert "AgentCreateDialog" in agents, "桌面端「新建智能体」要用弹窗"
+    assert "navigate('/agents/new')" not in agents, "「新建智能体」不该再跳 /agents/new"
 
 
 @needs_frontend
-def test_new_agent_route_passes_creating_explicitly():
-    """`/agents/new` 是静态路由，必须**显式**告诉设定页「我在新建」。
+def test_agent_settings_splits_memory_and_env_into_their_own_tabs():
+    """设定页按「一块信息一个标签」分组：记忆 / 环境变量各有自己的标签与保存按钮。
 
-    回归点：`/agents/new` 不匹配 `:agentId`，页面里 `useParams().agentId` 是
-    `undefined`；若页面靠 `id === 'new'` 判断，新建分支永远进不去，而 `load()`
-    又因为「没有 id」直接 return、不落 `loading` —— 界面会卡在「正在加载智能体…」。
-    所以路由要传 `creating`，页面也要把 `creating` 当入参而不是自己推断。
+    这条守卫钉住的是**信息架构**（不是样式）：
+    - 「记忆」标签里只有记忆三件套（核心记忆 / 用户偏好 / 知识库），
+      **不含**身份介绍（系统提示词）—— 身份介绍归「基础信息」；
+    - 「环境变量」标签里是凭据（凭据即运行时注入的环境变量）；
+    - 两端（桌面 / 移动）的标签清单必须一致：移动端不是桌面端的窄屏版，
+      设定页的分组也要对齐。
     """
-    desktop_app = (FRONTEND / "src" / "App.tsx").read_text(encoding="utf-8")
-    assert "<AgentEditPage creating />" in desktop_app, "桌面端 /agents/new 要显式传 creating"
+    desktop = (FRONTEND / "src" / "pages" / "AgentEditPage.tsx").read_text(encoding="utf-8")
+    mobile = (FRONTEND / "src" / "mobile" / "pages" / "MobileAgentEditPage.tsx").read_text(
+        encoding="utf-8"
+    )
 
-    mobile_app = (FRONTEND / "src" / "mobile" / "MobileApp.tsx").read_text(encoding="utf-8")
-    assert "<MobileAgentEditPage creating />" in mobile_app, "移动端 /agents/new 要显式传 creating"
+    # 两端的标签 id 清单一致（顺序也一致：标签栏是同一件事的两个实现）。
+    def tab_ids(source: str) -> list[str]:
+        block = source.split("const EDIT_TABS = [", 1)[1].split("] as const", 1)[0]
+        return re.findall(r"id: '([a-z]+)'", block)
 
-    for page in (
-        FRONTEND / "src" / "pages" / "AgentEditPage.tsx",
-        FRONTEND / "src" / "mobile" / "pages" / "MobileAgentEditPage.tsx",
+    expected = ["basic", "model", "memory", "env", "skills", "mcp", "im", "usage"]
+    assert tab_ids(desktop) == expected, f"桌面端标签清单应为 {expected}"
+    assert tab_ids(mobile) == expected, f"移动端标签清单应与桌面端一致：{expected}"
+
+    # 记忆标签：三个记忆字段 + 知识库，且**不含**身份介绍。
+    memory_block = desktop.split("function AgentMemoryPanel", 1)[1].split("\nfunction ", 1)[0]
+    assert "MemoryField" in memory_block, "记忆标签要渲染记忆字段"
+    assert "KnowledgeBaseFields" in memory_block, "记忆标签要渲染知识库开关"
+    assert "systemPrompt" not in memory_block, "记忆标签不该放身份介绍（系统提示词归基础信息标签）"
+
+    # 环境变量标签：凭据编辑器。
+    env_block = desktop.split("function AgentEnvPanel", 1)[1].split("\nfunction ", 1)[0]
+    assert "CredentialEditor" in env_block, "环境变量标签要渲染凭据编辑器"
+
+    # 每个分区自己保存：草稿 hook 只在页面里调一次，各标签页拿到同一份。
+    assert desktop.count("useAgentDraft(") == 1, "草稿 hook 只能在页面里调一次（否则各标签页各存一份 options）"
+    assert mobile.count("useAgentDraft(") == 1, "草稿 hook 只能在移动端页面里调一次"
+
+
+@needs_frontend
+def test_agent_settings_nav_sits_in_a_left_rail():
+    """桌面端设定页：标签竖排在左，页头不放简介，顶部腾出来列「事实」。
+
+    页头原来有一行「一句话简介」+ 一条横向标签栏；简介改成只在「基础信息」里
+    编辑（`tagline` 字段还在，只是不再占页头），标签栏移到左侧竖排，页头这一行
+    就能把分组 / 内核 / 网关 / 模型 / 记忆 / 技能 / MCP / 凭据一起列出来。
+    移动端不跟这套（窄屏放不下左栏），仍用可横滑的标签条。
+    """
+    page = (FRONTEND / "src" / "pages" / "AgentEditPage.tsx").read_text(encoding="utf-8")
+    assert "agent-setup-layout" in page, "桌面端设定页应是「左栏标签 + 右栏内容」两列布局"
+    assert "agent-setup-nav" in page, "桌面端设定页缺少左侧竖排标签栏"
+    assert 'className="settings-tabbar"' not in page, "标签栏不该再横在页头下面"
+
+    # 页头（.agent-setup-head 那一块）里不再渲染简介。
+    head = page.split('"page-header settings-head agent-setup-head"', 1)[1].split("</header>", 1)[0]
+    assert "page-desc" not in head, "页头不该再有简介行（简介归「基础信息」标签）"
+    assert "tagline" not in head, "页头不该再读 tagline"
+
+    css = (FRONTEND / "src" / "index.css").read_text(encoding="utf-8")
+    layout = css.split(".agent-setup-layout {", 1)[1].split("}", 1)[0]
+    assert "grid-template-columns" in layout, "左侧标签栏要用栅格占一列（不能和内容叠在一起）"
+    assert ".agent-nav-item.active" in css, "竖排标签要有选中态样式"
+
+
+@needs_frontend
+def test_new_agent_is_created_from_a_dialog():
+    """新建智能体是列表页的弹窗：只收起手信息，建完进设定页继续完善。
+
+    这里钉的是**信息架构**（不是样式）：
+    - 弹窗问 头像 / 名称 / 分组 / 内核 / 网关 / 模型 / 身份介绍（系统提示词）——
+      分组与网关要一起问，否则「自建内核自带网关」这类设定建完容易被漏掉；
+    - 凭据、技能、MCP、知识库、适配器参数这些「进去了再配」的东西不许进弹窗；
+    - 桌面端与移动端复用同一个 `AgentCreateDialog`（移动端由 `Modal` 呈现为底部弹层）；
+    - `/agents/new` 不再是新建页，只是老书签的重定向。
+    """
+    dialog = (FRONTEND / "src" / "components" / "AgentCreateDialog.tsx").read_text(encoding="utf-8")
+    for marker in (
+        "AgentAvatarPicker",
+        "ModelPicker",
+        "系统提示词",
+        "分组",
+        "网关",
+        "group_name",
+        "gateway_id",
+        "api.createAgent",
     ):
-        source = page.read_text(encoding="utf-8")
-        assert "creating = false" in source, f"{page.name} 要从路由接收 creating"
-        # 只盯代码（注释里也会出现这个字样），不许再从路由参数反推「我在新建」。
-        assert "rawId === 'new'" not in source, f"{page.name} 不能靠 id === 'new' 判断新建（拿不到参数）"
-        assert "const creating = " not in source, f"{page.name} 的 creating 必须来自路由入参"
-        assert "setLoading(false)" in source, f"{page.name} 没有 id 时必须落下 loading"
+        assert marker in dialog, f"新建弹窗少了 {marker}"
+    for absent in ("CredentialEditor", "SkillPicker", "McpPicker", "KnowledgeBaseFields", "DynamicForm"):
+        assert absent not in dialog, f"新建弹窗不该出现 {absent}（那是设定页的事）"
+
+    # 两端的列表页都用这个弹窗，不再跳新建页。
+    for page in ("src/pages/AgentsPage.tsx", "src/mobile/pages/MobileAgentsPage.tsx"):
+        source = (FRONTEND / page).read_text(encoding="utf-8")
+        assert "AgentCreateDialog" in source, f"{page} 要用新建弹窗"
+        assert "/agents/new" not in source, f"{page} 不该再跳 /agents/new"
+
+    # 设定页不再有「新建」分支（新建不再是这一页的职责）。
+    for page in ("src/pages/AgentEditPage.tsx", "src/mobile/pages/MobileAgentEditPage.tsx"):
+        source = (FRONTEND / page).read_text(encoding="utf-8")
+        assert "creating = false" not in source, f"{page} 不该再接收 creating"
+        assert "AgentCreatePanel" not in source, f"{page} 不该再内嵌新建表单"
+
+    # 老路由保留成重定向：书签与旧链接不会 404。
+    for app_name in ("src/App.tsx", "src/mobile/MobileApp.tsx"):
+        app = (FRONTEND / app_name).read_text(encoding="utf-8")
+        assert "<AgentEditPage creating" not in app and "<MobileAgentEditPage creating" not in app
+        route = app.split('path="/agents/new"', 1)[1].split("/>", 1)[0]
+        assert 'to="/agents"' in route and "replace" in route, f"{app_name} 的 /agents/new 应当是重定向"
 
 
 @needs_frontend

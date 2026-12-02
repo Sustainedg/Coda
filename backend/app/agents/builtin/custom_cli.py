@@ -152,10 +152,10 @@ class CustomCliAgent(AgentDefinition):
             help="auto = 按实际字段识别；如果你的 CLI 字段名有歧义，在这里显式指定。",
         ),
         ConfigField("api_key_env", "API 密钥环境变量名", FieldType.STRING, advanced=True,
-                    placeholder="MY_AGENT_API_KEY"),
+                    placeholder="MY_AGENT_API_KEY", group="env"),
         ConfigField("gateway_env", "网关环境变量名", FieldType.STRING, advanced=True,
-                    placeholder="MY_AGENT_BASE_URL"),
-        ConfigField("env", "环境变量", FieldType.KEYVALUE, advanced=True),
+                    placeholder="MY_AGENT_BASE_URL", group="env"),
+        ConfigField("env", "环境变量", FieldType.KEYVALUE, advanced=True, group="env"),
     )
 
     # -- 元数据与自省 --------------------------------------------------------

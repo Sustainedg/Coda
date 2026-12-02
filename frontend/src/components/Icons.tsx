@@ -285,6 +285,43 @@ export function ClipboardIcon(props: IconProps) {
   )
 }
 
+/** 大脑：记忆 / 长期注入的知识与偏好（智能体设定页的「记忆」标签）。 */
+export function MemoryIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M12 5.1a3 3 0 0 0-5.6 1.5 2.9 2.9 0 0 0-1.8 4.8 3 3 0 0 0 1.2 5 2.6 2.6 0 0 0 3.4 3.2 2.8 2.8 0 0 0 2.8-1.7z" />
+      <path d="M12 5.1a3 3 0 0 1 5.6 1.5 2.9 2.9 0 0 1 1.8 4.8 3 3 0 0 1-1.2 5 2.6 2.6 0 0 1-3.4 3.2 2.8 2.8 0 0 1-2.8-1.7z" />
+      <path d="M12 5.1v14.5" />
+    </Icon>
+  )
+}
+
+/**
+ * 终端提示符（`>_`）：环境变量 / 凭据（运行时注入子进程的那些变量）。
+ * 与大脑图标（记忆）成对出现：一个是「记住的」，一个是「拿到的」。
+ */
+export function TerminalIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="3" y="4.4" width="18" height="15.2" rx="2.6" />
+      <path d="m7.6 10.2 2.8 2.4-2.8 2.4" />
+      <path d="M13.2 15.2h3.6" />
+    </Icon>
+  )
+}
+
+/** 身份卡：档案 / 名称与简介（智能体设定页的「档案」标签）。 */
+export function ProfileIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="3.4" y="4.6" width="17.2" height="14.8" rx="2.6" />
+      <circle cx="9.2" cy="10.4" r="2.3" />
+      <path d="M5.8 16.6a3.9 3.9 0 0 1 6.8 0" />
+      <path d="M15.4 9.6h3.2M15.4 13h2.2" />
+    </Icon>
+  )
+}
+
 /** 出门箭头：退出登录（箭头从门框里向外走，比电源符号更像「离开」）。 */
 export function LogoutIcon(props: IconProps) {
   return (

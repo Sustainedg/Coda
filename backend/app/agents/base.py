@@ -97,6 +97,11 @@ class ConfigField:
     help: str | None = None
     options: list[dict[str, str]] | None = None
     advanced: bool = False
+    #: 所属分组（前端按它把字段摆到不同的设置页里）。``None`` = 常规字段，
+    #: 跟其他字段一起渲染；``"env"`` = 这是一条**环境变量相关配置**（键值对，
+    #: 或 API 密钥 / 网关变量名），界面把它单独放进「环境变量」那一页，
+    #: 而不是混在通用设置里。
+    group: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +114,7 @@ class ConfigField:
             "help": self.help,
             "options": self.options,
             "advanced": self.advanced,
+            "group": self.group,
         }
 
 
@@ -345,7 +351,7 @@ class AgentContext:
     #: 本轮是否挂了平台内部的任务进度卡 MCP server（由运行层在物化前设置）。
     #: 适配器据此只预允许这一个工具，避免非任务卡轮次也写权限配置。
     task_card_mcp: bool = False
-    #: 辅助运行（起标题等）：跳过技能索引、MCP 连接与工具，避免无谓的启动与 token。
+    #: 辅助运行（平台内部发起的一次性调用）：跳过技能索引、MCP 连接与工具，避免无谓的启动与 token。
     auxiliary: bool = False
     #: 可选的轨迹采集器（``None`` = 本轮没开调试，适配器零开销、零写库）。
     #: 协议见 :class:`TraceSink`，实现见 ``runtime.trace.TraceRecorder``。

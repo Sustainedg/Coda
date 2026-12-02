@@ -216,7 +216,7 @@ class DeepSeekHarnessAgent(AgentDefinition):
             advanced=True,
             help="追加到 headless 命令末尾，原样传给内核。",
         ),
-        ConfigField("env", "环境变量", FieldType.KEYVALUE, advanced=True),
+        ConfigField("env", "环境变量", FieldType.KEYVALUE, advanced=True, group="env"),
     )
 
     # -- 内核管理备注 --------------------------------------------------------

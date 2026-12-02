@@ -169,6 +169,39 @@ def test_config_field_types_are_valid():
             assert field.type.value in valid, f"{definition.id}.{field.key} 的 FieldType 非法"
 
 
+def test_config_field_groups_are_known():
+    """配置项的分组只能是约定值 —— 前端按分组把字段摆到不同的设置页里。
+
+    约定：`"env"` = 这是一条环境变量（界面把它单独放进「环境变量」那一页）；
+    `None` = 常规字段。分组是**声明**出来的，前端不认识任何具体智能体，
+    所以这里守住取值范围，避免前端出现「按某个 key 特判」的分支。
+    """
+    known = {None, "env"}
+    for definition in all_agents():
+        for field in definition.config_fields:
+            assert field.group in known, (
+                f"{definition.id}.{field.key} 的 group={field.group!r} 不是约定值"
+            )
+
+
+def test_env_config_fields_are_declared_in_the_env_group():
+    """内核声明的环境变量字段必须带上 `group="env"`，否则会被摆到「适配器设置」里去。
+
+    少了这个声明，用户在「环境变量」标签页看不到自己配的变量 —— 而变量恰恰是
+    运行时才用的东西，混在通用设置里既看不清归属也容易误改。
+    """
+    from app.agents.base import FieldType
+
+    for definition in all_agents():
+        for field in definition.config_fields:
+            if field.type is not FieldType.KEYVALUE:
+                continue
+            if "环境变量" in field.label:
+                assert field.group == "env", (
+                    f"{definition.id}.{field.key} 是环境变量字段，必须声明 group='env'"
+                )
+
+
 def test_declared_provisioners_are_complete():
     """声明了运行时维护方式的适配器必须给出包管理器与安装 / 卸载命令（AGENTS.md §4.10）。"""
     for definition in all_agents():

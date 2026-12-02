@@ -1,18 +1,7 @@
 import { useMemo, useState } from 'react'
-import type { AgentCredentialBrief, AgentCredentialInput, Credential } from '../lib/types'
+import type { AgentCredentialBrief, AgentCredentialInput, Credential, CredentialDraft } from '../lib/types'
 
-/**
- * 界面上的草稿行。
- *
- * `id` 有值＝引用了凭据库里已有的那条（值只读，改值去「设置 → 凭据库」）；
- * 没有 `id` 但 `name` 命中库里的名字时，保存时也会解析成引用那条；
- * 都不命中就是「新凭据」—— 保存时连同 `value` 一起写进凭据库。
- */
-export interface CredentialDraft {
-  id?: string
-  name: string
-  value: string
-}
+export type { CredentialDraft } from '../lib/types'
 
 /** 已引用的凭据 → 草稿行（值一律清空，界面只回显掩码）。 */
 export function credentialsToDraft(items: AgentCredentialBrief[] | undefined): CredentialDraft[] {

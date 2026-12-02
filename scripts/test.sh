@@ -9,6 +9,7 @@ TEST_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/coda-test-shell-XXXXXX")"
 export CODA_DATA_DIR="$TEST_DATA_DIR"
 export CODA_DATABASE_URL="sqlite+aiosqlite:///$TEST_DATA_DIR/coda.db"
 export CODA_WORKSPACE_DIR="$TEST_DATA_DIR/workspaces"
+export CODA_TEST_ROOT="$TEST_DATA_DIR"
 trap 'rm -rf -- "$TEST_DATA_DIR"' EXIT
 
 if [ ! -x .venv/bin/python ] || ! ./.venv/bin/python -c '' >/dev/null 2>&1; then

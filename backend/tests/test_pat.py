@@ -16,6 +16,7 @@ from app.main import app
 from app.models import McpServer, SQLModel, User
 from app.security import decrypt, encrypt
 from app.settings import get_settings
+from db_reset import reset_database
 
 
 async def _builtin_admin_token(session, user_id: str) -> str:
@@ -41,9 +42,7 @@ async def _builtin_admin_token(session, user_id: str) -> str:
 async def auth_client(monkeypatch):
     """鉴权开启的客户端：每个测试自带干净库。"""
     monkeypatch.setattr(get_settings(), "auth_enabled", True)
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         yield c

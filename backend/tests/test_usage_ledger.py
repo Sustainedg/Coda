@@ -16,15 +16,14 @@ from app.models import (
     UsageRecord,
 )
 from app.runtime import usage_ledger as ledger
+from db_reset import reset_database
 from sqlmodel import select
 
 
 @pytest_asyncio.fixture(autouse=True)
 async def _schema():
     """每个用例一份干净库：账本 / 平台设置表由 ``init_db`` 自动建（新表无需补列）。"""
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     yield
 
 

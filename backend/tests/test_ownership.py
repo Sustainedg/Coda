@@ -24,15 +24,14 @@ from app.models import (
 )
 from app.auth import pat_hash
 from app.settings import get_settings
+from db_reset import reset_database
 from app.runtime import mcp as mcp_service
 
 
 @pytest_asyncio.fixture
 async def client(monkeypatch):
     monkeypatch.setattr(get_settings(), "auth_enabled", True)
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
         yield c
 

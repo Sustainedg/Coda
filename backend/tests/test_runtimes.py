@@ -24,6 +24,7 @@ from app.db import engine, init_db
 from app.main import app
 from app.models import SQLModel
 from app.runtime import custom_kernels, provisioning
+from db_reset import reset_database
 
 
 class _FakeRuntime(AgentDefinition):
@@ -60,9 +61,7 @@ class _NoCommandRuntime(_FakeRuntime):
 
 @pytest_asyncio.fixture
 async def client():
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         yield c

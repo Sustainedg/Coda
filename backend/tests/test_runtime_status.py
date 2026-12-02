@@ -21,6 +21,7 @@ from app.main import app
 from app.models import RuntimeStatus, SQLModel
 from app.runtime import availability as availability_service
 from app.runtime import provisioning
+from db_reset import reset_database
 
 #: 记录 ``availability()`` 被调用的次数（每次调用都是一次真实子进程探测）。
 probes: list[str] = []
@@ -65,9 +66,7 @@ def _stub_get_agent(definition: AgentDefinition):
 
 @pytest_asyncio.fixture
 async def db() -> None:
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
 
 
 @pytest.fixture
@@ -83,9 +82,7 @@ def stub(monkeypatch: pytest.MonkeyPatch, db) -> _StubRuntime:
 
 @pytest_asyncio.fixture
 async def client() -> httpx.AsyncClient:
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         yield c

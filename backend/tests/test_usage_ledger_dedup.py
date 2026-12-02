@@ -11,14 +11,13 @@ from app.db import SessionLocal, engine, init_db
 from app.agents import metering as m
 from app.models import SQLModel, UsageRecord
 from app.runtime import usage_ledger as ledger
+from db_reset import reset_database
 
 
 @pytest_asyncio.fixture(autouse=True)
 async def _schema():
     """每个用例一份干净库：新列 / 新唯一索引都由 init_db 建好。"""
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     yield
 
 

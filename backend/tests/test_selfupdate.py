@@ -26,6 +26,7 @@ from app.selfupdate import (
     version_eq,
     version_gt,
 )
+from db_reset import reset_database
 
 
 def test_desktop_release_version_matches_backend():
@@ -300,13 +301,9 @@ def test_restart_command_rebuilds_interpreter_argv(monkeypatch: pytest.MonkeyPat
 
 @pytest_asyncio.fixture
 async def client():
-    from app.db import SessionLocal, engine, init_db
     from app.main import app
-    from app.models import SQLModel
 
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         yield c

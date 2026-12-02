@@ -17,6 +17,7 @@ from app.db import SessionLocal, engine, init_db
 from app.main import app
 from app.models import SQLModel, User
 from app.settings import get_settings
+from db_reset import reset_database
 
 
 @pytest_asyncio.fixture
@@ -25,9 +26,7 @@ async def auth_client(monkeypatch):
     # conftest 为既有业务测试默认关了鉴权；这里显式打开（get_settings 是缓存的单例，
     # 改属性即可，无需重建引擎）。
     monkeypatch.setattr(get_settings(), "auth_enabled", True)
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         yield c

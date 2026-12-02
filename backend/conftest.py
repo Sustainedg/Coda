@@ -6,6 +6,7 @@
 数据库确实落在临时目录内。
 """
 import os
+import secrets
 import sys
 import tempfile
 from pathlib import Path
@@ -17,6 +18,10 @@ sys.path.insert(0, str(BACKEND))
 #: 所有测试共用的隔离根目录；每次 pytest 会话一个，绝不沿用外部环境变量。
 _DATA_DIR = Path(tempfile.mkdtemp(prefix="coda-tests-")).resolve()
 _DATABASE_PATH = _DATA_DIR / "coda.db"
+#: 清库令牌：只有本文件写过标记文件，``tests/db_reset.py`` 才允许 ``drop_all``。
+#: 只设 ``CODA_TEST_ROOT`` 不够 —— 误把它指到正式目录时，正式目录里没有这个标记。
+TEST_ROOT_MARKER = ".coda-test-root"
+_TEST_TOKEN = secrets.token_hex(16)
 
 
 def _sqlite_path(url: str) -> Path | None:
@@ -34,6 +39,7 @@ def _assert_isolated() -> None:
     """在应用导入前检查路径；不满足就立即失败，绝不冒险跑 ``drop_all``。"""
     data_dir = Path(os.environ["CODA_DATA_DIR"]).resolve()
     database_url = os.environ["CODA_DATABASE_URL"]
+    test_root = Path(os.environ["CODA_TEST_ROOT"]).resolve()
     db_path = _sqlite_path(database_url)
     if data_dir != _DATA_DIR or db_path != _DATABASE_PATH:
         raise RuntimeError(
@@ -41,6 +47,11 @@ def _assert_isolated() -> None:
             f"CODA_DATA_DIR={data_dir}、CODA_DATABASE_URL={database_url}；"
             "拒绝启动 pytest，以免清空正式库"
         )
+    if test_root != _DATA_DIR:
+        raise RuntimeError(f"测试隔离标记 CODA_TEST_ROOT 异常：{test_root}")
+    marker = _DATA_DIR / TEST_ROOT_MARKER
+    if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != _TEST_TOKEN:
+        raise RuntimeError("测试隔离令牌没有写进临时目录，拒绝启动 pytest")
     if not db_path.is_relative_to(_DATA_DIR):
         raise RuntimeError(f"测试数据库不在隔离目录内：{db_path}")
 
@@ -50,6 +61,11 @@ os.environ["CODA_DATA_DIR"] = str(_DATA_DIR)
 os.environ["CODA_DATABASE_URL"] = f"sqlite+aiosqlite:///{_DATABASE_PATH}"
 os.environ["CODA_WORKSPACE_DIR"] = str(_DATA_DIR / "workspaces")
 os.environ["CODA_SECRET_KEY"] = "test-secret-key"
+#: 给测试夹具的「清库」动作留一个可信标记：``tests/db_reset.py`` 只认这个根目录。
+#: 没有它（例如某次调用没加载本文件）就拒绝 ``drop_all``，绝不让测试碰正式库。
+os.environ["CODA_TEST_ROOT"] = str(_DATA_DIR)
+os.environ["CODA_TEST_TOKEN"] = _TEST_TOKEN
+(_DATA_DIR / TEST_ROOT_MARKER).write_text(_TEST_TOKEN, encoding="utf-8")
 _assert_isolated()
 
 #: 既有业务测试在「鉴权关闭」形态下跑：它们验的是归属无关的 CRUD / 流式 / 协作逻辑，

@@ -28,6 +28,7 @@ from app.runtime.trace import (
 from app.settings import get_settings
 
 from helpers import FAKE_AGENT, cli_options
+from db_reset import reset_database
 
 TRACE_SECRET = "sk-super-secret-value"
 SYSTEM_PROMPT = "TOP-SECRET-SYSTEM-PROMPT"
@@ -36,9 +37,7 @@ SYSTEM_PROMPT = "TOP-SECRET-SYSTEM-PROMPT"
 @pytest_asyncio.fixture
 async def client(monkeypatch):
     monkeypatch.setattr(get_settings(), "auth_enabled", True)
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
         yield c
 

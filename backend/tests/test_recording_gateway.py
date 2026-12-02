@@ -32,6 +32,7 @@ from app.runtime.manager import ActiveRun
 from app.runtime.manager import registry as run_registry
 from app.runtime.trace import TraceRecorder
 from app.security import encrypt
+from db_reset import reset_database
 
 
 def _now():
@@ -42,9 +43,7 @@ def _now():
 async def _schema_and_registry():
     """每个用例一份干净库 + 空注册表（注册表是进程级全局）。"""
     gw.registry.clear()
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     yield
     gw.registry.clear()
 

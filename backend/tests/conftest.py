@@ -9,9 +9,12 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from app.db import engine, init_db
 from app.main import app
-from app.models import SQLModel
+from db_reset import assert_isolated_database, reset_database
+
+#: 导入夹具前先自证隔离：即使 ``backend/conftest.py`` 因为 rootdir / confcutdir
+#: 等原因没被加载，这里也会立刻中止整个测试会话，而不是让 ``drop_all`` 落到正式库。
+assert_isolated_database()
 
 #: PATH 桩要模拟的 CLI 内核（``availability()`` 会 ``shutil.which`` 它们并探测
 #: ``--version``）。测试套件不应该依赖宿主机装了哪些真实内核 —— CI 的干净
@@ -50,9 +53,7 @@ def _cli_kernel_stubs(tmp_path_factory):
 
 @pytest_asyncio.fixture
 async def client():
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         yield c

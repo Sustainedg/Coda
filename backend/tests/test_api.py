@@ -20,15 +20,14 @@ from app.models import AgentProfile, Conversation, Gateway, Message, SQLModel
 from app.runtime.manager import registry
 from app.runtime.service import prepare_run, start_run
 from app.schemas import SendMessage
+from db_reset import reset_database
 from helpers import cli_options, make_gateway, make_profile
 
 
 
 @pytest_asyncio.fixture
 async def client():
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         yield c

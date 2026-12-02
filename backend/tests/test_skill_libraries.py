@@ -21,6 +21,7 @@ from app.db import engine, init_db
 from app.main import app
 from app.models import SQLModel
 from app.settings import get_settings
+from db_reset import reset_database
 
 SKILL_MD = """---
 name: {name}
@@ -37,9 +38,7 @@ version: "1.0.0"
 @pytest_asyncio.fixture
 async def client(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(get_settings(), "auth_enabled", True)
-    async with engine.begin() as conn:
-        await conn.run_sync(SQLModel.metadata.drop_all)
-    await init_db()
+    await reset_database()
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as c:

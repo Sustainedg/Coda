@@ -499,6 +499,10 @@ class AcmeHarness(OpenAIHarnessBase):
   最后删除；不要在同一次改动里既删旧又加新。
 - **文档同步**：改了事件协议 → 改 `architecture.md`；改了分层/扩展方式 → 改本文件与 `AGENTS.md`。
 - **不要引入**未被要求的中间件、DI 框架、日志框架、ORM 迁移工具；先写进文档讨论，再动手。
+- **测试库隔离**：测试里的清库只能走 `backend/tests/db_reset.py:reset_database()`；它只认
+  `backend/conftest.py` 在导入应用前生成的临时根目录 + 随机令牌（`CODA_TEST_ROOT` /
+  `CODA_TEST_TOKEN`），否则直接拒绝。
+  不要在测试里直接写 `metadata.drop_all` —— 容器里继承的 `CODA_DATA_DIR=/app/data` 曾因此清空正式库。
 
 ---
 
@@ -524,6 +528,7 @@ class AcmeHarness(OpenAIHarnessBase):
 - [ ] 移动端改动是否守住了物理隔离（不引用 `src/pages/`、`App.tsx`、`index.css`），且没有把内核专有知识（技能目录、配置文件路径）写进前端？
 - [ ] PWA 相关改动是否仍然**不缓存 `/api/`**（含 SSE）？
 - [ ] `bash scripts/test.sh` 是否全绿？新增能力是否有对应测试？
+- [ ] 新增/改动测试夹具时，清库是否仍走 `tests/db_reset.py` 的隔离校验（没有直接 `drop_all`）？
 - [ ] 前端改动是否 `npm run build` 且重启了服务？
 - [ ] schema 变更是否向后兼容，并在**现有数据库**上验证过？
 

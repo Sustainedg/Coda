@@ -10,6 +10,7 @@ import { findUnusedConversation } from '../../lib/conversations'
 import { formatListTime } from '../../lib/datetime'
 import { MediaUrlProvider, composeWithAttachments } from '../../lib/media'
 import { shortPath } from '../../lib/paths'
+import { pickRecentWorkspaces } from '../../lib/recentWorkspaces'
 import { useMarkConversationRead } from '../../lib/readReceipts'
 import { downloadConversationImage } from '../../lib/shareImage'
 import { downloadText } from '../../lib/download'
@@ -845,18 +846,13 @@ export function MobileChatPage() {
   /** 打开「工作目录」面板：顺手把别人用过的目录捞出来当快捷选项。 */
   const openWorkspacePanel = () => {
     if (!active) return
-    setWorkspaceDraft(active.workspace_dir ?? '')
+    const current = active.workspace_dir
+    setWorkspaceDraft(current ?? '')
     setScopePanel('workspace')
     void api
       .listConversations()
       .then(({ items }) =>
-        setScopeRecent(
-          [
-            ...new Set(
-              items.map((item) => item.workspace_dir).filter((item): item is string => Boolean(item)),
-            ),
-          ].slice(0, 5),
-        ),
+        setScopeRecent(pickRecentWorkspaces(items.map((item) => item.workspace_dir), current)),
       )
       .catch(() => setScopeRecent([]))
   }
@@ -1403,7 +1399,6 @@ export function MobileChatPage() {
               </div>
             </div>
           )}
-          <p className="field-help">当前：{active.workspace_dir ?? '按对话自动分配'}</p>
         </MobileSheet>
       )}
 

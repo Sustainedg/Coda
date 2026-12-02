@@ -228,7 +228,13 @@ async def test_health_endpoint_is_light_by_default(
     response = await client.get("/api/system/memory/health")
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["installed"] is _bm_installed(), "installed 应如实反映本机 bm 安装状态"
+    installed = _bm_installed()
+    assert body["installed"] is installed, "installed 应如实反映本机 bm 安装状态"
+    if not installed:
+        # 未安装分支是「待安装」引导（_not_installed_response），没有 deep / doctor 字段
+        assert body["install_command"], "未安装时应给出安装命令"
+        assert "doctor" not in body
+        return
     assert body["deep"] is False
     assert "doctor" not in body
 

@@ -14,7 +14,6 @@ import type {
   ProvisionJobInfo,
   RuntimeAction,
   RuntimeAuth,
-  RuntimeLatest,
 } from '../../lib/types'
 import { MobileSheet } from '../components/MobileSheet'
 import { MobileTopBar } from '../components/MobileTopBar'
@@ -54,8 +53,6 @@ interface Job {
 export function MobileRuntimesPage() {
   const { isAdmin } = useAuth()
   const [runtimes, setRuntimes] = useState<AgentRuntime[]>([])
-  const [latest, setLatest] = useState<Record<string, RuntimeLatest>>({})
-  const [checking, setChecking] = useState<Record<string, boolean>>({})
   const [refreshing, setRefreshing] = useState<Record<string, boolean>>({})
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -74,16 +71,32 @@ export function MobileRuntimesPage() {
 
   const logRef = useRef<HTMLPreElement>(null)
 
+  /** 「检查更新」按钮：强刷一次远端版本并把结果回写进列表状态（后端同时回写缓存）。 */
   const checkLatest = async (runtime: AgentRuntime) => {
     if (!runtime.provisioning.commands?.latest?.length) return
-    setChecking((prev) => ({ ...prev, [runtime.id]: true }))
+    setRuntimes((prev) =>
+      prev.map((item) =>
+        item.id === runtime.id
+          ? { ...item, latest: { supported: false, latest: null, command: null, error: null } }
+          : item,
+      ),
+    )
     try {
       const result = await api.checkRuntimeLatest(runtime.id)
-      setLatest((prev) => ({ ...prev, [runtime.id]: result }))
+      setRuntimes((prev) =>
+        prev.map((item) => (item.id === runtime.id ? { ...item, latest: result } : item)),
+      )
     } catch (e) {
-      setLatest((prev) => ({ ...prev, [runtime.id]: { supported: false, latest: null, error: describeError(e) } }))
-    } finally {
-      setChecking((prev) => ({ ...prev, [runtime.id]: false }))
+      setRuntimes((prev) =>
+        prev.map((item) =>
+          item.id === runtime.id
+            ? {
+                ...item,
+                latest: { supported: false, latest: null, error: describeError(e) },
+              }
+            : item,
+        ),
+      )
     }
   }
 
@@ -173,12 +186,8 @@ export function MobileRuntimesPage() {
           void loadAuth(item)
         }
       }
-      // 「检查更新」是每个内核一次远端查询，不能挡住首屏：卡片先出来，结果到了再补。
-      // 该接口仅管理员可用，成员不要自动触发。
+      // 远端最新版本随列表接口的缓存返回（runtime.latest），不再前端逐个查询。
       setLoading(false)
-      if (isAdmin) {
-        await Promise.all(items.map((item) => checkLatest(item)))
-      }
       try {
         const jobs = await api.listProvisionJobs()
         setProvisionJobs(Object.fromEntries(jobs.map((j) => [j.runtime_id, j])))
@@ -374,9 +383,9 @@ export function MobileRuntimesPage() {
               const managed = provisioning.supported
               const canCheck = isAdmin && Boolean(provisioning.commands?.latest?.length)
               const current = parseVersion(provisioning.version)
-              // 只有**确认有更新**时才显示更新按钮；能查远端版本的内核在查询完成前不显示，
-              // 免得先闪一个「更新」再消失。不支持查询的内核保留普通「更新」入口。
-              const updateTarget = updateTargetOf(provisioning.version, latest[runtime.id])
+              // 只有**确认有更新**时才显示更新按钮；缓存里没查到（还没查过 /
+              // 上次查询失败 / 远端不比本机新）就按已是最新兜底，界面绝不空等远端查询。
+              const updateTarget = updateTargetOf(provisioning.version, runtime.latest)
               const showUpdate =
                 isAdmin &&
                 managed &&
@@ -401,7 +410,7 @@ export function MobileRuntimesPage() {
                           updateTarget ? (
                             <span className="pill warn">可更新 {updateTarget}</span>
                           ) : (
-                            <span className="pill ok" title={latest[runtime.id]?.error ? `远端版本查询失败（${latest[runtime.id]?.error}），暂按已是最新显示` : undefined}>
+                            <span className="pill ok" title={runtime.latest?.error ? `远端版本查询失败（${runtime.latest.error}），暂按已是最新显示` : undefined}>
                               已是最新
                             </span>
                           )
@@ -474,9 +483,9 @@ export function MobileRuntimesPage() {
                       <button
                         className="btn sm"
                         onClick={() => void checkLatest(runtime)}
-                        disabled={Boolean(checking[runtime.id]) || busy}
+                        disabled={busy}
                       >
-                        {checking[runtime.id] ? '查询中…' : '检查更新'}
+                        检查更新
                       </button>
                     )}
                     {isAdmin && managed && !provisioning.installed && provisioning.commands?.install?.length ? (

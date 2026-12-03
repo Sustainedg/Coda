@@ -382,6 +382,73 @@ async def test_context_settings_reject_limit_below_current_usage(client: httpx.A
     assert ok.json()["limit_tokens"] == 8000
 
 
+async def test_context_settings_conversation_override_isolated(client: httpx.AsyncClient):
+    """在某条对话里手动设上限只影响这条对话；其它对话照旧跟随用户级配置。"""
+    agent = await make_agent(client)
+    conv_a = (
+        await client.post("/api/conversations", json={"agent_profile_id": agent["id"]})
+    ).json()
+    conv_b = (
+        await client.post("/api/conversations", json={"agent_profile_id": agent["id"]})
+    ).json()
+
+    # 对话 A 里手动设 8000：写到对话级覆盖，用户级配置不动
+    saved = await client.put(
+        "/api/system/context",
+        json={"limit_tokens": 8000, "threshold_ratio": 0.8, "conversation_id": conv_a["id"]},
+    )
+    assert saved.status_code == 200, saved.text
+    assert (await client.get("/api/system/context")).json()["limit_tokens"] == (
+        context_service.DEFAULT_LIMIT_TOKENS
+    )
+
+    ctx_a = (await client.get(f"/api/conversations/{conv_a['id']}/context")).json()
+    assert ctx_a["limit_tokens"] == 8000
+    assert ctx_a["configured_limit_tokens"] == 8000
+    assert ctx_a["limit_mode"] == "manual"
+    assert ctx_a["scope"] == "conversation"
+
+    ctx_b = (await client.get(f"/api/conversations/{conv_b['id']}/context")).json()
+    assert ctx_b["limit_tokens"] == context_service.DEFAULT_LIMIT_TOKENS
+    assert ctx_b["scope"] == "global"
+
+    # 数据库列确实落盘（重启后仍生效）
+    async with SessionLocal() as session:
+        row = await session.get(Conversation, conv_a["id"])
+        assert row.context_settings_json is not None
+        assert json.loads(row.context_settings_json)["limit_tokens"] == 8000
+
+    # 清除覆盖：恢复跟随用户级配置
+    reset = await client.put(
+        "/api/system/context",
+        json={"limit_tokens": 1000, "threshold_ratio": 0.8, "conversation_id": conv_a["id"], "reset": True},
+    )
+    assert reset.status_code == 200, reset.text
+    ctx_a = (await client.get(f"/api/conversations/{conv_a['id']}/context")).json()
+    assert ctx_a["scope"] == "global"
+    assert ctx_a["limit_tokens"] == context_service.DEFAULT_LIMIT_TOKENS
+    async with SessionLocal() as session:
+        row = await session.get(Conversation, conv_a["id"])
+        assert row.context_settings_json is None
+
+
+async def test_context_settings_override_bad_json_falls_back(client: httpx.AsyncClient):
+    """对话级配置损坏时按「没设过」处理，回退用户级，不能弄崩面板。"""
+    agent = await make_agent(client)
+    conversation = (
+        await client.post("/api/conversations", json={"agent_profile_id": agent["id"]})
+    ).json()
+    async with SessionLocal() as session:
+        row = await session.get(Conversation, conversation["id"])
+        row.context_settings_json = "{not-json"
+        session.add(row)
+        await session.commit()
+
+    view = (await client.get(f"/api/conversations/{conversation['id']}/context")).json()
+    assert view["scope"] == "global"
+    assert view["limit_tokens"] == context_service.DEFAULT_LIMIT_TOKENS
+
+
 async def test_conversation_context_endpoint_reports_usage(client: httpx.AsyncClient):
     agent = await make_agent(client)
     conversation = (

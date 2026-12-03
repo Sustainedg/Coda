@@ -577,6 +577,76 @@ async def test_set_state_root_migrates_files_and_updates_config(
     assert (old / "memory.db").exists()
 
 
+@pytest.mark.asyncio
+async def test_set_state_root_adopts_existing_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """目标目录已是一份旧知识库本体（config.json 可解析）：接管而非迁移。
+
+    重装系统后把备份还原到某个目录、再在面板里指过去——bm 应立即读旧库，
+    当前库不被复制过去盖掉旧数据。
+    """
+    old = tmp_path / "old" / ".basic-memory"
+    old.mkdir(parents=True)
+    (old / "config.json").write_text(
+        json.dumps({"projects": {}}), encoding="utf-8"
+    )
+    new = tmp_path / "restored" / ".basic-memory"
+    new.mkdir(parents=True)
+    # 旧库特有内容：能分辨出「没有被当前库覆盖」
+    (new / "config.json").write_text(
+        json.dumps({"projects": {"main": {"path": "/notes/main"}}}), encoding="utf-8"
+    )
+    (new / "memory.db").write_bytes(b"old-sqlite-bytes")
+
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: old)
+    monkeypatch.setattr(ms, "validate_state_root", lambda p: new)
+    monkeypatch.setattr(ms, "default_state_root", lambda: old)
+    monkeypatch.setattr(ms, "_store_setting", _noop_store(monkeypatch))
+
+    shutdown_calls = 0
+
+    async def fake_shutdown() -> None:
+        nonlocal shutdown_calls
+        shutdown_calls += 1
+
+    import app.runtime.memory_http as memory_http_module
+
+    monkeypatch.setattr(memory_http_module, "shutdown", fake_shutdown)
+    monkeypatch.setattr(ms, "storage_view", _stub_view(new))
+    monkeypatch.setattr(ms, "invalidate_config_cache", lambda: None)
+
+    await ms.set_state_root(str(new))
+
+    # 旧库内容原样保留，当前库没有搬过去
+    assert json.loads((new / "config.json").read_text(encoding="utf-8")) == {
+        "projects": {"main": {"path": "/notes/main"}}
+    }
+    assert (new / "memory.db").read_bytes() == b"old-sqlite-bytes"
+    assert not (new / "fastembed_cache").exists()
+    assert (old / "config.json").exists()
+    assert shutdown_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_set_state_root_still_rejects_junk_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """目标目录有杂物但没有 config.json：维持拒绝，不算旧知识库本体。"""
+    old = tmp_path / "old" / ".basic-memory"
+    old.mkdir(parents=True)
+    new = tmp_path / "junk"
+    new.mkdir()
+    (new / "random.txt").write_text("不是知识库", encoding="utf-8")
+
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: old)
+    monkeypatch.setattr(ms, "validate_state_root", lambda p: new)
+    monkeypatch.setattr(ms, "default_state_root", lambda: old)
+
+    with pytest.raises(ms.MemorySettingsError, match="不是空目录"):
+        await ms.set_state_root(str(new))
+
+
 def test_validate_notes_root_rejects_overlap_with_state(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
@@ -673,6 +743,63 @@ async def test_set_notes_root_migrates_projects(
         ("agent-shared", str(new_root / "shared")),
         ("main", str(new_root / "projects" / "main")),
     ]
+
+
+@pytest.mark.asyncio
+async def test_set_notes_root_adopts_existing_projects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """目标位置已有一份还原的旧笔记：接管（只改记录不搬文件），索引照旧可用。"""
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "kb" / "notes"
+    # 新根目录 = 还原的旧备份：按布局摆好两份旧笔记
+    for rel in ("projects/main", "shared"):
+        proj = new_root / rel
+        proj.mkdir(parents=True)
+        (proj / "note.md").write_text("旧笔记", encoding="utf-8")
+    # 当前位置也各有一份（新部署刚建出来的空壳/零星笔记）
+    for rel in ("main", "shared-lib"):
+        proj = old_root / rel
+        proj.mkdir(parents=True)
+        (proj / "note.md").write_text("新部署", encoding="utf-8")
+    config_dir = _write_config(
+        tmp_path,
+        {
+            "main": {"path": str(old_root / "main")},
+            "agent-shared": {"path": str(old_root / "shared-lib")},
+        },
+    )
+    monkeypatch.setattr(ms, "bm_config_dir", lambda: config_dir)
+    monkeypatch.setattr(ms, "find_bm", lambda: "/fake/bm")
+
+    moves: list[tuple[str, str]] = []
+
+    async def fake_run(args, *, timeout=ms._TIMEOUT_SECONDS):
+        if args[:2] == ["project", "move"]:
+            moves.append((args[2], args[3]))
+
+    import app.runtime.memory_http as memory_http_module
+
+    async def fake_shutdown() -> None:
+        return None
+
+    monkeypatch.setattr(memory_http_module, "shutdown", fake_shutdown)
+    monkeypatch.setattr(ms, "_run", fake_run)
+    monkeypatch.setattr(ms, "_store_setting", _noop_store(monkeypatch))
+    monkeypatch.setattr(ms, "validate_notes_root", lambda p: new_root)
+    monkeypatch.setattr(ms, "storage_view", _stub_view(new_root))
+
+    await ms.set_notes_root(str(new_root))
+
+    # 接管：记录指到旧备份目录，两边的文件都没被搬动
+    assert sorted(moves) == [
+        ("agent-shared", str(new_root / "shared")),
+        ("main", str(new_root / "projects" / "main")),
+    ]
+    assert (new_root / "projects" / "main" / "note.md").read_text() == "旧笔记"
+    assert (new_root / "shared" / "note.md").read_text() == "旧笔记"
+    assert (old_root / "main" / "note.md").read_text() == "新部署"
+    assert (old_root / "shared-lib" / "note.md").read_text() == "新部署"
 
 
 def _noop_store(monkeypatch: pytest.MonkeyPatch):

@@ -13,20 +13,29 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import logging
 import os
 import re
 import signal
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncIterator, Iterable, Literal
 
+from sqlmodel import select
+
+from ..agents import all_agents
 from ..agents.base import AgentDefinition, RuntimeProvisioner
+from ..db import SessionLocal
+from ..models import RuntimeStatus
 from ..settings import get_settings
 from . import availability as availability_service
 from . import kernel_network
 from .processes import kill_tree_async
 from .runner import _StreamLines, _redact, _spawn_argv
+
+logger = logging.getLogger("coda")
 
 Action = Literal["install", "update", "uninstall", "login"]
 
@@ -637,6 +646,157 @@ async def latest_version(definition: AgentDefinition) -> dict[str, Any]:
         "command": command,
         "error": error,
     }
+
+
+# ---------------------------------------------------------------------------
+# 远端版本的缓存：与可用性检测（availability.py）同构的「编目 + 定时刷新」。
+#
+# ``npm view`` 这类查询命令冷启动 1~2 秒、慢网络下更久 —— 放在请求路径上就是
+# 「打开内核管理页很慢」的根因。所以结果缓存进 ``runtime_status`` 表：接口只读
+# 缓存并立刻返回，缺行 / 过期的登记进内存队列，由 availability.scheduler 消费补测。
+# ---------------------------------------------------------------------------
+
+#: 远端版本缓存的有效期：读缓存时超过它就登记后台补测（本次请求仍返回旧值，绝不阻塞）。
+LATEST_CHECK_INTERVAL = timedelta(hours=12)
+
+#: 已登记、等待补测的内核 id（进程内，无需持久化）。
+_latest_pending: set[str] = set()
+
+
+def _latest_row_stale(row: RuntimeStatus) -> bool:
+    """这条远端版本缓存是否过期（没查过也算过期）。"""
+    checked = row.latest_checked_at
+    if checked is None:
+        return True
+    if checked.tzinfo is None:  # 老数据 / 测试手工构造的裸时间按 UTC 解释（幂等兜底）
+        checked = checked.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - checked >= LATEST_CHECK_INTERVAL
+
+
+def cached_latest(definition: AgentDefinition, row: RuntimeStatus | None) -> dict[str, Any]:
+    """从缓存表拼出「检查更新」结果（``RuntimeLatest`` 的形状）。
+
+    ``row`` 为 ``None`` 表示还没查过：只如实回答「支不支持查询」，版本留空，
+    绝不起子进程。缓存的失败结果就是「版本留空」—— 界面按已是最新兜底显示。
+    """
+    provisioner: RuntimeProvisioner | None = definition.provisioner
+    supported = provisioner is not None and bool(provisioner.latest_argv)
+    return {
+        "supported": supported,
+        "latest": row.latest_version if row is not None else None,
+        "command": None,
+        "error": None,
+    }
+
+
+async def latest_statuses(definitions: Iterable[AgentDefinition]) -> dict[str, dict[str, Any]]:
+    """读缓存：返回这批适配器的「检查更新」结果，缺行 / 过期的登记后台补测。
+
+    这是列表接口用的读路径：一次查表拿到全部结果，微秒级返回；补测交给
+    availability.scheduler，与可用性检测共用同一套后台节奏。
+    """
+    async with SessionLocal() as session:
+        rows = {
+            row.type_id: row
+            for row in (await session.execute(select(RuntimeStatus))).scalars().all()
+        }
+    result: dict[str, dict[str, Any]] = {}
+    pending: list[str] = []
+    for definition in definitions:
+        row = rows.get(definition.id)
+        result[definition.id] = cached_latest(definition, row)
+        provisioner: RuntimeProvisioner | None = definition.provisioner
+        if provisioner is None or not provisioner.latest_argv:
+            continue
+        if row is None or _latest_row_stale(row):
+            pending.append(definition.id)
+    if pending:
+        enqueue_latest(pending)
+    return result
+
+
+def enqueue_latest(type_ids: Iterable[str]) -> None:
+    """把待补测的内核 id 登记进内存集合，交给 scheduler 稍后处理（只写一个 set）。"""
+    _latest_pending.update(type_ids)
+
+
+def take_pending_latest() -> list[str]:
+    """取走（并清空）当前排队的内核 id，供调度器补测。"""
+    pending = sorted(_latest_pending)
+    _latest_pending.clear()
+    return pending
+
+
+async def enqueue_stale_latest() -> int:
+    """把缓存表里缺行 / 过期的内核登记补测（服务启动时用）。"""
+    type_ids: list[str] = []
+    for definition in all_agents():
+        provisioner: RuntimeProvisioner | None = definition.provisioner
+        if provisioner is None or not provisioner.latest_argv:
+            continue
+        type_ids.append(definition.id)
+    return await _enqueue_stale_of(type_ids)
+
+
+async def _enqueue_stale_of(type_ids: list[str]) -> int:
+    """在给定内核里挑出缓存缺行 / 过期的登记补测。"""
+    stale: list[str] = []
+    async with SessionLocal() as session:
+        rows = {
+            row.type_id: row
+            for row in (await session.execute(select(RuntimeStatus))).scalars().all()
+        }
+    for type_id in type_ids:
+        row = rows.get(type_id)
+        if row is None or _latest_row_stale(row):
+            stale.append(type_id)
+    enqueue_latest(stale)
+    return len(stale)
+
+
+async def refresh_latest_definition(definition: AgentDefinition) -> dict[str, Any]:
+    """查询一个内核的远端最新版本并把结果写进缓存表。
+
+    这是「检查更新」按钮的强刷路径：真实起一次子进程（在用户主动点击时可以接受），
+    查到就覆盖缓存；查询失败只推后时间戳，保住旧结论不被一次抖动冲掉。
+    """
+    result = await latest_version(definition)
+    if not result["supported"]:
+        return result
+    async with SessionLocal() as session:
+        row = await session.get(RuntimeStatus, definition.id)
+        if row is None:
+            row = RuntimeStatus(type_id=definition.id)
+            session.add(row)
+        if result["latest"]:
+            row.latest_version = result["latest"]
+        # 失败也算「刚查过」：否则一次抖动会让每次读缓存都重新排队补测。
+        row.latest_checked_at = datetime.now(timezone.utc)
+        await session.commit()
+    return result
+
+
+async def refresh_latest(type_ids: Iterable[str] | None = None) -> int:
+    """补测一批内核的远端版本并写缓存；串行逐个跑，避免并发把 registry 打爆。
+
+    ``type_ids`` 省略表示全部声明了「查询最新版本」命令的内置内核。
+    """
+    definitions = {item.id: item for item in all_agents()}
+    wanted = list(dict.fromkeys(type_ids)) if type_ids is not None else list(definitions)
+    checked = 0
+    for type_id in wanted:
+        definition = definitions.get(type_id)
+        if definition is None:
+            continue
+        provisioner: RuntimeProvisioner | None = definition.provisioner
+        if provisioner is None or not provisioner.latest_argv:
+            continue
+        try:
+            await refresh_latest_definition(definition)
+            checked += 1
+        except Exception:  # noqa: BLE001 - 单个内核失败不拖垮整批补测
+            logger.warning("查询 %s 的远端最新版本失败", type_id, exc_info=True)
+    return checked
 
 
 # ---------------------------------------------------------------------------

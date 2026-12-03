@@ -168,8 +168,12 @@ async def set_title_settings(
 class ContextSettingsBody(BaseModel):
     """上下文窗口配置：上限（tokens）、触发阈值（占上限的比例）与上限模式。
 
-    ``conversation_id`` 可选：带了就顺手校验「上限不得低于该对话当前已用量」，
-    挡住那种一保存就把正在进行的对话压成负数的输入。
+    ``conversation_id`` 可选：带了就写到**这条对话**的独立配置上（只影响这条对话，
+    其它对话照旧跟随用户级配置），并顺手校验「上限不得低于该对话当前已用量」；
+    不带则写到用户级配置（所有未单独设置的对话共用）。
+
+    ``reset`` 只在 ``conversation_id`` 存在时有意义：为真时清除这条对话的独立配置，
+    恢复跟随用户级配置（其余字段忽略、不落盘）。
 
     ``limit_mode``：``auto`` = 跟随内核上报的真实窗口（没报过才用 ``limit_tokens``），
     ``manual`` = 用户显式设定。缺省按 ``manual``（老客户端只传上限，视为显式设定）。
@@ -179,6 +183,7 @@ class ContextSettingsBody(BaseModel):
     threshold_ratio: float = context_service.DEFAULT_THRESHOLD_RATIO
     limit_mode: str = context_service.LIMIT_MODE_MANUAL
     conversation_id: str | None = None
+    reset: bool = False
 
 
 def _context_settings_view(settings: context_service.ContextSettings) -> dict:
@@ -199,10 +204,11 @@ def _context_settings_view(settings: context_service.ContextSettings) -> dict:
 async def get_context_settings(
     user: Annotated[User, Depends(current_user)] = None,
 ) -> dict:
-    """读当前用户的上下文窗口配置（键不存在 = 默认 128k / 80%）。
+    """读当前用户的**用户级**上下文窗口配置（键不存在 = 默认 128k / 80%）。
 
-    配置按「对话的归属」存：鉴权关闭时归属为空（单用户部署），与
-    ``prepare_run`` 读取时用的 ``conversation.owner_id`` 是同一个键。
+    某条对话单独设过的配置存在对话行上（见 ``PUT`` 带 ``conversation_id``），
+    优先于这里的用户级配置；接口按「对话的归属」取用户：鉴权关闭时归属为空
+    （单用户部署），与 ``prepare_run`` 读取时用的 ``conversation.owner_id`` 是同一个键。
     """
     async with SessionLocal() as session:
         settings = await context_service.read_settings(session, owner_id_for(user))
@@ -214,19 +220,27 @@ async def set_context_settings(
     payload: ContextSettingsBody,
     user: Annotated[User, Depends(current_user)] = None,
 ) -> dict:
-    """保存上下文窗口配置：非法输入返回 422 且**不落盘**。"""
-    try:
-        settings = context_service.validate_settings(
-            payload.limit_tokens, payload.threshold_ratio, payload.limit_mode
-        )
-    except context_service.ContextSettingsError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
+    """保存上下文窗口配置：非法输入返回 422 且**不落盘**。
+
+    带 ``conversation_id`` 时写对话级覆盖（``reset=True`` 则清除覆盖、恢复跟随全局）；
+    不带时写用户级配置。
+    """
     async with SessionLocal() as session:
         if payload.conversation_id:
             conversation = await session.get(Conversation, payload.conversation_id)
             if conversation is None:
                 raise HTTPException(status_code=404, detail="对话不存在")
             require_owned_strict(conversation, user)
+            if payload.reset:
+                context_service.clear_override(conversation)
+                await session.commit()
+                return {"reset": True}
+            try:
+                settings = context_service.validate_settings(
+                    payload.limit_tokens, payload.threshold_ratio, payload.limit_mode
+                )
+            except context_service.ContextSettingsError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
             profile = await session.get(AgentProfile, conversation.agent_profile_id)
             active_run = registry.active_for(conversation.id)
             used, _ = await context_service.conversation_usage(
@@ -244,6 +258,15 @@ async def set_context_settings(
                     status_code=422,
                     detail=f"上限不能低于当前上下文已用量（约 {used} tokens）",
                 )
+            context_service.write_override(conversation, settings)
+            await session.commit()
+            return _context_settings_view(settings)
+        try:
+            settings = context_service.validate_settings(
+                payload.limit_tokens, payload.threshold_ratio, payload.limit_mode
+            )
+        except context_service.ContextSettingsError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
         saved = await context_service.write_settings(session, owner_id_for(user), settings)
         return _context_settings_view(saved)
 

@@ -16,7 +16,7 @@ import { api, ApiError } from '../lib/api'
 import { desktopUpdates } from '../lib/desktop'
 import { useAuth } from '../components/AuthGate'
 import { THEME_OPTIONS, useThemeMode } from '../lib/theme'
-import type { Overview } from '../lib/types'
+import type { Overview, UpdateStatus, VersionRecord } from '../lib/types'
 
 /**
  * 设置页的标签页：**按设置类型分组**，一页只放一类设置。
@@ -105,6 +105,50 @@ export function SettingsPage() {
   }, [tab])
 
   const versionHistory = overview?.version_history ?? []
+  /** 版本展开状态：所有版本（含当前版本）默认只显示标题，点击展开/收起详细更新内容 */
+  const [expandedVersions, setExpandedVersions] = useState<Set<string>>(new Set())
+  /**
+   * 检测更新发现的远端最新 Release：整理成一条版本记录合进时间线，
+   * 让「检测到新版」的同时也能看到新版都更新了什么（装完重启后自然走 VERSION_HISTORY）。
+   */
+  const [remoteRelease, setRemoteRelease] = useState<VersionRecord | null>(null)
+
+  /** 把 GitHub Release 检测结果整理成版本记录：剔除 sha256 等元数据行，正文行当更新要点。 */
+  const releaseToRecord = (latest: NonNullable<UpdateStatus['latest']>): VersionRecord => {
+    const highlights = latest.notes
+      .split('\n')
+      .map((line) => line.trim().replace(/^[-*]\s*/, '').replace(/^#+\s*/, ''))
+      .filter((line) => {
+        if (!line) return false
+        if (/^sha256\s*[:：]/i.test(line)) return false // 校验值是更新器的元数据，不是更新内容
+        if (/^Coda\s+[vV]?[\d.]+$/.test(line)) return false // 标题行（release.sh 固定第一行）
+        if (/版本说明见仓库/.test(line)) return false // 指引行
+        return true
+      })
+    return {
+      version: latest.version,
+      date: latest.published_at.slice(0, 10),
+      title: latest.title,
+      highlights: highlights.length > 0 ? highlights : ['（Release 正文没有更新说明）'],
+    }
+  }
+
+  /** 时间线里的记录 = 检测到的新版（若有且不在历史里）+ 已发布的历史版本。 */
+  const timelineRecords = [
+    ...(remoteRelease && !versionHistory.some((r) => r.version === remoteRelease.version)
+      ? [remoteRelease]
+      : []),
+    ...versionHistory.slice(1),
+  ]
+
+  /** 展开/收起一个版本的详细更新内容（版本号作 key，当前版本与历史版本通用）。 */
+  const toggleVersion = (version: string) =>
+    setExpandedVersions((prev) => {
+      const next = new Set(prev)
+      if (next.has(version)) next.delete(version)
+      else next.add(version)
+      return next
+    })
 
   return (
     <>
@@ -220,7 +264,10 @@ export function SettingsPage() {
             {/* 桌面端的更新是本地壳操作（下载完整安装包），不要求管理员；
                 网页 / Docker 的一键更新是平台级动作，仍只给管理员。 */}
             {(isAdmin || desktopUpdates()) && (
-              <UpdatePanel currentVersion={overview?.version ?? '…'} />
+              <UpdatePanel
+                currentVersion={overview?.version ?? '…'}
+                onLatestRelease={(latest) => setRemoteRelease(releaseToRecord(latest))}
+              />
             )}
 
             {/* 系统信息：只读概况（版本 / 适配器 / 数据目录 / 工作目录根）。
@@ -251,41 +298,68 @@ export function SettingsPage() {
               <section className="stack">
                 <h2 className="card-section-title">版本记录</h2>
                 {/* 最新一版做成 hero：当前运行的就是它，值得占最大的位置。
-                    下面的历史版本走轻量时间线 —— 看一眼走过哪些里程碑就够了。 */}
+                    下面的历史版本走轻量时间线 —— 默认都只显示标题行，点击展开详细更新内容；
+                    检测到的新版会合在时间线最上面（带「新版本」标记）。 */}
                 <article className="version-hero">
-                  <div className="version-hero-head">
+                  <button
+                    type="button"
+                    className="version-hero-head version-toggle"
+                    onClick={() => toggleVersion(versionHistory[0].version)}
+                    title={
+                      expandedVersions.has(versionHistory[0].version) ? '收起详情' : '展开详情'
+                    }
+                  >
                     <div className="version-hero-version">
                       <span className="version-hero-badge">当前版本</span>
                       <span className="version-hero-number">{versionHistory[0].version}</span>
                     </div>
                     <span className="version-hero-date">{versionHistory[0].date}</span>
-                  </div>
+                    <span className="version-caret">
+                      {expandedVersions.has(versionHistory[0].version) ? '▾' : '▸'}
+                    </span>
+                  </button>
                   <h3 className="version-hero-title">{versionHistory[0].title}</h3>
-                  <ul className="version-hero-highlights">
-                    {versionHistory[0].highlights.map((item) => (
-                      <li key={item}>{item}</li>
-                    ))}
-                  </ul>
+                  {expandedVersions.has(versionHistory[0].version) && (
+                    <ul className="version-hero-highlights">
+                      {versionHistory[0].highlights.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  )}
                 </article>
-                {versionHistory.length > 1 && (
+                {timelineRecords.length > 0 && (
                   <div className="version-timeline">
-                    {versionHistory.slice(1).map((release) => (
-                      <article className="version-item" key={release.version}>
-                        <span className="version-marker" />
-                        <div className="version-content">
-                          <div className="version-head">
-                            <span className="version-tag">{release.version}</span>
-                            <span className="version-title">{release.title}</span>
-                            <span className="dim small version-date">{release.date}</span>
+                    {timelineRecords.map((release) => {
+                      const expanded = expandedVersions.has(release.version)
+                      const isNew =
+                        remoteRelease !== null && release.version === remoteRelease.version
+                      return (
+                        <article className="version-item" key={release.version}>
+                          <span className="version-marker" />
+                          <div className="version-content">
+                            <button
+                              type="button"
+                              className="version-head version-toggle"
+                              onClick={() => toggleVersion(release.version)}
+                              title={expanded ? '收起详情' : '展开详情'}
+                            >
+                              <span className="version-tag">{release.version}</span>
+                              {isNew && <span className="pill brand">新版本</span>}
+                              <span className="version-title">{release.title}</span>
+                              <span className="dim small version-date">{release.date}</span>
+                              <span className="version-caret">{expanded ? '▾' : '▸'}</span>
+                            </button>
+                            {expanded && (
+                              <ul className="version-highlights">
+                                {release.highlights.map((item) => (
+                                  <li key={item}>{item}</li>
+                                ))}
+                              </ul>
+                            )}
                           </div>
-                          <ul className="version-highlights">
-                            {release.highlights.map((item) => (
-                              <li key={item}>{item}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      </article>
-                    ))}
+                        </article>
+                      )
+                    })}
                   </div>
                 )}
               </section>

@@ -28,6 +28,8 @@ interface Props {
   /** 保存成功的一次性提示 */
   notice?: string | null
   onSave: (limitTokens: number, thresholdRatio: number, limitMode?: 'auto' | 'manual') => Promise<boolean>
+  /** 清除这条对话的独立配置，恢复跟随全局默认（只在对话级覆盖存在时展示） */
+  onReset?: () => Promise<boolean>
   disabled?: boolean
 }
 
@@ -49,6 +51,7 @@ export function ContextMeter({
   saveError = null,
   notice = null,
   onSave,
+  onReset,
   disabled = false,
 }: Props) {
   const [open, setOpen] = useState(false)
@@ -305,6 +308,17 @@ export function ContextMeter({
                 <button type="submit" className="ctx-save" disabled={saving}>
                   {saving ? '保存中…' : '保存'}
                 </button>
+                {usage.scope === 'conversation' && onReset && (
+                  <button
+                    type="button"
+                    className="ctx-save"
+                    disabled={saving}
+                    onClick={() => void onReset()}
+                    title="清除这条对话单独的上下文配置，恢复跟随全局默认"
+                  >
+                    恢复跟随全局
+                  </button>
+                )}
               </form>
 
               {mode === 'auto' && (

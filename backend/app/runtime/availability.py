@@ -255,10 +255,18 @@ async def scheduler() -> None:
     由 ``main.lifespan`` 启动、随服务关闭被取消，因此进程里只有这一个自循环任务，
     没有「每个请求建一个任务」的孤儿任务问题。
     """
+    # 局部导入：provisioning 依赖本模块，顶层导入会形成循环；运行到这里时两者都已加载完。
+    from . import provisioning
+
     try:
         await refresh(only_stale=True)
     except Exception:  # noqa: BLE001 - 后台任务绝不能因为一次失败就消失
         logger.warning("启动补齐运行时状态失败，改为等待下一次检测", exc_info=True)
+    # 远端版本缓存的启动补齐：只把缺行 / 过期的登记进队列，等下面循环里串行补测。
+    try:
+        await provisioning.enqueue_stale_latest()
+    except Exception:  # noqa: BLE001
+        logger.warning("登记远端版本补测失败，改为等待下一次检测", exc_info=True)
 
     next_daily = time.monotonic() + seconds_until_daily()
     while True:
@@ -266,9 +274,20 @@ async def scheduler() -> None:
         pending = take_pending()
         if pending:
             await _refresh_quietly(pending)
+        # 远端版本的补测：查询命令（npm view 之类）很慢，串行逐个跑，别并发打爆 registry。
+        latest_pending = provisioning.take_pending_latest()
+        if latest_pending:
+            try:
+                await provisioning.refresh_latest(latest_pending)
+            except Exception:  # noqa: BLE001
+                logger.warning("后台补测远端版本失败，稍后会自动重试", exc_info=True)
         if time.monotonic() >= next_daily:
             next_daily = time.monotonic() + seconds_until_daily()
             await _refresh_quietly(None)
+            try:
+                await provisioning.refresh_latest()
+            except Exception:  # noqa: BLE001
+                logger.warning("后台全量补测远端版本失败，稍后会自动重试", exc_info=True)
 
 
 async def _refresh_quietly(type_ids: Iterable[str] | None) -> None:

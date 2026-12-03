@@ -72,7 +72,7 @@ export function KernelDetailPage() {
     }
   }, [])
 
-  /** 查询远端最新版本（只有管理员能查，接口本身也要求管理员）。 */
+  /** 查询远端最新版本（「检查更新」按钮：强刷一次并回写后端缓存；只有管理员能查）。 */
   const checkLatest = useCallback(async (id: string) => {
     setChecking(true)
     try {
@@ -99,6 +99,8 @@ export function KernelDetailPage() {
       }
       setNotFound(false)
       setRuntime(found)
+      // 远端最新版本直接用列表接口带回的缓存结果；想立刻确认点「检查更新」强刷。
+      setLatest(found.latest ?? undefined)
       setError(null)
       // 账号型内核：顺手探一次登录态（本地配置读取，不慢）。
       if (
@@ -107,15 +109,12 @@ export function KernelDetailPage() {
       ) {
         void loadAuth(found.id)
       }
-      if (isAdmin && found.provisioning.commands?.latest?.length) {
-        void checkLatest(found.id)
-      }
     } catch (e) {
       setError(describe(e))
     } finally {
       setLoading(false)
     }
-  }, [runtimeId, isAdmin, loadAuth, checkLatest])
+  }, [runtimeId, loadAuth])
 
   /** 重连到一个进行中 / 刚完成的任务输出流（刷新页面后恢复日志）。 */
   const attachJob = useCallback(async (info: ProvisionJobInfo) => {

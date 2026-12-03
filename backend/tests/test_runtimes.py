@@ -9,6 +9,7 @@ import asyncio
 import os
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterable
@@ -20,9 +21,9 @@ import pytest_asyncio
 from app.agents import AgentContext, AgentDefinition, AgentRun, Runtime, all_agents, get_agent
 from app.agents.base import RuntimeProvisioner
 from app.agents.builtin.util import npm_cli, npm_install_argv, npm_prepare_argv
-from app.db import engine, init_db
+from app.db import SessionLocal, engine, init_db
 from app.main import app
-from app.models import SQLModel
+from app.models import RuntimeStatus, SQLModel
 from app.runtime import custom_kernels, provisioning
 from db_reset import reset_database
 
@@ -469,6 +470,100 @@ async def test_latest_version_reports_failure_as_data():
 async def test_latest_version_unsupported_without_command():
     result = await provisioning.latest_version(_NoCommandRuntime())
     assert result["supported"] is False and result["latest"] is None
+
+
+# --- 远端版本缓存（「检查更新」结果的编目 + 定时刷新）------------------------
+
+
+@pytest.mark.asyncio
+async def test_latest_cache_roundtrip(client: httpx.AsyncClient):
+    """强刷结果写进缓存表；读缓存拿到同值，且不再排队补测。"""
+    definition = _FakeRuntime()
+    result = await provisioning.refresh_latest_definition(definition)
+    assert result["supported"] is True
+    assert result["latest"] == "9.9.9"
+    cached = await provisioning.latest_statuses([definition])
+    assert cached[definition.id]["latest"] == "9.9.9"
+    assert definition.id not in provisioning.take_pending_latest()
+
+
+@pytest.mark.asyncio
+async def test_latest_cache_missing_row_enqueues_background_probe(client: httpx.AsyncClient):
+    """没有缓存行时读路径立刻返回兜底，并把内核登记进后台补测队列（不起子进程）。"""
+    definition = _FakeRuntime()
+    cached = await provisioning.latest_statuses([definition])
+    assert cached[definition.id] == {
+        "supported": True,
+        "latest": None,
+        "command": None,
+        "error": None,
+    }
+    assert definition.id in provisioning.take_pending_latest()
+
+
+@pytest.mark.asyncio
+async def test_latest_cache_stale_row_enqueues_background_probe(client: httpx.AsyncClient):
+    """缓存过期（超过 LATEST_CHECK_INTERVAL）同样登记后台补测，请求路径不重查。"""
+    definition = _FakeRuntime()
+    await provisioning.refresh_latest_definition(definition)
+    async with SessionLocal() as session:
+        row = await session.get(RuntimeStatus, definition.id)
+        assert row is not None
+        row.latest_checked_at = datetime.now(timezone.utc) - provisioning.LATEST_CHECK_INTERVAL * 2
+        session.add(row)
+        await session.commit()
+    await provisioning.latest_statuses([definition])
+    assert definition.id in provisioning.take_pending_latest()
+
+
+@pytest.mark.asyncio
+async def test_enqueue_stale_latest_scans_cache_table(client: httpx.AsyncClient):
+    """启动补齐路径真的读了缓存表：缺行 / 过期登记补测，新鲜的行不排队。"""
+    definition = _FakeRuntime()
+    # 没有任何缓存行 → 登记补测。
+    count = await provisioning._enqueue_stale_of([definition.id])
+    assert count == 1 and definition.id in provisioning.take_pending_latest()
+    # 缓存新鲜 → 不排队。
+    await provisioning.refresh_latest_definition(definition)
+    count = await provisioning._enqueue_stale_of([definition.id])
+    assert count == 0 and provisioning.take_pending_latest() == []
+    # 缓存过期 → 再次登记。
+    async with SessionLocal() as session:
+        row = await session.get(RuntimeStatus, definition.id)
+        assert row is not None
+        row.latest_checked_at = datetime.now(timezone.utc) - provisioning.LATEST_CHECK_INTERVAL * 2
+        session.add(row)
+        await session.commit()
+    count = await provisioning._enqueue_stale_of([definition.id])
+    assert count == 1 and definition.id in provisioning.take_pending_latest()
+
+
+@pytest.mark.asyncio
+async def test_enqueue_stale_latest_registry_path_does_not_crash(client: httpx.AsyncClient):
+    """整条启动补齐入口（走 all_agents + 异步会话）可正常执行，不抛会话误用异常。"""
+    count = await provisioning.enqueue_stale_latest()
+    assert count >= 0
+
+
+@pytest.mark.asyncio
+async def test_latest_cache_failure_keeps_old_value(client: httpx.AsyncClient):
+    """查询失败只推后时间戳，缓存里的旧版本不被一次抖动冲掉。"""
+    definition = _FakeRuntime()
+    await provisioning.refresh_latest_definition(definition)
+    definition.provisioner = RuntimeProvisioner(manager="test", latest_argv=["sh", "-c", "exit 7"])
+    result = await provisioning.refresh_latest_definition(definition)
+    assert result["latest"] is None
+    cached = await provisioning.latest_statuses([definition])
+    assert cached[definition.id]["latest"] == "9.9.9"
+
+
+@pytest.mark.asyncio
+async def test_list_runtimes_includes_cached_latest(client: httpx.AsyncClient):
+    """列表接口随行返回远端版本缓存；支持查询但还没查过时 latest 为空（前端按已是最新兜底）。"""
+    payload = (await client.get("/api/runtimes")).json()
+    claude = next(item for item in payload["items"] if item["id"] == "claude-code")
+    assert claude["latest"]["supported"] is True
+    assert claude["latest"]["latest"] is None
 
 
 # --- 取消与超时（铁律 10）----------------------------------------------------

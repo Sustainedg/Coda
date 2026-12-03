@@ -389,7 +389,11 @@ async def _migrate_notes_projects(new_root: Path) -> None:
     * ``entity.file_path`` 存的是相对路径，笔记搬家后**索引无需重建**——
       只有 ``config.json`` 与 ``memory.db`` 的 ``project.path`` 是绝对路径，
       由 ``bm project move`` 统一改掉；
-    * 任一步失败就**回滚全部已搬的项目**（文件与记录都放回去），维持
+    * **接管分支**：目标位置已有一份目录（典型场景是重装系统后把备份的旧笔记
+      还原到新根目录）时，不搬文件、只把记录指过去——旧笔记的索引照旧可用。
+      交叉预检仍会先挡住「目标位置其实是另一个项目旧路径」的情况，所以接管
+      不会误指；原位置若还有旧文件会留在原地（视图里按不在根目录内标注）；
+    * 任一步失败就**回滚全部已处理的项目**（搬过的文件与记录都放回去），维持
       「要么全搬好、要么等于没搬」——半途状态会让 MCP 指向不存在的目录。
 
     会先收掉常驻 HTTP MCP：它的文件监视器盯着旧目录，搬家会被当成
@@ -426,38 +430,53 @@ async def _migrate_notes_projects(new_root: Path) -> None:
     await memory_http.shutdown()
     logger.info("知识库项目迁移开始：%d 个项目 → %s（bm=%s）", len(plans), new_root, bm)
 
-    completed: list[tuple[str, Path, Path]] = []
+    completed: list[tuple[str, Path, Path, bool]] = []  # moved = 文件是否真的搬过
     pending: tuple[str, Path, Path] | None = None  # 文件已搬、记录还没改的当前项目
     try:
         for name, old_path, new_path in plans:
-            if old_path.is_dir():
-                if new_path.exists():
-                    raise MemorySettingsError(
-                        f"项目「{name}」的目标位置已存在：{new_path}；请先处理后再迁移"
-                    )
+            moved = False
+            if old_path.is_dir() and not new_path.exists():
                 new_path.parent.mkdir(parents=True, exist_ok=True)
                 await asyncio.to_thread(shutil.move, str(old_path), str(new_path))
                 pending = (name, old_path, new_path)
+                moved = True
+            elif new_path.exists():
+                # 接管分支：目标位置已有一份目录（还原的旧备份），不搬文件，
+                # 只把记录指过去。被同名文件占用仍然拒绝——那不是笔记目录。
+                if not new_path.is_dir():
+                    raise MemorySettingsError(
+                        f"项目「{name}」的目标位置被同名文件占用：{new_path}；"
+                        "请先处理后再迁移"
+                    )
+                if old_path.is_dir() and any(old_path.iterdir()):
+                    logger.warning(
+                        "知识库项目「%s」接管已有目录 %s；原位置 %s 的旧文件保留未动",
+                        name,
+                        new_path,
+                        old_path,
+                    )
             # config 记录了路径但目录不存在（被手动删过）：只改记录，bm 会自建目录。
             await _run(["project", "move", name, str(new_path)], timeout=120)
             pending = None
-            completed.append((name, old_path, new_path))
-            # bm 的 sync 机制发现旧路径消失时会顺手重建一个空壳目录；里面没有
-            # 任何文件，但留着会让人误以为「没搬干净」。确认是空目录后清掉。
-            if old_path.is_dir() and not any(old_path.iterdir()):
-                with contextlib.suppress(OSError):
-                    old_path.rmdir()
-            logger.info("知识库项目已迁移：%s %s → %s", name, old_path, new_path)
+            completed.append((name, old_path, new_path, moved))
+            if moved:
+                # bm 的 sync 机制发现旧路径消失时会顺手重建一个空壳目录；里面没有
+                # 任何文件，但留着会让人误以为「没搬干净」。确认是空目录后清掉。
+                if old_path.is_dir() and not any(old_path.iterdir()):
+                    with contextlib.suppress(OSError):
+                        old_path.rmdir()
+                logger.info("知识库项目已迁移：%s %s → %s", name, old_path, new_path)
     except (MemorySettingsError, OSError) as exc:
         # 回滚范围 = 已完成的项目 + 文件已搬走但记录没改成的当前项目：
         # 后者的文件必须先搬回去，否则它悬在新位置、config 却指着旧路径。
-        to_undo = list(completed)
+        # 接管的项目没动过文件，只把记录改回旧路径即可。
+        to_undo: list[tuple[str, Path, Path, bool]] = list(completed)
         if pending is not None:
-            to_undo.append(pending)
+            to_undo.append((*pending, True))
         logger.warning("知识库项目迁移失败，开始回滚（%d 个项目）：%s", len(to_undo), exc)
-        for name, old_path, new_path in reversed(to_undo):
+        for name, old_path, new_path, moved in reversed(to_undo):
             with contextlib.suppress(OSError, MemorySettingsError):
-                if new_path.is_dir():
+                if moved and new_path.is_dir():
                     await asyncio.to_thread(shutil.move, str(new_path), str(old_path))
                 await _run(["project", "move", name, str(old_path)], timeout=120)
         if isinstance(exc, MemorySettingsError):
@@ -561,8 +580,31 @@ def _state_migration_safety_check(target: Path) -> None:
             )
 
 
+def _state_target_is_existing_home(target: Path) -> bool:
+    """目标目录是否已经是一份完整的旧知识库本体。
+
+    判据：``config.json`` 存在且能解析成 JSON 对象（它是 MCP 解析项目的权威
+    来源）。满足时走「接管」而不是迁移：旧库内容比当前库全（重装系统后还原
+    的备份），搬当前空库过去反而会盖掉它——直接把本体目录指过去，bm 打开的
+    就是旧 config.json / memory.db，笔记按里面的绝对路径立即可读。
+    """
+    config = target / "config.json"
+    if not config.is_file():
+        return False
+    try:
+        data = json.loads(config.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict)
+
+
 async def set_state_root(value: str | None) -> dict:
-    """保存 / 清除本体目录；保存时迁移存量文件。空值 = 恢复默认。"""
+    """保存 / 清除本体目录；保存时迁移存量文件。空值 = 恢复默认。
+
+    目标目录里如果已经是一份完整的旧知识库本体（有可解析的 ``config.json``），
+    走**接管**：不迁移文件、直接指过去，bm 立即读旧库（典型场景：重装系统
+    后把备份还原到某个目录）。看起来只是杂物的目录仍然拒绝，避免覆盖未知数据。
+    """
     text = (value or "").strip()
     stored: str | None = None
     if text:
@@ -571,19 +613,34 @@ async def set_state_root(value: str | None) -> dict:
     old_dir_resolved = old_dir.resolve()
     new_dir = Path(stored).expanduser().resolve() if stored else default_state_root()
     if stored and new_dir != old_dir_resolved:
-        _state_migration_safety_check(new_dir)
-        await _migrate_state_files(old_dir_resolved, new_dir)
-        # 搬完立刻把设置写进库里：之后所有 bm_config_dir() 调用都指向新位置。
-        await _store_setting(STATE_ROOT_SETTING, stored)
-        # 常驻 HTTP MCP 的日志也写在旧目录下；进程环境已经指向旧值，收掉重启。
-        from . import memory_http
+        if _state_target_is_existing_home(new_dir):
+            # 接管分支：目标就是一份旧知识库本体，指过去即可，当前库原样保留。
+            await _store_setting(STATE_ROOT_SETTING, stored)
+            # 常驻 HTTP MCP 的进程环境还指向旧目录，收掉重启。
+            from . import memory_http
 
-        await memory_http.shutdown()
-        logger.info(
-            "知识库本体目录已迁移：%s → %s（数据库 / 索引 / 模型缓存随行）",
-            old_dir_resolved,
-            new_dir,
-        )
+            await memory_http.shutdown()
+            if not (new_dir / "memory.db").exists():
+                logger.info("接管的知识库本体没有 memory.db，bm 会按笔记重建索引")
+            logger.info(
+                "知识库本体目录已接管旧库：%s（原库保留在 %s）",
+                new_dir,
+                old_dir_resolved,
+            )
+        else:
+            _state_migration_safety_check(new_dir)
+            await _migrate_state_files(old_dir_resolved, new_dir)
+            # 搬完立刻把设置写进库里：之后所有 bm_config_dir() 调用都指向新位置。
+            await _store_setting(STATE_ROOT_SETTING, stored)
+            # 常驻 HTTP MCP 的日志也写在旧目录下；进程环境已经指向旧值，收掉重启。
+            from . import memory_http
+
+            await memory_http.shutdown()
+            logger.info(
+                "知识库本体目录已迁移：%s → %s（数据库 / 索引 / 模型缓存随行）",
+                old_dir_resolved,
+                new_dir,
+            )
     elif not stored:
         # 恢复默认：只清设置，不搬文件（默认位置若已有旧本体，保持原位）。
         await _store_setting(STATE_ROOT_SETTING, None)

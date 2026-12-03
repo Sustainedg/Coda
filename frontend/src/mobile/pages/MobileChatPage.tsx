@@ -1179,6 +1179,7 @@ export function MobileChatPage() {
               saveError={contextMeter.saveError}
               notice={contextMeter.notice}
               onSave={contextMeter.save}
+              onReset={contextMeter.resetOverride}
             />
           ) : null
         }

@@ -11,13 +11,10 @@ import { ACTION_LABELS } from '../lib/provision'
 import { HIDDEN_RUNTIME_IDS } from '../lib/runtimeUi'
 import { parseVersion, updateTargetOf } from '../lib/runtimeVersion'
 import type {
-  ActiveCollabRun,
   AgentRuntime,
-  Overview,
   ProvisionJobInfo,
   RuntimeAction,
   RuntimeAuth,
-  RuntimeLatest,
 } from '../lib/types'
 
 /**
@@ -35,17 +32,12 @@ export function KernelManager() {
   const { isAdmin } = useAuth()
   const navigate = useNavigate()
   const [runtimes, setRuntimes] = useState<AgentRuntime[]>([])
-  const [latest, setLatest] = useState<Record<string, RuntimeLatest>>({})
-  const [checking, setChecking] = useState<Record<string, boolean>>({})
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [provisionJobs, setProvisionJobs] = useState<Record<string, ProvisionJobInfo>>({})
   /** 账号型内核的登录状态（按内核 id 缓存；列表里顺手探测一次，卡片直接显示） */
   const [auth, setAuth] = useState<Record<string, RuntimeAuth | null>>({})
   const [authLoading, setAuthLoading] = useState<Record<string, boolean>>({})
-  /** 「正在运行」：对话域的运行表（overview.active_runs）+ 协作域的运行表（另一张表）一起列出 */
-  const [activeRuns, setActiveRuns] = useState<Overview['active_runs']>([])
-  const [collabRuns, setCollabRuns] = useState<ActiveCollabRun[]>([])
   /** 「添加内核」弹层：目前只开放 OpenAI 兼容（直连 OpenAI 兼容网关）。 */
   const [adding, setAdding] = useState(false)
   /**
@@ -55,19 +47,6 @@ export function KernelManager() {
   const visibleAtRef = useRef(performance.now())
   /** 是否已经记过一次图标耗时（手动刷新不再重复记）。 */
   const measuredRef = useRef(false)
-
-  const checkLatest = async (runtime: AgentRuntime) => {
-    if (!runtime.provisioning.commands?.latest?.length) return
-    setChecking((prev) => ({ ...prev, [runtime.id]: true }))
-    try {
-      const result = await api.checkRuntimeLatest(runtime.id)
-      setLatest((prev) => ({ ...prev, [runtime.id]: result }))
-    } catch (e) {
-      setLatest((prev) => ({ ...prev, [runtime.id]: { supported: false, latest: null, error: describe(e) } }))
-    } finally {
-      setChecking((prev) => ({ ...prev, [runtime.id]: false }))
-    }
-  }
 
   /** 读取账号型内核的登录状态（列表首屏调用）。 */
   const loadAuth = async (runtime: AgentRuntime) => {
@@ -108,8 +87,8 @@ export function KernelManager() {
           void loadAuth(item)
         }
       }
-      // 「检查更新」是每个内核一次远端查询（npm view 之类），不能挡住首屏：
-      // 卡片先出来，查到结果再逐个补上。该接口仅管理员可用，成员不要自动触发。
+      // 远端最新版本不再前端逐个查询：结果由后端缓存 + 后台补测，直接随列表返回
+      // （runtime.latest）。想立刻确认走详情页的「检查更新」按钮（强刷并回写缓存）。
       setLoading(false)
       // 图标秒显的度量：页面可见 → 全部图标显示完成（含内核列表接口的耗时）。
       // 只记首次进入这一笔：手动「刷新」不是「进入页面」，混进来会污染统计。
@@ -120,9 +99,6 @@ export function KernelManager() {
           visibleAtRef.current,
           apiMs,
         )
-      }
-      if (isAdmin) {
-        await Promise.all(items.map((item) => checkLatest(item)))
       }
       // 任务日志可能带登录二维码等短期凭据，接口只对管理员开放：成员不要自动调用。
       if (isAdmin) {
@@ -144,72 +120,9 @@ export function KernelManager() {
     void reload()
   }, [])
 
-  /** 「正在运行」每 8 秒刷新：状态与时长自己在走，开着这页就能盯着任务跑完。 */
-  useEffect(() => {
-    const loadRuns = async () => {
-      try {
-        const [info, collab] = await Promise.all([api.overview(), api.listActiveCollabRuns()])
-        setActiveRuns(info.active_runs)
-        setCollabRuns(collab)
-      } catch {
-        /* 运行表拉不到不影响内核列表：下一轮再试 */
-      }
-    }
-    void loadRuns()
-    const timer = setInterval(() => void loadRuns(), 8000)
-    return () => clearInterval(timer)
-  }, [])
-
   return (
     <div className="stack">
       {error && <div className="banner err">{error}</div>}
-
-      {/* 正在运行：跑着的智能体一眼可见（对话域 + 协作域两张运行表合在一起）；
-          有活儿在干时才显示这一段，空闲时整个板块不出现。 */}
-      {activeRuns.length + collabRuns.length > 0 && (
-        <section className="stack">
-          <h2 className="card-section-title">正在运行</h2>
-          <div className="grid">
-            {activeRuns.map((run) => (
-              <div className="card" key={run.id}>
-                <div className="card-head">
-                  <div>
-                    <div className="card-title">{run.agent_name}</div>
-                    <div className="card-sub mono-sm">{run.id}</div>
-                  </div>
-                  <span className="pill ok" style={{ marginLeft: 'auto' }}>
-                    <span className="dot" />
-                    {run.status} · {run.elapsed_seconds}s
-                  </span>
-                </div>
-              </div>
-            ))}
-            {collabRuns.map((run) => (
-              <button
-                type="button"
-                className="card card-clickable"
-                key={`${run.kind}-${run.run_id}-${run.agent_name}`}
-                onClick={() => navigate(`/collab/runs/${run.run_id}`)}
-                title="打开这条协作运行"
-              >
-                <div className="card-head">
-                  <div style={{ minWidth: 0 }}>
-                    <div className="card-title">{run.agent_name}</div>
-                    <div className="card-sub">
-                      {run.kind === 'chat' ? '入口智能体的对话回复' : '协作工单步骤'}
-                      {run.title ? ` · ${run.title}` : ''}
-                    </div>
-                  </div>
-                  <span className="pill brand" style={{ marginLeft: 'auto' }}>
-                    <span className="dot" />
-                    协作 · {run.elapsed_seconds}s
-                  </span>
-                </div>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
 
       <div className="row" style={{ gap: 8 }}>
         <span className="dim small" style={{ flex: 1 }}>
@@ -242,8 +155,6 @@ export function KernelManager() {
           <KernelCard
             key={runtime.id}
             runtime={runtime}
-            latest={latest[runtime.id]}
-            checking={Boolean(checking[runtime.id])}
             auth={auth[runtime.id] ?? null}
             authLoading={Boolean(authLoading[runtime.id])}
             busy={provisionJobs[runtime.id]?.status === 'running'}
@@ -305,8 +216,6 @@ function AddKernelModal({
 /** 列表卡片：**一行摘要**，整张卡是一个按钮 —— 点它进详情页。 */
 function KernelCard({
   runtime,
-  latest,
-  checking,
   auth,
   authLoading,
   busy,
@@ -314,8 +223,6 @@ function KernelCard({
   onOpen,
 }: {
   runtime: AgentRuntime
-  latest?: RuntimeLatest
-  checking: boolean
   auth: RuntimeAuth | null
   authLoading: boolean
   busy: boolean
@@ -324,16 +231,14 @@ function KernelCard({
 }) {
   const provisioning = runtime.provisioning
   const current = parseVersion(provisioning.version)
-  // 查到比本机**更高**的远端版本才算「有更新」；没查到更新（还没查完 / 查询失败 /
-  // 远端不比本机新）就默认按「已是最新」显示 —— 远端查询是 npm view，很慢，不能空等。
+  // 查到比本机**更高**的远端版本才算「有更新」；缓存里没查到更新（还没查过 /
+  // 上次查询失败 / 远端不比本机新）就默认按「已是最新」显示 —— 界面绝不空等远端查询。
   // 连「查询最新版本」命令都没有的内核不参与这个默认（无从判断，别给假结论）。
   const canCheckVersion = Boolean(provisioning.commands?.latest?.length)
-  const updateTarget = updateTargetOf(provisioning.version, latest)
-  const versionPillTitle = checking
-    ? '正在查询远端最新版本…'
-    : latest?.error
-      ? `远端版本查询失败（${latest.error}），暂按已是最新显示`
-      : undefined
+  const updateTarget = updateTargetOf(provisioning.version, runtime.latest)
+  const versionPillTitle = runtime.latest?.error
+    ? `远端版本查询失败（${runtime.latest.error}），暂按已是最新显示`
+    : undefined
   // 账号型内核：实现了登录态探测就在卡片上亮出「已登录 / 未登录」（与移动端一致）。
   const authSupported = Boolean(provisioning.commands?.login?.length) || Boolean(runtime.auth_supported)
   const loggedIn = auth?.logged_in === true

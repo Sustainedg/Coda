@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import type { AuthUser, MessagePart } from '../lib/types'
 import { copyText } from '../lib/clipboard'
 import { formatElapsedSeconds, formatMessageTime } from '../lib/datetime'
@@ -33,7 +33,13 @@ export interface RenderMessage {
   agent_profile_id?: string | null
 }
 
-export function MessageView({ message, avatar, avatarPreset, avatarFile, agentId, label, finalOnly = false, user }: {
+/**
+ * 用 React.memo 包一层：流式输出时每条事件都让页面重渲染，历史消息的
+ * props 引用不变（上游用 useMemo 固定），memo 能让它们直接跳过重渲染，
+ * 只重画真正在变化的 live 气泡 —— 否则一轮几十次工具调用的重放会把
+ * 整条对话的历史气泡全部重画一遍，界面明显变卡。
+ */
+export const MessageView = memo(function MessageView({ message, avatar, avatarPreset, avatarFile, agentId, label, finalOnly = false, user }: {
   message: RenderMessage
   /** 老的 emoji 头像字段（已下线，仅作兜底挑头像包的种子） */
   avatar?: string
@@ -255,7 +261,7 @@ export function MessageView({ message, avatar, avatarPreset, avatarFile, agentId
       </div>
     </div>
   )
-}
+})
 
 /**
  * 时间线上最后一段正文：后端落库时相邻同类文本合并、中间夹了思考 / 工具就分段

@@ -89,6 +89,9 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         # 「内核上报的真实上下文窗口」是后加的：平台上限设为「自动」时跟随它。
         # 老行留空 = 内核没报过，回退到用户配置 / 默认值。
         "context_kernel_window_tokens": "INTEGER",
+        # 「这条对话单独的上下文配置」是后加的：JSON 文本（与用户级配置同形状），
+        # 为空 = 跟随用户级配置（默认 auto 跟随内核窗口）。
+        "context_settings_json": "TEXT",
     },
     # 会话令牌版本：改口令 / 管理员重置口令时 +1，让旧令牌立即失效（无状态 JWT 的吊销机制）。
     # 头像文件名是后加的：老行留空，界面回退到「显示名首字母」的渐变圆。
@@ -141,6 +144,12 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         "telemetry_source": "VARCHAR(24)",
         "response_shape": "VARCHAR(24)",
         "upstream_request_id": "VARCHAR(120)",
+    },
+    # 「检查更新」的远端版本缓存是后加的：老行留空 = 还没查过，由后台补测填上。
+    # 请求路径只读缓存，绝不跑 ``npm view``（那会把内核管理页拖慢好几秒）。
+    "runtime_status": {
+        "latest_version": "VARCHAR(160)",
+        "latest_checked_at": "DATETIME",
     },
 }
 
@@ -567,6 +576,10 @@ class Conversation(SQLModel, table=True):
     context_kernel_window_tokens: int | None = Field(
         default=None, sa_column=Column(Integer)
     )
+    #: 这条对话**单独的上下文配置**（JSON，与用户级配置同形状）：上限 / 阈值 / 模式。
+    #: 为空 = 跟随用户级配置（`context_settings:<owner_id>`）；在某条对话里手动设过
+    #: 上限只影响这条对话，其它对话照旧跟随全局（见 ``runtime.context``）。
+    context_settings_json: str | None = Field(default=None, sa_column=Column(Text))
     #: 所属用户 id；老库由 bootstrap 回填给首任管理员。
     owner_id: str | None = Field(default=None, sa_column=Column(String(64), index=True))
 
@@ -869,6 +882,11 @@ class RuntimeStatus(SQLModel, table=True):
     detail: str | None = Field(default=None, sa_column=Column(Text))
     #: 本次检测的时间（UTC）。超过 ``runtime.availability.CHECK_INTERVAL`` 即视为过期。
     checked_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
+    #: 「检查更新」的远端版本缓存：``npm view`` 这类查询很慢，结果由框架定时补测后
+    #: 写在这里，接口只读缓存。``None`` = 还没查过或上次查询失败。
+    latest_version: str | None = Field(default=None, sa_column=Column(String(160)))
+    #: 最近一次远端版本查询的时间（UTC）。超过有效期由后台补测，请求路径绝不等它。
+    latest_checked_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
 
 
 class PlatformSetting(SQLModel, table=True):

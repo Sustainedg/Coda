@@ -132,8 +132,10 @@ function describe(error: unknown, fallback: string): string {
  * - `active` 为真（正在出一轮回复）时每 2.5 秒轻量刷新一次：压缩状态与已用量
  *   能跟着运行走，但不会为了每个 token 发一次请求，也不阻塞输入。
  *
- * 「上限 / 阈值」是用户级配置，一条对话内不会变：进入对话时取一次，轮询只取用量
- * （保存后再一起刷新）。这样运行中的轮询只发一个请求，不会每 2.5 秒重复拉配置。
+ * 「上限 / 阈值」配置有两层：对话级覆盖（带 conversation_id 保存，只影响这条对话）
+ * 与用户级默认（不带的保存、`GET /api/system/context`）；面板里改的就是对话级。
+ * 进入对话时取一次，轮询只取用量（保存后再一起刷新）。
+ * 这样运行中的轮询只发一个请求，不会每 2.5 秒重复拉配置。
  */
 export function useContextMeter(
   conversationId: string | null,
@@ -247,9 +249,45 @@ export function useContextMeter(
     [conversationId],
   )
 
+  /** 清除这条对话的独立配置：恢复跟随用户级配置（成功立即重新取一次）。 */
+  const resetOverride = useCallback(async (): Promise<boolean> => {
+    if (!conversationId) return false
+    setState((prev) => ({ ...prev, saving: true, saveError: null, notice: null }))
+    try {
+      await api.setContextSettings({
+        limit_tokens: 0,
+        threshold_ratio: 0,
+        conversation_id: conversationId,
+        reset: true,
+      })
+      const [usage, settings] = await Promise.all([
+        api.getConversationContext(conversationId),
+        api.getContextSettings(),
+      ])
+      settingsFor.current = conversationId
+      setState((prev) => ({
+        ...prev,
+        usage,
+        settings,
+        saving: false,
+        error: null,
+        saveError: null,
+        notice: '已恢复跟随全局默认',
+      }))
+      return true
+    } catch (error) {
+      setState((prev) => ({
+        ...prev,
+        saving: false,
+        saveError: describe(error, '恢复失败，请重试'),
+      }))
+      return false
+    }
+  }, [conversationId])
+
   const clearNotice = useCallback(() => {
     setState((prev) => (prev.notice ? { ...prev, notice: null } : prev))
   }, [])
 
-  return { ...state, reload: load, save, clearNotice }
+  return { ...state, reload: load, save, resetOverride, clearNotice }
 }

@@ -1530,6 +1530,18 @@ code, pre, .mono { font-family: var(--mono); }
 .version-date { margin-left: auto; }
 .version-highlights { margin: 8px 0 0; padding-left: 1.15em; list-style: disc; color: var(--text-muted); font-size: 12.5px; line-height: 1.72; }
 .version-highlights li::marker { color: var(--brand); }
+/* 历史版本标题行可点击展开/收起：按钮重置成行内布局，右侧箭头提示可交互 */
+.version-head.version-toggle {
+  display: flex; width: 100%; margin: 0; padding: 0; border: none; background: none;
+  font: inherit; color: inherit; text-align: left; cursor: pointer; border-radius: var(--radius);
+}
+/* 当前版本 hero 的标题行同样可点击（按钮重置，保留原有 baseline 排版） */
+.version-hero-head.version-toggle {
+  margin: 0; padding: 0; border: none; background: none;
+  font: inherit; color: inherit; text-align: left; cursor: pointer; border-radius: var(--radius);
+}
+.version-hero-head .version-caret { align-self: center; }
+.version-caret { margin-left: 8px; color: var(--text-dim); font-size: 11px; flex: none; }
 
 .kv { display: grid; grid-template-columns: 116px 1fr; gap: 4px 10px; font-size: 12.5px; }
 .kv dt { color: var(--text-dim); }

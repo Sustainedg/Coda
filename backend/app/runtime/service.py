@@ -631,7 +631,7 @@ async def prepare_run(
 
         # —— 上下文自动压缩：先量一量这一轮会不会顶到阈值，再决定历史怎么裁 ————————
         existing_rows = list(existing)
-        context_settings = await context_service.read_settings(session, conversation.owner_id)
+        context_settings = await context_service.resolve_settings(session, conversation)
         context_notices = await _auto_compact_context(
             conversation,
             existing_rows,
@@ -1346,7 +1346,7 @@ async def regenerate_last(
         # 重生成与正常发送共用同一套拼装与压缩判定（重跑一轮也要守住上限）。
         effective_system_prompt = compose_system_prompt(profile, credentials)
         #: 与正常发送同一套上下文压缩判定（重跑一轮也要守住上限）。
-        context_settings = await context_service.read_settings(session, conversation.owner_id)
+        context_settings = await context_service.resolve_settings(session, conversation)
         context_notices = await _auto_compact_context(
             conversation,
             history_rows,

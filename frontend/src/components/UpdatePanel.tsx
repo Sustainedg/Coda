@@ -23,18 +23,31 @@ import type { DesktopUpdateBridge, DesktopUpdateState, UpdateStatus } from '../l
  * 界面刻意只留版本号、状态、按钮 —— 部署形态 / 更新来源这些说明
  * 一律不写在这里（想知道的人自会去看文档）。日志小窗只在有动作时出现。
  */
-export function UpdatePanel({ currentVersion }: { currentVersion: string }) {
+export function UpdatePanel({
+  currentVersion,
+  onLatestRelease,
+}: {
+  currentVersion: string
+  /** 检测到远端最新 Release 后回调（无论是否比当前新）：关于页用它把新版记录合进版本历史。 */
+  onLatestRelease?: (latest: NonNullable<UpdateStatus['latest']>) => void
+}) {
   // 桌面端只有一条更新通道：下载**完整安装包**（与托盘菜单同一个 electron-updater）。
   // 浏览器 / Docker 部署仍走后端 `/api/update/*`（`coda.tar.gz` 一键更新）。
   return desktopUpdates() ? (
     <DesktopUpdatePanel />
   ) : (
-    <ServerUpdatePanel currentVersion={currentVersion} />
+    <ServerUpdatePanel currentVersion={currentVersion} onLatestRelease={onLatestRelease} />
   )
 }
 
 /** 网页 / Docker 部署的版本更新面板（后端 Release 通道）。 */
-function ServerUpdatePanel({ currentVersion }: { currentVersion: string }) {
+function ServerUpdatePanel({
+  currentVersion,
+  onLatestRelease,
+}: {
+  currentVersion: string
+  onLatestRelease?: (latest: NonNullable<UpdateStatus['latest']>) => void
+}) {
   const [status, setStatus] = useState<UpdateStatus | null>(null)
   const [checking, setChecking] = useState(false)
   /** 「更新设置」弹窗开合 */
@@ -77,6 +90,8 @@ function ServerUpdatePanel({ currentVersion }: { currentVersion: string }) {
     try {
       const result = withCheck ? await api.updateCheck() : await api.updateStatus()
       setStatus(result)
+      // 检测到远端 Release 就把原始信息交出去：关于页的版本记录会把新版合进时间线
+      if (result.latest && onLatestRelease) onLatestRelease(result.latest)
       // 检测结果不写日志：卡片上的「✓ 已是最新 / → 新版本号」就是结果本身，
       // 再往日志里记一条「远端最新版本：…」只会像一行删不掉的残留提示。
       // 日志只留给真正的长动作（下载 / 安装 / 等重启）。

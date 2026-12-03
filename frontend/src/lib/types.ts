@@ -140,6 +140,12 @@ export interface AgentRuntime {
    */
   auth_supported?: boolean
   provisioning: RuntimeProvisioning
+  /**
+   * 「检查更新」的缓存结果（后端定时补测写进 runtime_status 表）。
+   * 还没查过 / 查询失败时 `latest` 为空 —— 界面按「已是最新」兜底显示；
+   * 想立刻确认走详情页的「检查更新」按钮（强刷一次并回写缓存）。
+   */
+  latest?: RuntimeLatest | null
 }
 
 /** 内核级网络设置：跟随全局 / 使用代理 / 直连。 */
@@ -829,6 +835,8 @@ export interface ContextUsage {
   limit_source: 'kernel' | 'user' | 'default'
   /** 用户配置里的上限（自动模式下只是兜底值，不一定等于 limit_tokens） */
   configured_limit_tokens: number
+  /** 配置挂在哪一层：conversation = 这条对话单独设过；global = 跟随用户级配置 */
+  scope: 'conversation' | 'global'
   /** 内核上报的真实上下文窗口；为空 = 该内核没报过 */
   kernel_window_tokens: number | null
   /** 已折叠进摘要的消息条数（原文仍保留在消息表里） */

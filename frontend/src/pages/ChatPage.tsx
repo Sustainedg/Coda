@@ -924,27 +924,35 @@ export function ChatPage() {
   // 重连时数据库里那条「正在生成」的空占位要藏起来：同一段内容由实时卡片渲染，
   // 否则会先出现一个空气泡、跑完又换成正式消息。
   const livePlaceholderId = live ? activeRun?.assistant_message_id ?? null : null
-  const chatMessages: RenderMessage[] = messages
-    .filter(
-      (message) =>
-        !(
-          live &&
-          ((livePlaceholderId !== null && message.id === livePlaceholderId) ||
-            (livePlaceholderId === null && message.role === 'assistant' && message.status === 'streaming'))
-        ),
-    )
-    .map((message) => ({
-      id: message.id,
-      role: message.role,
-      content: message.content,
-      parts: message.parts,
-      status: message.status,
-      error: message.error,
-      usage: message.usage,
-      created_at: message.created_at,
-      // 不能在这里丢掉：@ 召唤轮的回复靠它区分作答者，头像 / 名字都从这里查
-      agent_profile_id: message.agent_profile_id,
-    }))
+  // 历史消息的渲染对象用 useMemo 固定引用：流式期间每条事件都会让页面重渲染，
+  // 引用稳定后 MessageView 的 memo 才能让历史气泡直接跳过重画（deps 不含 live 全对象，
+  // 只看「有没有 live」——事件流期间占位过滤条件并不变化）。
+  const hasLive = live !== null
+  const chatMessages: RenderMessage[] = useMemo(
+    () =>
+      messages
+        .filter(
+          (message) =>
+            !(
+              hasLive &&
+              ((livePlaceholderId !== null && message.id === livePlaceholderId) ||
+                (livePlaceholderId === null && message.role === 'assistant' && message.status === 'streaming'))
+            ),
+        )
+        .map((message) => ({
+          id: message.id,
+          role: message.role,
+          content: message.content,
+          parts: message.parts,
+          status: message.status,
+          error: message.error,
+          usage: message.usage,
+          created_at: message.created_at,
+          // 不能在这里丢掉：@ 召唤轮的回复靠它区分作答者，头像 / 名字都从这里查
+          agent_profile_id: message.agent_profile_id,
+        })),
+    [messages, hasLive, livePlaceholderId],
+  )
 
   const liveMessage: RenderMessage | null = live
     ? {
@@ -968,7 +976,7 @@ export function ChatPage() {
    * 被召唤者已经从名单里删掉（软删除后不再出现在 /api/agents）时，宁可显示占位，
    * 也不要冒用主场智能体的身份。
    */
-  const assistantIdentity = (message: { role: string; agent_profile_id?: string | null }) => {
+  const assistantIdentity = useCallback((message: { role: string; agent_profile_id?: string | null }) => {
     if (message.role !== 'assistant' || !message.agent_profile_id) {
       return {
         avatar: active?.agent_avatar ?? undefined,
@@ -988,25 +996,32 @@ export function ChatPage() {
       label: summoner?.name ?? '被召唤智能体',
       meta: summoner ? `✦ ${summoner.name} 的回答（@ 召唤）` : '✦ 被召唤智能体的回答（@ 召唤）',
     }
-  }
+  }, [active, scopeAgents])
+
+  // 历史消息的线程项同样用 useMemo 固定：对象引用稳定，memo 后的 MessageView
+  // 在流式输出时才不会把整条历史全部重画一遍（live 两项每次渲染重建，代价可忽略）。
+  const historyItems: ConversationThreadItem[] = useMemo(() => {
+    const items: ConversationThreadItem[] = []
+    for (const message of chatMessages) {
+      const identity = assistantIdentity(message)
+      items.push({
+        id: message.id,
+        message,
+        avatar: identity.avatar,
+        avatarPreset: identity.avatarPreset,
+        avatarFile: identity.avatarFile,
+        agentId: identity.agentId,
+        label: identity.label,
+        // @ 召唤轮的回复：气泡上方再亮一条「✦ 某某 的回答」，一眼分清不是主场智能体说的
+        meta: identity.meta,
+      })
+    }
+    return items
+  }, [chatMessages, assistantIdentity])
 
   // 任务进度卡片固定在输入框上方（Composer 的 header 槽），不再插进消息流：
   // 它是「这条对话当前做到哪了」的状态栏，应该一直看得见，而不是跟着历史滚走。
-  const threadItems: ConversationThreadItem[] = []
-  for (const message of chatMessages) {
-    const identity = assistantIdentity(message)
-    threadItems.push({
-      id: message.id,
-      message,
-      avatar: identity.avatar,
-      avatarPreset: identity.avatarPreset,
-      avatarFile: identity.avatarFile,
-      agentId: identity.agentId,
-      label: identity.label,
-      // @ 召唤轮的回复：气泡上方再亮一条「✦ 某某 的回答」，一眼分清不是主场智能体说的
-      meta: identity.meta,
-    })
-  }
+  const threadItems: ConversationThreadItem[] = [...historyItems]
 
   if (live && (live.userText || live.userAttachments.length > 0)) {
     threadItems.push({
@@ -1212,6 +1227,7 @@ export function ChatPage() {
                       saveError={contextMeter.saveError}
                       notice={contextMeter.notice}
                       onSave={contextMeter.save}
+                      onReset={contextMeter.resetOverride}
                     />
                   }
                   // 框底右侧（语音左边）：模型选择胶囊从框上方挪下来。

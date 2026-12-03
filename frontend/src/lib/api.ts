@@ -600,12 +600,13 @@ export const api = {
     request<ContextUsage>(`/api/conversations/${conversationId}/context`),
   /** 上下文窗口配置：上限与触发阈值（按用户持久化）。 */
   getContextSettings: () => request<ContextSettings>('/api/system/context'),
-  /** 保存配置：非法输入由后端 422 拦下（前端也会先拦一道）。 */
+  /** 保存配置：带 conversation_id 写对话级覆盖（reset=true 清除、恢复跟随全局），不带写用户级。 */
   setContextSettings: (body: {
     limit_tokens: number
     threshold_ratio: number
     limit_mode?: 'auto' | 'manual'
     conversation_id?: string | null
+    reset?: boolean
   }) =>
     request<ContextSettings>('/api/system/context', {
       method: 'PUT',

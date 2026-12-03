@@ -43,8 +43,10 @@ from .auth import current_user, owner_id_for, require_admin
 router = APIRouter(prefix="/runtimes", tags=["runtimes"], dependencies=[Depends(current_user)])
 
 
-def _describe(definition: AgentDefinition, agents: int, availability: Availability) -> dict:
-    """一张运行时卡片的全部数据；安装状态来自框架缓存的检测结果（不实时探测）。"""
+def _describe(
+    definition: AgentDefinition, agents: int, availability: Availability, latest: dict
+) -> dict:
+    """一张运行时卡片的全部数据；安装状态与远端版本都来自框架缓存（不实时探测）。"""
     return {
         "id": definition.id,
         "name": definition.name,
@@ -67,6 +69,8 @@ def _describe(definition: AgentDefinition, agents: int, availability: Availabili
         #: 只能交互式登录（平台代跑不了），但依然值得把登录状态展示出来。
         "auth_supported": definition.supports_auth(),
         "provisioning": definition.provisioning(availability),
+        #: 远端最新版本的缓存（可能还没查过 / 上次查询失败，前端按已是最新兜底）。
+        "latest": latest,
     }
 
 
@@ -82,9 +86,15 @@ async def list_runtimes(session: AsyncSession = Depends(get_session)) -> dict:
     counts = {type_id: count for type_id, count in rows}
     definitions = all_agents()
     statuses = await availability_service.statuses(definitions)
+    latests = await provisioning.latest_statuses(definitions)
     return {
         "items": [
-            _describe(definition, counts.get(definition.id, 0), statuses[definition.id])
+            _describe(
+                definition,
+                counts.get(definition.id, 0),
+                statuses[definition.id],
+                latests[definition.id],
+            )
             for definition in definitions
         ]
     }
@@ -144,7 +154,8 @@ async def create_custom_kernel(
     if definition is None:  # pragma: no cover - 刚写入的行不可能立刻失效
         raise HTTPException(status_code=500, detail="内核登记失败")
     statuses = await availability_service.for_types([kernel.id])
-    return _describe(definition, 0, statuses[kernel.id])
+    latests = await provisioning.latest_statuses([definition])
+    return _describe(definition, 0, statuses[kernel.id], latests[kernel.id])
 
 
 @router.delete("/custom/{kernel_id}", dependencies=[Depends(require_admin)])
@@ -397,12 +408,16 @@ async def remove_runtime_account(type_id: str, account_id: str) -> dict:
 
 @router.post("/{type_id}/check", dependencies=[Depends(require_admin)])
 async def check_runtime(type_id: str) -> dict:
-    """查询该运行时的最新可用版本（给界面「检查更新」按钮用）。"""
+    """查询该运行时的最新可用版本（给界面「检查更新」按钮用）。
+
+    这是**用户主动点击**的强刷路径：真实跑一次查询命令并把结果写进缓存表；
+    打开页面时的自动展示只读缓存（``latest_statuses``），绝不到这里来。
+    """
     try:
         definition = get_agent(type_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from None
-    return await provisioning.latest_version(definition)
+    return await provisioning.refresh_latest_definition(definition)
 
 
 @router.get("/provision/jobs", dependencies=[Depends(require_admin)])

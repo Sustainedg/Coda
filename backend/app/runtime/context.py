@@ -421,6 +421,59 @@ async def write_settings(
 
 
 # ---------------------------------------------------------------------------
+# 对话级覆盖：某条对话显式设过的配置只影响这条对话
+# ---------------------------------------------------------------------------
+
+
+def read_override(conversation: Conversation) -> ContextSettings | None:
+    """读一条对话的独立配置；没设过 / 值损坏返回 ``None``（跟随用户级配置）。"""
+    raw = conversation.context_settings_json
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        return validate_settings(
+            int(data["limit_tokens"]),
+            float(data["threshold_ratio"]),
+            data.get("limit_mode", LIMIT_MODE_MANUAL),
+        )
+    except (ValueError, KeyError, TypeError):
+        # 坏数据不能弄崩面板：按「没设过」处理，日志留痕。
+        logger.warning("对话级上下文配置损坏，已回退用户级：%s", raw[:200])
+        return None
+
+
+async def resolve_settings(
+    session: AsyncSession, conversation: Conversation
+) -> ContextSettings:
+    """一条对话实际生效的配置：对话覆盖优先，没有就回退用户级配置。
+
+    展示、压缩决策与原生压缩下发**必须**都走这里，否则三条路径会各拿一份配置。
+    """
+    override = read_override(conversation)
+    if override is not None:
+        return override
+    return await read_settings(session, conversation.owner_id)
+
+
+def write_override(conversation: Conversation, settings: ContextSettings) -> None:
+    """把对话级配置写回对话行（不提交，调用方统一 commit）。"""
+    conversation.context_settings_json = json.dumps(
+        {
+            "limit_tokens": settings.limit_tokens,
+            "threshold_ratio": settings.threshold_ratio,
+            "limit_mode": settings.limit_mode,
+        },
+        ensure_ascii=False,
+    )
+
+
+def clear_override(conversation: Conversation) -> None:
+    """清除对话级配置：恢复跟随用户级配置。"""
+    conversation.context_settings_json = None
+
+
+# ---------------------------------------------------------------------------
 # 压缩：确定性裁剪 + 摘要（不调模型、不阻塞输入）
 # ---------------------------------------------------------------------------
 
@@ -702,6 +755,8 @@ def usage_view(
         # 上限从哪来：内核真实窗口（kernel）/ 用户设定（user）/ 平台默认（default）。
         "limit_mode": settings.limit_mode,
         "limit_source": settings.limit_source(kernel_window),
+        # 配置挂在哪一层：conversation = 这条对话单独设过；global = 跟随用户级配置。
+        "scope": "conversation" if read_override(conversation) is not None else "global",
         "configured_limit_tokens": settings.limit_tokens,
         # 内核上报的真实窗口；为空 = 该内核没报过。
         "kernel_window_tokens": kernel_window,

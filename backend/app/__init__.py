@@ -1,11 +1,51 @@
 from __future__ import annotations
 
-__version__ = "V0.1.11"
+__version__ = "V0.1.12"
 
 #: 版本记录（最新在前）。版本号只在公开发版时递增，日常提交不动版本号。
 #: 版本号采用「V主.次.修订」三段式：V0.1 是首个公开版本，后续修订顺延。
 #: 此前的 V0.01–V0.43 为内部迭代编号，不再逐条单列。
 VERSION_HISTORY: tuple[dict[str, object], ...] = (
+    {
+        "version": "V0.1.12",
+        "date": "2026-12-03",
+        "title": "Qwen Code CLI 接入 · Windows 盘符图片修复 · 最近路径可删除",
+        "highlights": (
+            "【功能】新增阿里 Qwen Code CLI 适配器（qwen-cli，可执行文件 qwen，npm 包 "
+            "@qwen-code/qwen-code）：流式 JSONL 输出，支持会话续接、原生人格、技能与 MCP；"
+            "隔离键是 HOME（Windows 同时设 USERPROFILE），配置目录随之为 <隔离家>/.qwen，"
+            "技能、登录凭据与 Auto-Memory 一并按对话隔离。自定义网关写进隔离目录的 "
+            "settings.json（modelProviders.openai[0].baseUrl 为基址语义，内核自己追加 "
+            "/chat/completions），官方链路走设备码登录",
+            "【功能】Qwen 设备码登录助手：标准 OAuth 设备码 + PKCE S256，平台直接请求公开"
+            "端点、渲染授权链接二维码并轮询 token；凭据 0600 原子落盘到 oauth_creds.json，"
+            "二维码临时文件登录结束即删。WAF 拦截 HTML 响应、authorization_pending / "
+            "slow_down / access_denied / 过期五条分支都有可读提示",
+            "【功能】Qwen 技能与 MCP 严格仅分配：技能物化到 <隔离家>/.qwen/skills，并用 "
+            "skills.disabledLevels 关掉 bundled / project；MCP 写成 mcp.json，再用 "
+            "--allowed-mcp-server-names 白名单收窄（内核没有 --strict-mcp-config；未分配"
+            "服务器时传哨兵名，挡住用户级 / 项目级配置）",
+            "【界面】Qwen Code 进入「新建智能体」内核下拉：真彩 Logo（256×256 WebP）随仓库"
+            "发布并内嵌进 kernelLogos；内核管理支持安装 / 更新 / 登录，详情页展示登录态与"
+            "凭据到期时间，不需要 API Key",
+            "【功能】工作目录面板支持删除最近路径：抽出 lib/recentWorkspaces.ts 统一桌面端与"
+            "移动端的「最近用过」口径；本机已被删除的路径，重开面板不再从对话里翻出来；"
+            "桌面端胶囊在 hover / focus 时显示删除按钮",
+            "【修复】Windows 盘符路径图片不渲染：Markdown 图片放行 D:\\ / D:/ 盘符地址，"
+            "绕过 react-markdown 的协议白名单；裸路径兜底识别盘符，避免被当成协议头跳过；"
+            "图片降级成文件名时同时按 / 和 \\ 取 basename；同步架构文档的 Windows 路径说明",
+            "【文档】Qwen Code CLI 接入文档补充 §8 落地复核（真实事件字段、usage 来源、"
+            "设备码响应与 WAF 行为、settings.json 实测）；README / docs/cli/README / "
+            "docs/README / Logo 来源清单同步登记",
+            "【验证】后端 pytest 1358 passed / 1 skipped（含架构、适配器、设备码登录、"
+            "Logo 与文档一致性守卫）；前端 tsc --noEmit 与 npm run build 通过；"
+            "移动端外壳构建产物变化，Service Worker 的 SHELL_CACHE / ASSET_CACHE 版本各 +1；"
+            "桌面端 typecheck 通过",
+            "【其他】桌面端与网页 / 后端同版本 0.1.12（desktop/package.json 与 "
+            "package-lock 同步）；安装包由桌面 CI 追加到同一个 v0.1.12 Release，并刷新"
+            "滚动 Release desktop-latest",
+        ),
+    },
     {
         "version": "V0.1.11",
         "date": "2026-12-02",

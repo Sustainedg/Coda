@@ -59,6 +59,7 @@ BUILTIN_IDS = {
     "deepseek-harness",
     "codebuddy-cli",
     "doubao-cli",
+    "qwen-cli",
 }
 
 CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -241,7 +242,14 @@ def test_framework_layers_do_not_hardcode_agent_ids():
 
 
 #: 技能根与内核隔离变量的具体知识只应存在于适配器里（AGENTS.md 铁律 1/2）
-KERNEL_SKILL_MARKERS = (".claude/skills", ".codex/skills", "CODEX_HOME", "CLAUDE_CONFIG_DIR")
+KERNEL_SKILL_MARKERS = (
+    ".claude/skills",
+    ".codex/skills",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    ".qwen/skills",
+    "QWEN_HOME",
+)
 
 
 def test_framework_layers_do_not_hardcode_kernel_skills():

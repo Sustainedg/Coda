@@ -1,11 +1,11 @@
 # 接入 Qwen Code CLI 的方案
 
-> 状态：**方案已确认，适配器尚未落地**。
+> 状态：**适配器已落地**（`backend/app/agents/builtin/qwen_cli.py` + `qwen_login.py`）。
 > 调研对象：阿里 Qwen Code CLI（npm 包 `@qwen-code/qwen-code`，可执行文件 `qwen`）。
 > 本文回答三件事：它是什么、平台怎么接、按什么顺序落地。
-> 结论来自**本机实装与实跑**（0.28.4，**Linux x64**，假 OpenAI 服务回环实测），
-> 不是文档摘抄。**「实测」只对 Linux 成立**：Windows 的隔离键不同（见 §2.3），
-> 文中已单独标注。
+> 结论来自**本机实装与实跑**（0.28.4 调研，0.29.2 落地复核；**Linux x64**，
+> 假 OpenAI 服务回环实测），不是文档摘抄。**「实测」只对 Linux 成立**：Windows 的
+> 隔离键不同（见 §2.3），文中已单独标注。落地复核的差异见文末 §8。
 >
 > 本文已按框架真实实现校对过一轮（`runtime/skills.py`、`runtime/mcp.py`、
 > `runtime/service.py`、`agents/metering.py`、`test_architecture.py`），
@@ -592,3 +592,40 @@ MCP 分配 → `--allowed-mcp-server-names` 下本机配置不漏进 `init.mcp_s
 - 任务进度卡：`ctx.task_card_mcp` 为真时把 `TASK_CARD_MCP_TOOL` 追加进
   `--allowed-tools`，不要放开整个 MCP server（与 Claude/CodeBuddy 同构）。
 - 工作目录 `.qwen/skills` 已被 `disabledLevels` 挡住；工作区其它来源仍要在落地时逐一验证。
+
+---
+
+## 8. 落地复核（2026-12-02，0.29.2）
+
+适配器、设备码助手、测试与 Logo 已按本方案落地。P0 / P1 / P2 完成，P3 未做。
+复核时发现以下差异，代码已按实际行为处理：
+
+1. **`system/init` 没有 `skills` 字段**：实际字段是 `tools` / `mcp_servers` /
+   `model` / `permission_mode` / `slash_commands` / `qwen_code_version` / `agents`。
+   适配器只回显工具、MCP 与斜杠命令数量，不伪造技能列表。
+2. **窗口快照的真实来源是 `assistant.usage`**：实测 OpenAI 兼容链路下
+   `message_start` 不带 usage、也没有 `message_delta`；`assistant.message.usage`
+   才带单次请求的 `input_tokens`（工具循环里每次请求各报各的）。适配器同时保留
+   `message_start` / `message_delta` / `assistant` 三处取值，谁有就用谁。
+3. **没有 `autocompact_state` / `compact_boundary` 帧**（包内全文检索确认只有
+   `goal_state`）。因此第一版不发 `context.window` / `context.compacted`；`result.usage`
+   仍是整轮累计，不能当窗口占用。
+4. **设备码端点已真实请求成功**：响应字段为 `device_code` / `user_code` /
+   `verification_uri` / `verification_uri_complete` / `expires_in=900`，
+   **没有 `interval`**；轮询默认 2 秒（与包内实现一致）。WAF 会拦截 Python 默认
+   `Python-urllib/x.y` UA，助手必须带非默认 UA。
+5. **token 端点在当前出口被 WAF 拦成 HTML 405**：设备码端点正常，但
+   `POST /api/v1/oauth2/token` 返回阿里云 WAF 的 405 页面。助手会把 HTTP 状态与
+   响应摘要原样回显；单元测试用假服务覆盖了 `authorization_pending` / `slow_down` /
+   成功 / `access_denied` / WAF HTML 五条分支。若真实网络仍 405，属出口/WAF 问题，
+   不是登录流程实现问题。
+6. **`--mcp-config` 的文件路径在 0.29.2 仍可用**（帮助文本与实现一致）；
+   没有 `--strict-mcp-config`，严格仅分配靠 `--allowed-mcp-server-names`。
+   本轮没有分配服务器时，适配器传一个永远匹配不到的哨兵名 `__coda_none__`，
+   避免用户级 / 项目级配置漏进来（空数组后跟其它参数时容易被解析器吞掉）。
+7. **`skills.disabledLevels` 生效**：实测设置后 `slash_commands` 从 48 个降到 25 个
+   （bundled / project 技能被关掉），分配进来的技能仍会出现在列表里。
+8. **`settings.json` 网关路由实测通过**：用假 OpenAI 服务回环确认，只设
+   `OPENAI_API_KEY`、不设 `OPENAI_BASE_URL` / `OPENAI_MODEL` 时，请求按
+   `modelProviders.openai[0].baseUrl` 打到假服务，`model` 与 `-m` 一致，没有跑偏到
+   阿里云端点。`baseUrl` 确认是**基址**语义（内核自己追加 `/chat/completions`）。

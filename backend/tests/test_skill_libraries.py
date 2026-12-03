@@ -238,10 +238,14 @@ async def test_market_install_is_per_user(
         assert resp.status_code == 200, resp.text
         installed[who["user"]["id"]] = resp.json()["skill_id"]
 
-    assert installed[alice["user"]["id"]] == (
-        f"claude-code:lib:{alice['user']['id']}:market-skill"
+    # 技能库按 slug 只存一份、按内核分别登记；返回值取「第一个可挂载的内核」，
+    # 适配器排序变化会换前缀，这里只钉住用户隔离部分。
+    assert installed[alice["user"]["id"]].endswith(
+        f":lib:{alice['user']['id']}:market-skill"
     )
-    assert installed[bob["user"]["id"]] == f"claude-code:lib:{bob['user']['id']}:market-skill"
+    assert installed[bob["user"]["id"]].endswith(
+        f":lib:{bob['user']['id']}:market-skill"
+    )
     library = skill_service.get_settings().skill_libraries_root
     assert (library / alice["user"]["id"] / "market-skill" / "SKILL.md").is_file()
     assert (library / bob["user"]["id"] / "market-skill" / "SKILL.md").is_file()

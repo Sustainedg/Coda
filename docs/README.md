@@ -55,7 +55,7 @@
 | [`doubao-cli.md`](cli/doubao-cli.md) | 豆包 CLI：扫码登录、HOME 隔离、设备身份、技能边界、无用量 |
 | [`hermes-agent.md`](cli/hermes-agent.md) | Hermes：stream-json、HERMES_HOME、技能归属清单、上下文边界 |
 | [`custom-cli.md`](cli/custom-cli.md) | 自定义 CLI：零代码声明命令 / 输出格式 / 会话续接，适合私有内核 |
-| [`qwen-code-cli.md`](cli/qwen-code-cli.md) | Qwen Code CLI 接入方案（尚未落地）：HOME / USERPROFILE 隔离、设备码登录、Auto-Memory、技能与 MCP |
+| [`qwen-code-cli.md`](cli/qwen-code-cli.md) | Qwen Code CLI：HOME / USERPROFILE 隔离、设备码登录、Auto-Memory、技能与 MCP |
 | [`minimax-code-cli-plan.md`](cli/minimax-code-cli-plan.md) | MiniMax Code CLI 接入方案（尚未落地）：mcode、数据目录、技能串味与 MCP 缺口 |
 
 ---

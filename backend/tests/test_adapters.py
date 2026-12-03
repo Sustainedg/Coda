@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 
 import app.agents.builtin.codebuddy_cli as codebuddy_cli
+import app.agents.builtin.qwen_cli as qwen_cli
 from app.agents import AgentContext, get_agent, known_ids
 from app.agents.base import AgentRun
 from app.agents.mcp import McpServerSpec
@@ -252,6 +253,7 @@ def test_registry_exposes_first_party_adapters():
         "deepseek-harness",
         "codebuddy-cli",
         "doubao-cli",
+        "qwen-cli",
     ):
         assert expected in known_ids()
 
@@ -1759,3 +1761,329 @@ def test_codebuddy_other_errors_keep_kernel_text():
 
     errors = [e for e in events if e.type.value == "error"]
     assert [e.text for e in errors] == [raw]
+
+
+# --- Qwen Code CLI ---------------------------------------------------------
+
+
+def test_qwen_cli_invocation_isolates_home_and_writes_settings(tmp_path, monkeypatch):
+    """HOME 是隔离键（不是 QWEN_HOME）；网关写进隔离家的 settings.json。"""
+    definition = get_agent("qwen-cli")
+    home = tmp_path / "qwen-home"
+    invocation = definition.build_invocation(
+        ctx(
+            home_dir=str(home),
+            session_id="session-1",
+            options={
+                "approval_mode": "auto",
+                "system_prompt_mode": "replace",
+                "allowed_tools": ["read_file", "edit"],
+            },
+        )
+    )
+
+    assert invocation.argv[:5] == [
+        "qwen",
+        "-p",
+        "",
+        "--output-format",
+        "stream-json",
+    ]
+    assert invocation.argv[invocation.argv.index("--approval-mode") + 1] == "auto"
+    assert "--include-partial-messages" in invocation.argv
+    assert invocation.argv[invocation.argv.index("-m") + 1] == "some-model"
+    assert invocation.argv[invocation.argv.index("--system-prompt") + 1] == (
+        "You are a tester."
+    )
+    assert "--append-system-prompt" not in invocation.argv
+    assert invocation.argv[invocation.argv.index("--resume") + 1] == "session-1"
+    allowed = invocation.argv[invocation.argv.index("--allowed-tools") + 1 :]
+    assert allowed[:2] == ["read_file", "edit"]
+
+    assert invocation.env["HOME"] == str(home)
+    assert invocation.env["OPENAI_API_KEY"] == "sk-secret"
+    assert "QWEN_HOME" not in invocation.env
+    assert invocation.env["CI"] == "1"
+    assert invocation.stdin == "hello world"
+
+    settings = json.loads((home / ".qwen" / "settings.json").read_text(encoding="utf-8"))
+    assert settings["security"]["auth"]["selectedType"] == "openai"
+    provider = settings["modelProviders"]["openai"][0]
+    assert provider["id"] == "some-model"
+    assert provider["name"] == "some-model"
+    assert provider["baseUrl"] == "https://gateway.example/v1"
+    assert provider["envKey"] == "OPENAI_API_KEY"
+    assert settings["model"]["name"] == "some-model"
+    assert settings["skills"]["disabledLevels"] == ["bundled", "project"]
+
+    # Windows 上 Node 的 os.homedir() 只认 USERPROFILE，必须一起隔离。
+    monkeypatch.setattr(qwen_cli.sys, "platform", "win32")
+    windows = definition.build_invocation(ctx(home_dir=str(home)))
+    assert windows.env["HOME"] == str(home)
+    assert windows.env["USERPROFILE"] == str(home)
+
+
+def test_qwen_cli_preallows_only_internal_task_card_tool():
+    definition = get_agent("qwen-cli")
+    invocation = definition.build_invocation(ctx(task_card_mcp=True))
+    assert "--allowed-tools" in invocation.argv
+    index = invocation.argv.index("--allowed-tools")
+    assert INTERNAL_TOOL in invocation.argv[index + 1 :]
+
+    plain = definition.build_invocation(ctx())
+    assert "--allowed-tools" not in plain.argv
+
+
+def test_qwen_cli_without_gateway_clears_stale_route(tmp_path):
+    """从网关切回官方登录时，上一轮的 provider / model 不能继续生效。"""
+    definition = get_agent("qwen-cli")
+    home = tmp_path / "qwen-home"
+    target = home / ".qwen" / "settings.json"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        json.dumps(
+            {
+                "security": {"auth": {"selectedType": "openai"}},
+                "modelProviders": {"openai": [{"id": "old"}]},
+                "model": {"name": "old"},
+                "skills": {"disabledLevels": ["bundled"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    definition.build_invocation(
+        ctx(home_dir=str(home), gateway_url=None, api_key=None, model=None)
+    )
+
+    settings = json.loads(target.read_text(encoding="utf-8"))
+    assert settings["security"]["auth"] == {}
+    assert settings["modelProviders"] == {}
+    assert settings["model"] == {}
+    assert settings["skills"]["disabledLevels"] == ["bundled", "project"]
+
+
+def test_qwen_cli_parses_real_stream_json():
+    """用真实 headless 输出验证：流式文本、工具调用、工具结果、用量与续接 id。"""
+    definition = get_agent("qwen-cli")
+    run = definition.create_run(ctx(options={"partial_messages": True}))
+    lines = [
+        {
+            "type": "system",
+            "subtype": "init",
+            "session_id": "sid-1",
+            "model": "fake-model",
+            "tools": ["read_file", "skill"],
+            "mcp_servers": [],
+            "slash_commands": ["review", "clear"],
+        },
+        {
+            "type": "stream_event",
+            "event": {"type": "goal_state", "goal_state": {"activity": "idle"}},
+        },
+        {
+            "type": "stream_event",
+            "event": {
+                "type": "message_start",
+                "message": {"role": "assistant", "content": []},
+            },
+        },
+        {
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": "Hello"},
+            },
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "call-1",
+                        "name": "read_file",
+                        "input": {"file_path": "/tmp/a"},
+                    }
+                ],
+                "usage": {"input_tokens": 50, "output_tokens": 10},
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call-1",
+                        "is_error": True,
+                        "content": "File not found",
+                    }
+                ]
+            },
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "text", "text": "工具失败了。"}],
+                "usage": {"input_tokens": 80, "output_tokens": 12},
+            },
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "duration_ms": 364,
+            "num_turns": 2,
+            "result": "工具失败了。",
+            "usage": {"input_tokens": 130, "output_tokens": 22},
+        },
+    ]
+
+    events = [event for line in lines for event in run.feed(json.dumps(line))]
+    kinds = [event.type.value for event in events]
+
+    assert kinds[0] == "session"
+    assert "会话已就绪" in events[1].text
+    assert "message.delta" in kinds
+    assert [e.payload["tokens"] for e in events if e.type.value == "context.usage"] == [
+        50,
+        80,
+    ]
+    call = next(e for e in events if e.type.value == "tool.call")
+    assert call.name == "read_file"
+    assert call.payload["input"] == {"file_path": "/tmp/a"}
+    result = next(e for e in events if e.type.value == "tool.result")
+    assert result.payload == {"output": "File not found", "is_error": True}
+    # 有逐字增量时，assistant 补发的整段文本不重复输出。
+    assert "工具失败了。" not in [e.text for e in events if e.type.value == "message.delta"]
+    usage = next(e for e in events if e.type.value == "usage.raw")
+    assert usage.payload["input_tokens"] == 130
+    assert run.result == {"duration_ms": 364, "num_turns": 2}
+    assert run.session_id == "sid-1"
+
+
+def test_qwen_cli_assistant_text_is_used_without_partial_messages():
+    definition = get_agent("qwen-cli")
+    run = definition.create_run(ctx(options={"partial_messages": False}))
+    events = list(
+        run.feed(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {"content": [{"type": "text", "text": "完整回答"}]},
+                }
+            )
+        )
+    )
+    assert [e.text for e in events if e.type.value == "message.delta"] == ["完整回答"]
+
+
+def test_qwen_cli_skills_mount_and_invocation(tmp_path, monkeypatch):
+    definition = get_agent("qwen-cli")
+    qwen_home = tmp_path / "real-qwen"
+    monkeypatch.setenv("QWEN_HOME", str(qwen_home))
+
+    roots = definition.skill_roots()
+    assert str(qwen_home / "skills" / ".skillhub") == roots[0].path
+    assert any(root.source_kind == "market" for root in roots)
+    assert any(root.path.endswith(".agents/skills") for root in roots)
+
+    mount = definition.skill_mount(ctx())
+    assert mount.home_name == "qwen-home"
+    assert mount.skills_subdir == ".qwen/skills"
+    assert mount.carry == [
+        (str(qwen_home / "oauth_creds.json"), ".qwen/oauth_creds.json")
+    ]
+
+    assert definition.skill_invocation("skill", {"skill": "pdf"}) == "pdf"
+    assert definition.skill_invocation("Skill", {"skill": "pdf"}) is None
+    assert definition.skill_invocation("skill", {}) is None
+
+
+def test_qwen_cli_mcp_discovery_mount_and_whitelist(tmp_path, monkeypatch):
+    definition = get_agent("qwen-cli")
+    qwen_home = tmp_path / "real-qwen"
+    monkeypatch.setenv("QWEN_HOME", str(qwen_home))
+    qwen_home.mkdir(parents=True)
+    (qwen_home / "settings.json").write_text(
+        json.dumps(
+            {"mcpServers": {"local": {"command": "python3", "args": ["-m", "x"]}}}
+        ),
+        encoding="utf-8",
+    )
+
+    discovered = definition.discover_mcp_servers()
+    assert [spec.slug for spec in discovered] == ["local"]
+
+    internal = McpServerSpec(
+        name="任务进度卡", slug="coda-task-card", transport="stdio", command="python3"
+    )
+    mount = definition.mcp_mount(ctx(mcp_servers=[internal]))
+    assert mount.home_name == "qwen-home"
+    assert "mcpServers" in mount.files["mcp.json"]
+    assert "coda-task-card" in mount.files["mcp.json"]
+
+    home = tmp_path / "qwen-home"
+    home.mkdir(parents=True)
+    (home / "mcp.json").write_text(mount.files["mcp.json"], encoding="utf-8")
+    invocation = definition.build_invocation(
+        ctx(home_dir=str(home), mcp_servers=[internal])
+    )
+    assert invocation.argv[invocation.argv.index("--mcp-config") + 1] == str(
+        home / "mcp.json"
+    )
+    names = invocation.argv[invocation.argv.index("--allowed-mcp-server-names") + 1 :]
+    assert names == ["coda-task-card"]
+
+    # 没有分配服务器时用哨兵收窄白名单，避免用户级 / 项目级配置漏进来。
+    empty = definition.build_invocation(ctx(home_dir=str(home), mcp_servers=[]))
+    names = empty.argv[empty.argv.index("--allowed-mcp-server-names") + 1 :]
+    assert names == [qwen_cli._NO_MCP_SERVERS]
+
+
+def test_qwen_cli_auth_status_and_system_defaults(tmp_path, monkeypatch):
+    definition = get_agent("qwen-cli")
+    qwen_home = tmp_path / "real-qwen"
+    qwen_home.mkdir(parents=True)
+    monkeypatch.setenv("QWEN_HOME", str(qwen_home))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+
+    (qwen_home / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": {"name": "gw-model"},
+                "modelProviders": {
+                    "openai": [
+                        {
+                            "id": "gw-model",
+                            "name": "gw-model",
+                            "baseUrl": "https://gw.example/v1",
+                            "envKey": "OPENAI_API_KEY",
+                        }
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert definition.system_defaults() == {
+        "gateway_url": "https://gw.example/v1",
+        "model": "gw-model",
+    }
+    assert definition.auth_status().logged_in is False
+
+    monkeypatch.setenv("OPENAI_API_KEY", "k")
+    assert definition.system_defaults()["api_key"] == "k"
+    assert definition.auth_status().logged_in is None
+
+    monkeypatch.delenv("OPENAI_API_KEY")
+    (qwen_home / "oauth_creds.json").write_text(
+        json.dumps({"access_token": "a", "refresh_token": "r"}),
+        encoding="utf-8",
+    )
+    status = definition.auth_status()
+    assert status.logged_in is True
+    assert "登录凭据" in status.detail

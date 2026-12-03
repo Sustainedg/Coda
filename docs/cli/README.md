@@ -19,7 +19,7 @@
 | [`doubao-cli.md`](doubao-cli.md) | `doubao-cli` | CLI `doubao` | 扫码登录；HOME 隔离；无 MCP、无用量 |
 | [`hermes-agent.md`](hermes-agent.md) | `hermes-agent` | CLI `hermes` | SOUL.md 人格；技能归属清单；MCP 写 YAML |
 | [`custom-cli.md`](custom-cli.md) | `custom-cli` | 任意 CLI | 零代码声明式逃生舱；无技能 / MCP |
-| [`qwen-code-cli.md`](qwen-code-cli.md) | — | 方案（未落地） | HOME / USERPROFILE 双键隔离、设备码登录、Auto-Memory、技能与 MCP；`settings.json` 基址语义与写入时机已定稿 |
+| [`qwen-code-cli.md`](qwen-code-cli.md) | `qwen-cli` | CLI `qwen` | HOME / USERPROFILE 双键隔离、设备码登录、Auto-Memory、技能与 MCP；自定义网关写 `settings.json` |
 | [`minimax-code-cli-plan.md`](minimax-code-cli-plan.md) | — | 方案（未落地） | mcode、数据目录、技能串味与 MCP 缺口 |
 
 ---
@@ -37,6 +37,7 @@
 | Antigravity CLI | `--conversation` | 折进 stdin | 无（真实 `~/.gemini`） |
 | CodeBuddy CLI | `--resume` | `--append-system-prompt` / `--system-prompt` | `CODEBUDDY_CONFIG_DIR` |
 | 豆包 CLI | `--resume` | 折进 stdin | `HOME`（+ 平台维护 `XDG_DATA_HOME`） |
+| Qwen Code | `--resume` | `--append-system-prompt` / `--system-prompt` | `HOME`（Windows 同时设 `USERPROFILE`） |
 | Hermes | `--resume` | `SOUL.md` 或 `-q` 前置 | `HERMES_HOME` |
 | Custom CLI | 仅 `{session}` 占位符 | 仅不可续接时框架折进 prompt | 无 |
 
@@ -51,6 +52,7 @@
 | Antigravity CLI | ✅ | 未接入 | ❌ | ❌ | ❌ | ❌ | ❌ |
 | CodeBuddy CLI | ✅ | 配置 / 会话随隔离目录 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 豆包 CLI | ✅ | 无（`AGENTS.md` 会改用户项目，不写） | ❌ | ✅ | ❌ | ❌ | ❌ |
+| Qwen Code | ✅ | Auto-Memory（`memories/`，按对话隔离） | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Hermes | ✅ | `SOUL.md`（平台写） | ✅ | ✅ | ✅ | ❌ | ❌ |
 | Custom CLI | ⚠️ 仅不可续接时 | 取决于外部 CLI | ❌ | ❌ | ❌ | ❌ | ❌ |
 
@@ -121,6 +123,7 @@ class SomeAgent(AgentDefinition):
 | Claude Code | `CLAUDE.md`、auto-memory（`MEMORY.md`） | 不接管；记忆随 `CLAUDE_CONFIG_DIR` 按对话隔离，跨对话共享未实现 |
 | Codex | `AGENTS.md` | 不接管；内核自己读工作目录 |
 | DeepSeek Harness | `AGENTS.md` | 平台每轮写入 `$DSH_HOME/AGENTS.md` |
+| Qwen Code | Auto-Memory（`<配置目录>/memories/`） | 不接管；因 `HOME` 按对话隔离，原生记忆默认不跨对话 |
 | Hermes | `SOUL.md` | 平台按配置写入隔离家 |
 | Antigravity / 豆包 / Custom | 无平台接管的原生记忆 | 不接管 |
 | OpenAI Harness | 无 | 不适用 |
@@ -148,7 +151,7 @@ class SomeAgent(AgentDefinition):
 
 | 档 | 来源 | 适用 |
 | --- | --- | --- |
-| 内核快照（优先） | 适配器发 `context.usage`，取**单次请求**的输入 token | Claude Code、CodeBuddy、Codex app-server、DeepSeek / OpenAI Harness |
+| 内核快照（优先） | 适配器发 `context.usage`，取**单次请求**的输入 token | Claude Code、CodeBuddy、Qwen Code、Codex app-server、DeepSeek / OpenAI Harness |
 | 内容估算（兜底） | CJK 1 字 ≈ 1 token，其余 4 字符 ≈ 1 token | Antigravity、豆包、Hermes、Custom CLI，以及快照失效时 |
 
 - `result` 里的用量是**整轮累计**，不能当窗口占用。
@@ -264,7 +267,7 @@ CLI 内核的技能 / MCP / 会话都落在：
 <数据目录>/agent-homes/<对话 id>/<home_name>/
 ```
 
-- `home_name` 由适配器声明（`claude-home`、`codex-home`、`dsh-home`…）；
+- `home_name` 由适配器声明（`claude-home`、`codex-home`、`dsh-home`、`qwen-home`…）；
 - 技能与 MCP 共用同一个家，顺序是「先物化技能定下 home_dir，再写 MCP」；
 - 首次创建隔离家会清空 `session_id`（旧会话文件不在新家里）；
 - 删除对话会删除对应隔离目录；
@@ -298,4 +301,4 @@ CLI 内核的技能 / MCP / 会话都落在：
 - 本文的能力表是**跨内核对照**；单个内核的细节写在各自文档，避免复制粘贴两份。
 - 代码是唯一事实来源。适配器改了能力 / 路径 / 事件，先改代码，再同步对应文档与本文表格。
 - 「未实现 / 不支持」要明确写出来，不要用模糊措辞掩盖空白区。
-- 计划中的内核（Qwen、MiniMax）在文档标题与首段标明「尚未落地」。
+- 计划中的内核（MiniMax）在文档标题与首段标明「尚未落地」。

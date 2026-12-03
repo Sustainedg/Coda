@@ -73,6 +73,22 @@ function readStamp(file: string): string {
   }
 }
 
+/** 从带细节的原因串里取稳定键名（进 install.log 便于 grep）。 */
+function schemeMissReasonKey(reason: string): string {
+  if (reason.startsWith('not-packaged')) return 'not-packaged';
+  if (reason.startsWith('runtime-missing')) return 'runtime-missing';
+  if (reason.startsWith('stamp-mismatch')) return 'stamp-mismatch';
+  return 'unknown';
+}
+
+/**
+ * 离线模式（P3/M4，`CODA_OFFLINE=1`）：禁止在线 pip 兜底，依赖不就绪直接报错。
+ * 离线部署（内网 / 无网工位）最怕「静默联网失败然后超时挂住」——显式失败才可定位。
+ */
+function offlineMode(): boolean {
+  return process.env.CODA_OFFLINE === '1';
+}
+
 export interface Progress {
   stage: 'runtime' | 'venv' | 'deps';
   message: string;
@@ -109,11 +125,30 @@ export async function ensurePythonRuntime(
   // 依赖在构建期装进 python-build-standalone 的 site-packages（prepare-python-deps.mjs），
   // 指纹一致就直接用这份解释器跑后端。首启只剩「起进程 + 健康检查」，秒级可用。
   const bundledRoot = bundledRuntimeRoot();
-  if (
-    app.isPackaged
-    && fs.existsSync(bundledRoot)
-    && readStamp(path.join(bundledRoot, '.requirements-stamp')) === wanted
-  ) {
+  const bundledStamp = readStamp(path.join(bundledRoot, '.requirements-stamp'));
+  const schemeAMissReason = !app.isPackaged
+    ? 'not-packaged（开发模式）'
+    : !fs.existsSync(bundledRoot)
+      ? `runtime-missing（${bundledRoot} 不存在）`
+      : bundledStamp !== wanted
+        ? `stamp-mismatch（bundled=${bundledStamp.slice(0, 12) || '缺失'} expected=${wanted.slice(0, 12)}）`
+        : '';
+  if (schemeAMissReason) {
+    // P3/M4：A 不命中必须留下原因——「打包版首启居然装了 1–3 分钟依赖」没有这行
+    // 日志就只能靠猜（§8.2）。install.log 追加写，不覆盖既有内容。
+    const reasonLine =
+      `[${new Date().toISOString()}] scheme A miss: reason=${schemeMissReasonKey(schemeAMissReason)}\n` +
+      `  bundled=${path.join(bundledRoot, '.requirements-stamp')}\n` +
+      `  expected=${wanted}\n  actual=${bundledStamp || 'missing'}\n`;
+    try {
+      ensureDir(pythonRuntimeDir(), 'Python 运行时目录');
+      fs.appendFileSync(installLogPath(), reasonLine);
+    } catch {
+      /* 日志失败不影响启动 */
+    }
+    process.stdout.write(`[runtime] 方案 A 未命中（${schemeAMissReason}），走 venv 兜底\n`);
+  }
+  if (!schemeAMissReason) {
     onProgress({ stage: 'runtime', message: '使用内置运行时…' });
     return { python: embeddedPythonPath(), mode: 'bundled' };
   }
@@ -197,7 +232,19 @@ async function installDependencies(
     } catch (err) {
       // 离线包损坏 / 依赖与 wheel 不匹配：不把用户卡死，退到在线安装（保留代理重试）。
       process.stdout.write(`[deps] 离线依赖包安装失败，改为在线安装：${(err as Error).message}\n`);
+      if (offlineMode()) {
+        throw new Error(
+          `离线依赖包安装失败且 CODA_OFFLINE=1 禁止联网兜底。\n` +
+            `完整日志：${installLogPath()}\n${(err as Error).message}`,
+        );
+      }
     }
+  } else if (offlineMode()) {
+    // CODA_OFFLINE=1 且 wheelhouse 不可用：直接报错，绝不静默联网（离线部署的铁律）。
+    throw new Error(
+      `当前为离线模式（CODA_OFFLINE=1），但随包的离线依赖包不可用（指纹不匹配或缺失）。\n` +
+        `请确认安装包完整，或联系支持人员；完整日志：${installLogPath()}`,
+    );
   }
 
   try {
@@ -205,6 +252,12 @@ async function installDependencies(
     return;
   } catch (err) {
     const detail = (err as Error).message;
+    if (offlineMode()) {
+      throw new Error(
+        `在线依赖安装失败且 CODA_OFFLINE=1 禁止联网兜底。\n` +
+          `完整日志：${installLogPath()}\n${detail}`,
+      );
+    }
     if (process.env[INSTALL_PROXY_ENV]?.trim() || !isProxyFailure(detail)) {
       throw pipFailure(detail);
     }

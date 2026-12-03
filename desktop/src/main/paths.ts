@@ -160,6 +160,31 @@ export function installLogPath(): string {
 }
 
 /**
+ * 启动耗时埋点日志（每次启动覆盖写）。
+ *
+ * 记录各阶段时间戳与耗时，失败排查时一眼看出卡在哪一步；上一轮内容
+ * 启动时轮转到 `startup.last.log`（见 `startupLastLogPath`），供反馈对比。
+ */
+export function startupLogPath(): string {
+  return path.join(userDataRoot(), 'startup.log');
+}
+
+/** 上一轮的启动埋点（启动时由 `startup.log` 轮转而来，只保留最近一次）。 */
+export function startupLastLogPath(): string {
+  return path.join(userDataRoot(), 'startup.last.log');
+}
+
+/** 后端 stdout / stderr 落盘日志（追加写 + 按大小轮转，见 backend.ts）。 */
+export function backendLogPath(): string {
+  return path.join(userDataRoot(), 'backend.log');
+}
+
+/** 安装期预热（`--prewarm`）的日志：每次安装覆盖写，失败不影响安装结果。 */
+export function prewarmLogPath(): string {
+  return path.join(userDataRoot(), 'prewarm.log');
+}
+
+/**
  * npm 的全局安装前缀（桌面版自己的一份，绝不写进系统 Node 的目录）。
  *
  * 为什么必须隔离：打包版的 Node 运行时在 `resources/` 里（macOS 上位于 .app 内部，

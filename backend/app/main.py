@@ -4,7 +4,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -38,6 +41,7 @@ from .runtime import memory_settings
 from .runtime import skills as skill_service
 from .settings import get_settings
 from .transport.gzip import SSEExemptGZipMiddleware
+from .warmup import warmup_state
 
 logger = logging.getLogger("coda")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -88,46 +92,116 @@ async def _scan_skills(session) -> None:
         logger.warning("技能编目失败，可在「技能」页点击重新扫描重试", exc_info=True)
 
 
+# ---- P1 启动预热（warmup）：重活后台化，health 秒级可用 -------------------
+# 状态单例在 `warmup.py`（叶子模块）：`api/system.py` 读它不能反向 import 本文件。
+
+
+async def _run_warmup_step(
+    name: str,
+    coro_factory: Callable[[], Awaitable[None]],
+) -> None:
+    """执行一个预热步骤：更新状态 → 记耗时 → 异常只记录不上抛（预热永不拦启动）。"""
+    warmup_state.current = name
+    started = time.monotonic()
+    try:
+        await coro_factory()
+        logger.info("预热完成 %s（%.2fs）", name, time.monotonic() - started)
+    except Exception:  # noqa: BLE001 - 每一步都失败可重试（页面手动刷新兜底），不能拖垮服务
+        logger.warning(
+            "预热失败 %s（%.2fs），可稍后手动重试",
+            name,
+            time.monotonic() - started,
+            exc_info=True,
+        )
+    finally:
+        if warmup_state.current == name:
+            warmup_state.current = None
+
+
+async def _background_warmup() -> None:
+    """P1 后台预热串行队列：技能扫描 / 内置 MCP / 协作恢复。
+
+    每一步都**自建 SessionLocal**——lifespan 里那个 session 随 `async with` 退出
+    已关闭，捕获复用必现 InvalidRequestError（方案 §6.3 的必踩坑）。
+    步骤间串行：它们都要写库 / 起内核子进程，并行会抢 SQLite 写锁与 CPU。
+    """
+    warmup_state.done = False
+    warmup_state.started_at = datetime.now(timezone.utc).isoformat()
+
+    async def scan_skills() -> None:
+        async with SessionLocal() as session:
+            await _scan_skills(session)
+
+    async def seed_builtin_mcp() -> None:
+        async with SessionLocal() as session:
+            added = await mcp_service.ensure_builtin_servers_for_all(session)
+        if added:
+            logger.info("内置 MCP 播种完成：新增 %s 个", added)
+
+    async def recover_collab() -> None:
+        async with SessionLocal() as session:
+            pinned = await collab.backfill_run_graphs(session)
+            if pinned:
+                logger.info("协作：%s 次老运行补上了编排图快照", pinned)
+            recovered = await collab.recover_interrupted(session)
+            if recovered:
+                logger.info("协作：%s 次运行因重启被标记为 interrupted", recovered)
+
+    await _run_warmup_step("skills", scan_skills)
+    await _run_warmup_step("builtin-mcp", seed_builtin_mcp)
+    await _run_warmup_step("collab-recover", recover_collab)
+    warmup_state.done = True
+    warmup_state.current = None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    # 启动步骤计时（P0 可观测的延伸）：health 慢时 backend.log 里能直接看出卡在哪一步，
+    # 不用再猜。步骤名与方案 §2.3 的表对齐。
+    step_anchor = time.monotonic()
+    last = step_anchor
+
+    def mark(name: str) -> None:
+        nonlocal last
+        now = time.monotonic()
+        logger.info("启动步骤 %s（%.2fs）", name, now - last)
+        last = now
+
     # 模型目录：先读磁盘旧快照（同步、很快），新版本放到后台下载，绝不阻塞启动。
     model_catalog.load_from_disk()
+    mark("model_catalog.load_from_disk")
     await init_db()
+    mark("init_db")
     async with SessionLocal() as session:
         # 桌面本机模式：先定好数据归属用户，再播种 / 回填。默认取最早创建的管理员，
         # 这样老桌面库里原本属于第一个注册用户的对话、智能体、网关仍对他可见。
         desktop_owner = await ensure_desktop_owner(session)
         app.state.desktop_owner_id = desktop_owner.id if desktop_owner else None
+        mark("ensure_desktop_owner")
         # 用户自建的内核先登记进注册表：后面的迁移 / 播种 / 技能编目都要能解析到它们。
         loaded = await custom_kernels.load_all(session)
         if loaded:
             logger.info("用户自建内核装载完成：%s 个", loaded)
+        mark("custom_kernels.load_all")
         # 先迁掉已下线内核的存量智能体，免得下面的播种 / 默认智能体拿到不存在的 type_id。
         # 旧 id 由适配器声明（legacy_ids），框架不硬编码具体内核。
         await migrate_legacy_runtime_ids(session, all_agents())
+        mark("migrate_legacy_runtime_ids")
         await seed_if_empty(session, all_agents())
+        mark("seed_if_empty")
         # 老库升级上来时可能一颗星都没有：补一次，保证「新建对话」直接可用
         await ensure_default_agent(session)
+        mark("ensure_default_agent")
         # 多用户系统：首启按环境变量建首任管理员，并把老库无归属的存量数据回填给它。
         # 已有用户 / 已有管理员时也要检查一次：鉴权关闭期间创建的行可能是无归属的。
         admin = desktop_owner or await seed_initial_admin(session) or await active_admin(session)
         if admin is not None:
             await backfill_ownership(session, admin)
+        mark("backfill_ownership")
         # 老部署把「知识库」藏在手工 MCP 分配里：升级后迁到智能体字段，只跑一次。
         await backfill_agent_memory(session)
-        # 内置 MCP 服务器：每个用户各一条「图片生成」「系统管理」，开箱即用；
-        # 业务参数由用户在「MCP」页填写。
-        builtin_mcp = await mcp_service.ensure_builtin_servers_for_all(session)
-        if builtin_mcp:
-            logger.info("内置 MCP 播种完成：新增 %s 个", builtin_mcp)
-        await _scan_skills(session)
-        pinned = await collab.backfill_run_graphs(session)
-        if pinned:
-            logger.info("协作：%s 次老运行补上了编排图快照", pinned)
-        recovered = await collab.recover_interrupted(session)
-        if recovered:
-            logger.info("协作：%s 次运行因重启被标记为 interrupted", recovered)
+        mark("backfill_agent_memory")
         # 共享知识库用常驻 HTTP MCP：有智能体启用就先在后台预热，第一轮也不用等冷启动。
         shared_memory_enabled = (
             await session.execute(
@@ -140,7 +214,15 @@ async def lifespan(app: FastAPI):
                 .limit(1)
             )
         ).first() is not None
-    logger.info("%s %s 已就绪 — 数据目录 %s", settings.app_name, __version__, settings.data_dir)
+        mark("shared_memory_probe")
+    logger.info(
+        "%s %s 已就绪 — 数据目录 %s（yield 前初始化合计 %.2fs）",
+        settings.app_name, __version__, settings.data_dir, time.monotonic() - step_anchor,
+    )
+    # P1：技能扫描（起内核子进程，最长 120/300 秒）/ 内置 MCP 播种 / 协作恢复
+    # 全部后移到 yield 之后的后台队列——health 秒级可用，页面各自有「刷新」兜底。
+    # 详见 _background_warmup；进度经 warmup_state 暴露在 /api/health。
+    warmup_task = asyncio.create_task(_background_warmup())
     # 运行时可用性（内核装没装、什么版本）是缓存 + 定时检测的，绝不放在请求路径上：
     # 探测要起一次 `内核 --version` 子进程，同步跑会冻住整个事件循环。
     detector = asyncio.create_task(availability_service.scheduler())
@@ -186,6 +268,11 @@ async def lifespan(app: FastAPI):
             im_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await im_task
+        # P1 预热队列：退出时取消未完成的步骤（协作恢复中断也无妨，重启会再恢复）。
+        if not warmup_task.done():
+            warmup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await warmup_task
 
 
 app = FastAPI(

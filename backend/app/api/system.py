@@ -24,6 +24,7 @@ from ..runtime import registry
 from ..runtime import titles
 from ..settings import get_settings
 from ..transport.sse import sse_stream
+from ..warmup import warmup_state
 from .auth import current_user, owner_id_for, require_admin, require_owned_strict
 
 router = APIRouter(tags=["system"])
@@ -249,7 +250,13 @@ async def set_context_settings(
 
 @router.get("/health")
 async def health() -> dict:
-    return {"status": "ok", "version": __version__}
+    # warmup：P1 启动预热进度（技能扫描 / 内置 MCP / 协作恢复是否完成）。
+    # 只加不改——老壳 / 老 CI 不读这个字段，行为与以前完全一致。
+    return {
+        "status": "ok",
+        "version": __version__,
+        "warmup": warmup_state.as_dict(),
+    }
 
 
 # --- 记忆系统（Basic Memory）设置 ----------------------------------------------

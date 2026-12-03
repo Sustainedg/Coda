@@ -181,6 +181,17 @@ jobs:
           Write-Host "--- stderr ---"; Get-Content smoke-err.txt -ErrorAction SilentlyContinue
           if ($p.ExitCode -ne 0) { throw "冒烟失败：退出码 $($p.ExitCode)" }
 
+          # P3/M4 冒烟断言（方案 §10）：打包版必须走方案 A（mode=bundled）、
+          # 不建 venv、不产生 install.log——断网首启零联网的机器级保证。
+          $userData = Join-Path $env:APPDATA 'Coda'
+          $startupLog = Join-Path $userData 'startup.log'
+          if (-not (Test-Path $startupLog)) { throw "冒烟断言失败：startup.log 不存在（$startupLog）" }
+          $startup = Get-Content $startupLog -Raw
+          if ($startup -notmatch 'runtime done mode=bundled') { throw "冒烟断言失败：未走内置运行时（应 mode=bundled）" }
+          if (Test-Path (Join-Path $userData 'python\venv')) { throw "冒烟断言失败：打包版不应创建 venv" }
+          if (Test-Path (Join-Path $userData 'install.log')) { throw "冒烟断言失败：打包版不应产生 install.log（有 pip 行为）" }
+          Write-Host "✓ 冒烟断言通过：mode=bundled、无 venv、无 install.log"
+
       - name: 冒烟启动（macOS）
         if: matrix.target == 'mac'
         working-directory: desktop

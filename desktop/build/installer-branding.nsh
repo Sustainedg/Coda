@@ -1,10 +1,12 @@
 ; 安装向导的自定义入口 —— 由 electron-builder 的 nsis.include 引入。
 ;
-; 做三件事：
+; 做四件事：
 ;   1. 补一页品牌欢迎页（默认向导没有 welcome page）；
 ;   2. 固定「仅当前用户」安装；
 ;   3. 在「选择安装位置」之后插一页「数据目录」，让 C 盘空间不足的用户
-;      在安装时就能把数据放到其他磁盘（写 userData/desktop-settings.json）。
+;      在安装时就能把数据放到其他磁盘（写 userData/desktop-settings.json）；
+;   4. 安装文件落盘后跑 `Coda.exe --prewarm`：物化后端、校验运行时、预编译字节码，
+;      把首启才做的静态准备前移到安装期。
 ;
 ; 为什么数据目录页只在首次安装出现：
 ;   - 自动更新（`--updated`）/ 静默安装（`/S`）不打扰用户；
@@ -126,6 +128,7 @@ FunctionEnd
 
 ; 安装文件全部落盘后执行：把用户的选择写进 userData/desktop-settings.json。
 ; 空值（更新 / 静默 / 用户留空）不写，应用继续用默认目录。
+; 末尾接「安装期预热」（P2/M3）：Coda.exe --prewarm，失败静默（首启补做）。
 !macro customInstall
   ${If} $CodaDataDir != ""
     ; Windows 反斜杠换成 JSON 友好的正斜杠；应用侧 path.resolve 会归一成平台路径。
@@ -152,6 +155,30 @@ FunctionEnd
       ; UTF-16LE + BOM：中文用户名 / 中文目录在安装器里最稳；应用读取时兼容 UTF-8 与 UTF-16LE。
       FileWriteUTF16LE /BOM $R0 "$R4"
       FileClose $R0
+    ${EndIf}
+  ${EndIf}
+
+  ; ---- 安装期预热（P2/M3）：物化后端 + 校验方案 A + compileall 预编译 ----
+  ; ExecWait 无超时参数，等待上限由 prewarm 进程内部自律（各步超时之和 ≈ 70s，§7.1）。
+  ; 失败静默：首启会补做同样的工作，安装结果不受影响。CODA_DESKTOP_PREWARM=0 跳过
+  ; （回滚开关，§十一）。--updated（静默更新）同样执行：新版本代码需要重新物化。
+  ${If} $CodaDataDir != ""
+    ReadEnvStr $R5 "CODA_DESKTOP_PREWARM"
+    ${If} $R5 == "0"
+      DetailPrint "跳过安装期预热（CODA_DESKTOP_PREWARM=0）"
+    ${ElseIf} ${FileExists} "$INSTDIR\${PRODUCT_FILENAME}.exe"
+      DetailPrint "正在预热（物化后端与预编译，最多约 1 分钟）…"
+      ExecWait '"$INSTDIR\${PRODUCT_FILENAME}.exe" --prewarm' $0
+      DetailPrint "预热结束（退出码 $0，失败可忽略——首次启动会自动补做）"
+    ${EndIf}
+  ${Else}
+    ReadEnvStr $R5 "CODA_DESKTOP_PREWARM"
+    ${If} $R5 != "0"
+    ${AndIf} ${FileExists} "$INSTDIR\${PRODUCT_FILENAME}.exe"
+      ; 数据目录留空 / 静默 / 更新安装：同样预热（物化不依赖数据目录的选择）
+      DetailPrint "正在预热（物化后端与预编译，最多约 1 分钟）…"
+      ExecWait '"$INSTDIR\${PRODUCT_FILENAME}.exe" --prewarm' $0
+      DetailPrint "预热结束（退出码 $0，失败可忽略——首次启动会自动补做）"
     ${EndIf}
   ${EndIf}
 !macroend

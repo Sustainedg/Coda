@@ -34,6 +34,26 @@ Electron 主进程（薄壳）
 | `node/global/` | npm 全局安装前缀（内核 CLI 装在这里）+ `node/cache/` | 内核需要重装，不影响对话数据 |
 | `releases/` | 后端版本目录 + `current` 指针（复用主项目自更新机制）；版本目录内包含 `backend/`、`frontend/dist/` 与 **`scripts/mcp/`**（内置 MCP 脚本） | 回滚历史丢失，不影响运行 |
 
+**诊断日志（userData 根目录，排障第一现场）**：
+
+| 文件 | 内容 | 写入策略 |
+| --- | --- | --- |
+| `startup.log` | 启动埋点：各阶段时间戳与耗时（layout / bootstrap / runtime / spawn / health）、失败阶段 | 每次启动覆盖写；上一轮内容轮转进 `startup.last.log`（只保留最近一次） |
+| `backend.log` | 后端 stdout / stderr 全量（uvicorn + FastAPI 启动日志、异常堆栈） | 追加写，每次启动带分隔头（时间 / 壳版本 / 端口 / python 路径）；5MB × 2 轮转（`.log.1`） |
+| `install.log` | pip / venv 子进程完整输出 + 方案 A 未命中原因（`scheme A miss: reason=…` + expected/actual 指纹） | 依赖安装失败或 A 未命中时追加写 |
+| `prewarm.log` | 安装期预热日志：各步耗时、方案 A 校验结果、compileall 结果 | 每次安装（含静默 / 更新）覆盖写；失败可忽略——首启自动补做 |
+
+**环境变量开关**（部署侧按需设置）：
+
+| 变量 | 作用 |
+| --- | --- |
+| `CODA_OFFLINE=1` | 禁止在线 pip 兜底：依赖不就绪直接报错（离线部署防「静默联网超时挂住」） |
+| `CODA_ALLOW_NO_WHEELHOUSE=1` | 构建期显式接受「wheelhouse 为空」（日志声明离线兜底不可用） |
+| `CODA_DESKTOP_PREWARM=0` | 安装器跳过预热（回滚开关），首启自动补做 |
+| `CODA_HEALTH_TIMEOUT_MS` | 健康检查总超时（默认 180000） |
+
+**诊断信息**：`build/python-runtime/<arch>/runtime-manifest.json` 随包分发（Python 版本 / requirements sha256 / wheel 数 / 平台），客服核对安装包与现场环境用。
+
 > **路径归属**：安装路径只决定安装包模板在哪（`resources/app-backend`）；首启 / 升级时
 > 由 `bootstrap.ts` 原样物化到 userData 的 `releases/<版本>/`，之后后端与内置 MCP 都从
 > 版本目录运行，**与安装路径脱钩**。数据目录设置只改 `CODA_DATA_DIR`（`data/`），
@@ -381,6 +401,10 @@ xcrun stapler validate "Coda.app"                    # 确认已装订
 
 | 症状 | 先看 |
 | --- | --- |
+| 启动弹「启动失败」弹窗 | 弹窗里已带**失败阶段**与全部日志路径；按阶段对号入座：`runtime` 阶段才考虑删 `python/venv` 重建，`health` / `spawn` 阶段看 `backend.log` 堆栈（与 Python 依赖无关，删运行时没用）。详细埋点看 `startup.log`，上一轮看 `startup.last.log` |
+| 启动卡「等待服务就绪」超过 1 分钟后成功 | 慢机器 / 内核技能播种慢属**正常等待**（健康检查默认 180 秒，期间启动页显示已等待秒数）；要放宽设 `CODA_HEALTH_TIMEOUT_MS`。若最终失败，`backend.log` 里有具体原因 |
+| 安装后**首次**启动 20–30 秒、第二次起 7 秒左右 | 杀软实时扫描对数千 `.pyc`/`.pyd` 首次读取的逐个检查（2026-12-03 实测定案，代码无责）：给杀软加排除目录 `%APPDATA%\Coda` 与安装目录即可让首启也快；属一次性成本，二启自然恢复 |
+| `backend.log` 报 `cannot import name ... from 'typing_extensions'`（路径是 `AppData\Roaming\Python\Python311\...`） | **用户级 Python 包污染**：客户机 `pip install --user` 装过的旧包会排在内置 site-packages 之前遮蔽打包依赖（2026-12-03 实战案例）。0.1.12 修复版已给后端子进程加 `PYTHONNOUSERSITE=1` 并清空 `PYTHONHOME/PYTHONPATH`，升级即愈；老版本应急可删 `%APPDATA%\Python\Python311\site-packages` 里冲突的包（对话数据不受影响） |
 | 启动报 `EPERM: operation not permitted, symlink 'V…' -> …\current` | **旧壳的 bug**（v0.1.3 及以前用 `fs.symlinkSync(..., 'dir')`，Windows 普通用户没权限）：升级到改用 junction 的修复版即可。旧包自救：开启「开发者模式」或以管理员启动一次，也可手动<br>`mklink /J "%APPDATA%\Coda\releases\current" "%APPDATA%\Coda\releases\V0.1.3"` |
 | 首启仍停在「安装后端依赖」（正常应秒开）/ 报 `ProxyError ... Cannot connect to proxy`（10053/10060） | 先看启动日志里的 `Python 运行时：bundled` 还是 `venv`：`venv` 说明内置依赖指纹没对上（开发模式 / resources 被改），走了兜底。若在在线安装阶段失败：Windows 系统代理残留（代理软件退出后注册表设置还在），关闭「设置 → 网络和 Internet → 代理」或启动代理软件；应用会自动绕过连不上的系统代理重试一次。仍失败看 `%APPDATA%\Coda\install.log`，按上面两个环境变量配镜像 / 代理。`userData/python/venv` 可整目录删掉重建（对话数据不受影响） |
 | 启动日志出现 `无法创建 current 目录链接` | 文件系统不支持重解析点（FAT/exFAT、部分网络盘）或被安全软件拦截：应用会降级为直接从版本目录运行（后端一键更新不可用，桌面端本来走整包更新），不影响使用 |

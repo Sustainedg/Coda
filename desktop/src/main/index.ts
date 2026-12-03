@@ -8,6 +8,8 @@
  * → IM 在线、工单协作、生成中的回复都不中断。
  */
 import { app, BrowserWindow, Tray, Menu, dialog, ipcMain, shell, nativeTheme } from 'electron';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { findFreePort, isPortInUse } from './ports';
@@ -23,6 +25,10 @@ import {
   prepareDataDir,
   saveDataDir,
   installLogPath,
+  backendLogPath,
+  startupLogPath,
+  startupLastLogPath,
+  prewarmLogPath,
   pythonRuntimeDir,
 } from './paths';
 import {
@@ -44,6 +50,75 @@ import {
  * 因此这里刻意不碰任何 GUI 设施，避免无头环境里卡在窗口初始化上。
  */
 const smokeMode = process.env.CODA_DESKTOP_SMOKE === '1';
+
+/**
+ * 安装期预热模式（P2/M3）：NSIS 的 customInstall 在文件解压完成后以
+ * `Coda.exe --prewarm` 调起（ExecWait），把「首启才做的静态准备」前移到安装期：
+ * 物化后端到 releases/<版本>、校验方案 A、用内嵌解释器 compileall 预编译字节码。
+ * 不建窗口 / 托盘、不起后端、不初始化数据库、绝不 pip——安装器环境不可假设能联网。
+ * 失败只写 prewarm.log 并退出 1：首启会原样补做，安装结果不受影响。
+ */
+const prewarmMode = process.argv.includes('--prewarm');
+
+// ---- P0：启动阶段跟踪 + 耗时埋点（startup.log） ----
+
+/** 启动阶段标识：失败弹窗按阶段给出可操作的建议（§5.3），日志按阶段落时间戳。 */
+type StartupStage =
+  | 'layout'    // 目录布局
+  | 'bootstrap' // 物化后端代码
+  | 'runtime'   // Python 运行时（含 venv / deps 兜底）
+  | 'spawn'     // 起后端进程
+  | 'health';   // 健康检查
+
+/** 当前阶段（进入即更新）；失败弹窗据此选建议文案。 */
+let startupStage: StartupStage = 'layout';
+
+/** 进入某阶段：更新状态 + 打一行埋点。 */
+function enterStage(stage: StartupStage): void {
+  startupStage = stage;
+  logStartupLine(`${stage} …`);
+}
+
+/**
+ * 启动埋点日志（startup.log，每次启动覆盖写；上一轮轮转成 startup.last.log）。
+ *
+ * 行格式：`[ISO 时间] 消息`。写失败静默——埋点是观测，绝不能反过来拦住启动。
+ */
+function logStartupLine(message: string): void {
+  try {
+    fs.appendFileSync(startupLogPath(), `[${new Date().toISOString()}] ${message}\n`);
+  } catch {
+    /* userData 不可写等极端情况：埋点失败不影响启动 */
+  }
+}
+
+/** 带耗时的埋点（计算相对 anchor 的毫秒数）。 */
+function logStartupElapsed(message: string, anchor: number): void {
+  logStartupLine(`${message} (${Date.now() - anchor}ms)`);
+}
+
+/** 新一轮启动：把上一轮 startup.log 轮转成 startup.last.log，自己从空白开始。 */
+function rotateStartupLog(): void {
+  try {
+    const current = startupLogPath();
+    if (fs.existsSync(current)) {
+      try {
+        fs.rmSync(startupLastLogPath());
+      } catch {
+        /* 旧 last 不存在：正常 */
+      }
+      fs.renameSync(current, startupLastLogPath());
+    }
+  } catch {
+    /* 轮转失败不拦启动 */
+  }
+}
+
+/** 启动页进度文案（含秒数回显；P0 的「等待可观测」落点）。 */
+function sendProgressStage(message: string): void {
+  sendProgress(message);
+  logStartupLine(`progress: ${message}`);
+}
 
 /** 冒烟模式的总看门狗：卡住也要以非零退出，绝不让 CI 任务挂到超时。 */
 const SMOKE_TIMEOUT_MS = 10 * 60 * 1000;
@@ -353,12 +428,180 @@ let restartWatcher: NodeJS.Timeout | null = null;
 // ---- 单实例锁：两个后端抢同一个 SQLite 文件是不可接受的 ----
 if (!app.requestSingleInstanceLock()) {
   app.quit();
+} else if (prewarmMode) {
+  // prewarm 不走 main()：不建窗口 / 托盘 / IPC，最小依赖跑完就退。
+  // 单实例锁已在上面拿过——拿不到说明应用正在运行，上面 app.quit() 兜底退出 0。
+  void runPrewarm();
 } else {
   app.on('second-instance', () => {
     // 有人想开第二个实例 → 把现有窗口唤到前台
     showMainWindow();
   });
   void main();
+}
+
+/**
+ * 安装期预热（P2/M3，方案 §7.1）：各步超时之和 = NSIS ExecWait 的实际等待上限
+ * （ExecWait 没有超时参数，只能靠本进程自律退出）。失败不抛——写 prewarm.log、
+ * 退出 1，首启会补做同样的工作。
+ */
+async function runPrewarm(): Promise<void> {
+  await app.whenReady();
+  const logPath = prewarmLogPath();
+  const lines: string[] = [];
+  const log = (message: string): void => {
+    const line = `[${new Date().toISOString()}] ${message}`;
+    lines.push(line);
+    process.stdout.write(`[prewarm] ${message}\n`);
+  };
+  let exitCode = 0;
+  let ranDir: string | null = null;
+  const totalAnchor = Date.now();
+  log(`开始 prewarm shell=${app.getVersion()}`);
+
+  const withTimeout = async (
+    name: string,
+    ms: number,
+    job: () => void | Promise<void>,
+  ): Promise<void> => {
+    const anchor = Date.now();
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      await Promise.race([
+        Promise.resolve().then(job),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${name} 超时（${ms}ms）`)), ms);
+          timer.unref();
+        }),
+      ]);
+      log(`${name} 完成（${Date.now() - anchor}ms）`);
+    } catch (err) {
+      exitCode = 1;
+      log(`${name} 失败：${(err as Error).message}`);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  try {
+    // ① 目录布局（5s）：建 data / releases / python / node 目录
+    await withTimeout('layout', 5_000, () => ensureLayout());
+    // ② 物化后端（30s）：57MB 拷贝，机械盘 / 杀软扫描下会慢，
+    //    这是「安装多花几十秒换首启秒开」的显式交换
+    await withTimeout('bootstrap', 30_000, () => {
+      const boot = bootstrapBundledBackend();
+      log(`物化完成 releases/${path.basename(boot.ranDir)} firstBoot=${boot.firstBoot}`);
+      ranDir = boot.ranDir;
+    });
+  } catch (err) {
+    log(`prewarm 前置步骤异常：${(err as Error).message}`);
+    exitCode = 1;
+  }
+
+  const materialized = ranDir;
+  if (materialized) {
+    // ③ 方案 A 校验（5s）：内置解释器 + 关键依赖 + 指纹。
+    //    失败不 pip，只写日志给首启兜底提示。
+    await withTimeout('scheme-a-check', 5_000, () => checkSchemeA(materialized, log));
+    // ④ 字节码预编译（30s）：用内嵌解释器 compileall，失败忽略（首次 import 会自己编译）
+    await withTimeout('compileall', 30_000, () => runCompileAll(materialized, log));
+  }
+
+  log(`prewarm 结束 exit=${exitCode}（总耗时 ${Date.now() - totalAnchor}ms）`);
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    fs.writeFileSync(logPath, `${lines.join('\n')}\n`);
+  } catch {
+    /* prewarm.log 写不进去不能改变退出码——安装器只关心进程退出码 */
+  }
+  app.exit(exitCode);
+}
+
+/**
+ * 方案 A 三要素校验（§7.1）：解释器在、关键包在、指纹一致。
+ * 任何一项不满足都只记日志：安装期绝不 pip（可能无网），首启会走 venv + wheelhouse 兜底。
+ */
+function checkSchemeA(ranDir: string, log: (message: string) => void): void {
+  const bundledRoot = path.join(process.resourcesPath, 'python-runtime', 'python');
+  if (!fs.existsSync(pythonRuntimeExe(bundledRoot))) {
+    log(`方案 A 校验：内置解释器缺失 ${bundledRoot}（首启将走 venv 兜底，预计多花 1–3 分钟）`);
+    return;
+  }
+  const sitePackages = process.platform === 'win32'
+    ? path.join(bundledRoot, 'Lib', 'site-packages')
+    : path.join(bundledRoot, 'lib', 'python3.11', 'site-packages');
+  const required = ['fastapi', 'uvicorn', 'sqlalchemy', 'aiosqlite', 'pydantic', 'httpx'];
+  const missing = required.filter((name) => !fs.existsSync(path.join(sitePackages, name)));
+  if (missing.length > 0) {
+    log(`方案 A 校验：site-packages 缺 ${missing.join(' / ')}（首启将走 venv 兜底）`);
+    return;
+  }
+  const stampFile = path.join(bundledRoot, '.requirements-stamp');
+  const stamp = (() => {
+    try {
+      return fs.readFileSync(stampFile, 'utf8').trim();
+    } catch {
+      return '';
+    }
+  })();
+  const requirements = path.join(ranDir, 'backend', 'requirements.txt');
+  const wanted = requirementsSha256(requirements);
+  if (!stamp || !wanted || stamp !== wanted) {
+    log(
+      `方案 A 校验：指纹不匹配 stamp=${stamp.slice(0, 12) || '缺失'} ` +
+        `expected=${wanted.slice(0, 12) || '不可读'}（首启将走 venv 兜底）`,
+    );
+    return;
+  }
+  log('方案 A 校验：通过（首启零 pip 零联网）');
+}
+
+/** Windows / unix 各自的解释器可执行文件相对路径。 */
+function pythonRuntimeExe(bundledRoot: string): string {
+  return process.platform === 'win32'
+    ? path.join(bundledRoot, 'python.exe')
+    : path.join(bundledRoot, 'bin', 'python3.11');
+}
+
+/** requirements.txt 的 sha256（与 pythonRuntime.ts 的判据一致）。 */
+function requirementsSha256(file: string): string {
+  try {
+    return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 用内嵌解释器 compileall 预编译后端与 MCP 脚本（§7.3）：
+ * 只用内嵌 3.11，保证 .pyc magic 与运行时一致；失败忽略（首次 import 会自己编译）。
+ */
+function runCompileAll(ranDir: string, log: (message: string) => void): void {
+  const python = pythonRuntimeExe(path.join(process.resourcesPath, 'python-runtime', 'python'));
+  if (!fs.existsSync(python)) {
+    log('compileall 跳过：内嵌解释器不可用');
+    return;
+  }
+  const targets = [
+    path.join(ranDir, 'backend'),
+    path.join(ranDir, 'scripts', 'mcp'),
+  ].filter((dir) => fs.existsSync(dir));
+  if (targets.length === 0) return;
+  try {
+    // 同步跑：prewarm 本来就是短命进程，异步化只会拖长 ExecWait 等待。
+    const result = spawnSync(python, ['-m', 'compileall', '-q', ...targets], {
+      timeout: 30_000,
+      windowsHide: true,
+      encoding: 'utf8',
+    });
+    if (result.status === 0) {
+      log('compileall 完成（backend + scripts/mcp）');
+    } else {
+      log(`compileall 非零退出 status=${result.status}（忽略，首次 import 会自己编译）`);
+    }
+  } catch (err) {
+    log(`compileall 失败（忽略）：${(err as Error).message}`);
+  }
 }
 
 async function main(): Promise<void> {
@@ -382,10 +625,21 @@ async function main(): Promise<void> {
     createWindow();
   }
 
+  // 新一轮启动的埋点从空白开始（上一轮已在 rotateStartupLog 里轮转成 startup.last.log）
+  rotateStartupLog();
+  const bootAnchor = Date.now();
+  logStartupLine(`app.ready shell=${app.getVersion()} platform=${process.platform}`);
+  // 进度文案统一走埋点（sendProgressStage），各阶段都用这个入口
+  const progress = sendProgressStage;
+  progress('正在初始化…');
+
   try {
     // 目录布局：数据目录 / Python 运行时 / 版本目录都要在起后端之前建好。
     // 放进 try 里：创建失败要弹「启动失败」并带上具体路径与原因，不能静默卡在启动页。
+    const stageAnchor = Date.now();
+    enterStage('layout');
     ensureLayout();
+    logStartupElapsed('layout done', stageAnchor);
     // 启动自检：内核安装（npm）与内核本身都靠内置 Node，缺了要在日志里一眼看到，
     // 否则用户只会拿到「未找到命令 node」这种没有指向的报错。
     // 注意打印的是**可执行文件目录**，与 PATH 里实际前置的目录保持一致。
@@ -394,27 +648,54 @@ async function main(): Promise<void> {
       `[desktop] 内置 Node：${bundledNodeBinDir() ?? '未找到（回退到系统 PATH）'}` +
         `${nodeVersion ? ` / ${nodeVersion}` : ''}\n`,
     );
-    // ⓪ 首启物化：安装包内置代码 → releases/<版本>/（托管模式布局，自更新的地基）
-    const { ranDir } = bootstrapBundledBackend();
+    // ⓪ 首启 / 整包升级后物化：安装包内置代码 → releases/<版本>/（托管模式布局，自更新的地基）
+    const bootstrapAnchor = Date.now();
+    enterStage('bootstrap');
+    const { ranDir, firstBoot } = bootstrapBundledBackend();
+    logStartupElapsed(`bootstrap done version=${path.basename(ranDir)} firstBoot=${firstBoot}`, bootstrapAnchor);
     // ① 端口：首选 8010（和其他宿主一致），被占则退到随机空闲端口
     backendPort = await pickPort();
     // ② Python 运行时：打包版优先用内置解释器（依赖已预装，零网络、零拷贝）；
     // 只有指纹对不上 / 开发模式才回退到 venv + 离线 wheelhouse / 在线 pip。
     // 依赖清单从实际运行目录取：packaged 下就是 releases/<版本>，不依赖 current 指针。
-    const runtime = await ensurePythonRuntime(ranDir, (p) => sendProgress(p.message));
+    const runtimeAnchor = Date.now();
+    enterStage('runtime');
+    const runtime = await ensurePythonRuntime(ranDir, (p) => progress(p.message));
+    logStartupElapsed(`runtime done mode=${runtime.mode}`, runtimeAnchor);
     process.stdout.write(`[desktop] Python 运行时：${runtime.mode}\n`);
     // ③ 起后端（cwd 留在 ranDir，保持与 entrypoint.sh 的 exec 行为一致）
-    sendProgress('启动后端服务…');
+    progress('启动后端服务…');
+    enterStage('spawn');
     backend = spawnBackend({
       port: backendPort,
       backendRoot: path.join(ranDir, 'backend'),
       python: runtime.python,
       localSessionToken,
+      shellVersion: app.getVersion(),
     });
-    // ④ 健康检查门控
-    sendProgress('等待服务就绪…');
-    const { version } = await waitForHealth(backendPort, { timeoutMs: 60_000 });
-    sendProgress('就绪');
+    logStartupLine(`backend spawned pid=${backend.child.pid ?? 'unknown'} port=${backendPort}`);
+    // ④ 健康检查门控（进程感知：进程活着就等，退出立即失败；默认 180s / 环境变量可调）
+    progress('等待服务就绪…');
+    enterStage('health');
+    const healthAnchor = Date.now();
+    let lastWaitedReport = 0;
+    const { version } = await waitForHealth(backendPort, {
+      isAlive: () => backend?.isAlive() ?? false,
+      exitCode: () => backend?.child.exitCode ?? null,
+      onProgress: (waited) => {
+        // 每秒把等待时长回显到启动页（「等待服务就绪… 12s」），日志 5 秒一行
+        if (waited !== lastWaitedReport) {
+          lastWaitedReport = waited;
+          progress(`等待服务就绪… ${waited}s`);
+          if (waited % 5 === 0) {
+            logStartupLine(`health waiting (${waited}s)`);
+          }
+        }
+      },
+    });
+    logStartupElapsed(`health ok version=${version}`, healthAnchor);
+    progress('就绪');
+    logStartupLine(`startup complete (${Date.now() - bootAnchor}ms)`);
     if (smokeMode) {
       // 本机免登录链路也纳入冒烟：带壳注入的令牌请求 /api/auth/me 必须 200，
       // 不带令牌仍应 401 —— 证明「免登录」没有把鉴权拆掉。
@@ -456,12 +737,17 @@ async function main(): Promise<void> {
     setupAutoUpdate();
   } catch (err) {
     startupError = `${(err as Error).message ?? err}`;
+    logStartupLine(`startup failed at stage=${startupStage}: ${startupError}`);
     if (smokeMode) {
       process.stderr.write(`[desktop] smoke failed: ${startupError}\n`);
       await backend?.stop();
       app.exit(1);
       return;
     }
+    // 失败收尾：先把后端进程停掉再弹窗，绝不留「弹窗了但 python.exe 还在写文件」的僵尸
+    // （V0.1.9 现场的「弹窗后 %APPDATA%\Coda 仍在持续写文件」就是这个问题）。
+    await backend?.stop(2_000);
+    backend = null;
     showFatal(`启动失败：${startupError}`);
   }
 }
@@ -634,19 +920,57 @@ function showMainWindow(): void {
   mainWindow.focus();
 }
 
-/** 致命错误：弹窗告知并保留窗口可看日志（铁律 11：显式暴露）。 */
+/**
+ * 按启动阶段给出可操作建议（P0 §5.3）：不同阶段失败的处理方式完全不同，
+ * 「一律建议删 Python 运行时」会把 health 阶段的用户带偏（问题根本不在依赖）。
+ */
+function stageAdvice(stage: StartupStage): { label: string; advice: string } {
+  switch (stage) {
+    case 'layout':
+    case 'bootstrap':
+      return {
+        label: '安装目录 / 数据目录阶段',
+        advice: '请检查磁盘空间、目录写权限（或安全软件拦截）；也可设置环境变量 CODA_DATA_DIR 指向可写目录。',
+      };
+    case 'runtime':
+      return {
+        label: 'Python 运行时阶段',
+        advice: '依赖安装失败时才需要删除 Python 运行时目录重建（对话数据不受影响）；完整输出见安装日志。',
+      };
+    case 'spawn':
+    case 'health':
+      return {
+        label: '后端服务阶段',
+        advice: '请查看后端日志定位具体报错；此阶段与 Python 依赖无关，删除运行时目录通常没有帮助。',
+      };
+    default:
+      return { label: '未知阶段', advice: '请把下方日志文件提供给支持人员。' };
+  }
+}
+
+/** 致命错误：弹窗告知失败阶段与日志路径，关闭后退出（铁律 11：显式暴露）。 */
 function showFatal(message: string): void {
-  void dialog.showMessageBox({
-    type: 'error',
-    title: 'Coda 启动失败',
-    message,
-    detail: [
-      `数据目录：${dataDir()}`,
-      `Python 运行时：${pythonRuntimeDir()}`,
-      `安装日志：${installLogPath()}`,
-      '删除 Python 运行时目录后重启即可重建（对话数据不受影响）。',
-    ].join('\n'),
-  });
+  const stage = stageAdvice(startupStage);
+  void dialog
+    .showMessageBox({
+      type: 'error',
+      title: 'Coda 启动失败',
+      message,
+      detail: [
+        `失败阶段：${stage.label}`,
+        `数据目录：${dataDir()}`,
+        `Python 运行时：${pythonRuntimeDir()}`,
+        `后端日志：${backendLogPath()}`,
+        `启动日志：${startupLogPath()}`,
+        `安装日志：${installLogPath()}`,
+        '',
+        stage.advice,
+      ].join('\n'),
+    })
+    .finally(() => {
+      // 弹窗关闭后彻底退出：此时无托盘、窗口不可用，留着只是隐藏进程占端口
+      app.quit();
+    });
 }
 
 // ---- 托盘 ----

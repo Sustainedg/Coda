@@ -163,8 +163,23 @@ const stamp = createHash('sha256').update(fs.readFileSync(requirements)).digest(
 fs.writeFileSync(path.join(runtimeRoot, '.requirements-stamp'), stamp);
 fs.writeFileSync(path.join(wheelhouse, '.requirements-stamp'), stamp);
 
+// ---- 4. 运行时清单（P3/M4，§8.3）：客服 /「关于」页诊断信息的机器可读来源 ----
+const wheelFiles = fs.readdirSync(wheelhouse).filter((f) => f.endsWith('.whl'));
+const manifest = {
+  python: PY_VERSION,
+  requirements_sha256: stamp,
+  built_at: new Date().toISOString(),
+  wheelhouse: wheelFiles.length,
+  platform: target,
+};
+fs.writeFileSync(
+  path.join(buildDir, 'python-runtime', spec.arch, 'runtime-manifest.json'),
+  `${JSON.stringify(manifest, null, 2)}\n`,
+);
+
 console.log(
   `✓ Python 依赖就绪（${target}${native ? '' : '，跨架构安装'}）\n` +
     `  运行时：${path.relative(desktopRoot, runtimeRoot)}\n` +
-    `  wheelhouse：${path.relative(desktopRoot, wheelhouse)}（${fs.readdirSync(wheelhouse).length - 1} 个 wheel）`,
+    `  wheelhouse：${path.relative(desktopRoot, wheelhouse)}（${wheelFiles.length} 个 wheel）\n` +
+    `  manifest：python-runtime/${spec.arch}/runtime-manifest.json`,
 );

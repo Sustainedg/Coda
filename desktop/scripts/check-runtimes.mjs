@@ -89,6 +89,67 @@ for (const target of requested) {
     );
     failed = true;
   }
+
+  // ---- P3/M4 深度校验：方案 A 的三要素（关键包 / 指纹 / wheelhouse）----
+  // 只在 Python 运行时已 fetch 的目标上执行；任何一项不满足都让构建红——
+  // 坏包能装能开、首启才炸（或静默联网），那时已经到客户机了。
+  const pyRoot = path.join(BUILD, 'python-runtime', arch, 'python');
+  if (fs.existsSync(pyRoot)) {
+    const sitePackages = target.startsWith('win-')
+      ? path.join(pyRoot, 'Lib', 'site-packages')
+      : path.join(pyRoot, 'lib', 'python3.11', 'site-packages');
+    const REQUIRED_PKGS = [
+      'fastapi', 'uvicorn', 'starlette', 'sqlalchemy',
+      'aiosqlite', 'pydantic', 'pydantic_core', 'httpx',
+    ];
+    const missingPkgs = REQUIRED_PKGS.filter((name) => !fs.existsSync(path.join(sitePackages, name)));
+    if (missingPkgs.length > 0) {
+      console.error(
+        `✗ ${target} / site-packages 缺关键包：${missingPkgs.join('、')}\n` +
+          `  重跑：node scripts/prepare-python-deps.mjs ${target}`,
+      );
+      failed = true;
+    } else {
+      console.log(`✓ ${target} / site-packages 关键包齐全（${REQUIRED_PKGS.length} 个）`);
+    }
+
+    // 指纹：.requirements-stamp 必须等于 backend/requirements.txt 的 sha256
+    const requirements = path.resolve(BUILD, '..', '..', 'backend', 'requirements.txt');
+    let wanted = '';
+    try {
+      const { createHash } = await import('node:crypto');
+      wanted = createHash('sha256').update(fs.readFileSync(requirements)).digest('hex');
+    } catch {
+      /* requirements 不可读时跳过指纹校验（fetch 脚本会兜） */
+    }
+    const stampFile = path.join(pyRoot, '.requirements-stamp');
+    const actual = fs.existsSync(stampFile) ? fs.readFileSync(stampFile, 'utf8').trim() : '';
+    if (wanted && actual !== wanted) {
+      console.error(
+        `✗ ${target} / .requirements-stamp 指纹不匹配：stamp=${actual.slice(0, 12) || '缺失'} ` +
+          `expected=${wanted.slice(0, 12)}\n  重跑：node scripts/prepare-python-deps.mjs ${target}`,
+      );
+      failed = true;
+    } else if (wanted) {
+      console.log(`✓ ${target} / 依赖指纹一致（${wanted.slice(0, 12)}…）`);
+    }
+
+    // wheelhouse：离线兜底不可为空（除非显式声明降级）
+    const wheelhouse = path.join(BUILD, 'python-runtime', arch, 'wheelhouse');
+    const wheelCount = fs.existsSync(wheelhouse)
+      ? fs.readdirSync(wheelhouse).filter((f) => f.endsWith('.whl')).length
+      : 0;
+    if (wheelCount === 0 && process.env.CODA_ALLOW_NO_WHEELHOUSE !== '1') {
+      console.error(
+        `✗ ${target} / wheelhouse 为空：离线兜底不可用（方案 C 失效，A 不命中时只能联网）\n` +
+          `  重跑：node scripts/prepare-python-deps.mjs ${target}\n` +
+          `  显式接受降级（日志会声明「离线兜底不可用」）：CODA_ALLOW_NO_WHEELHOUSE=1`,
+      );
+      failed = true;
+    } else if (wheelCount > 0) {
+      console.log(`✓ ${target} / wheelhouse ${wheelCount} 个 wheel`);
+    }
+  }
 }
 
 if (failed) {

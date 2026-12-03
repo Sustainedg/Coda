@@ -4,6 +4,10 @@
  * 铁律 10：子进程要能优雅退出（SIGTERM + 超时强杀）；
  * Windows 上 uvicorn 不会自己杀孙子进程（CLI 内核），必须杀整棵树。
  *
+ * P0 起 stdout / stderr 除了转发主进程，还落盘到 userData/backend.log
+ * （追加写、每次启动带分隔头、5MB×2 轮转）—— GUI 启动时主进程 stdout 不可见，
+ * 失败只能靠日志文件定位（铁律 11）。
+ *
  * ⚠ execv 陷阱（selfupdate.py 的 schedule_restart 用 os.execv 原地重启）：
  * execv 保持同一个 PID —— 后端进程**不会退出**，Electron 看不到 exit 事件。
  * 因此本模块还提供 `watchRestart`：让主进程能感知「后端自己换了」
@@ -11,8 +15,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
-import * as path from 'node:path';
-import { dataDir, userDataRoot, venvPython } from './paths';
+import { dataDir, backendLogPath } from './paths';
 import { desktopRuntimeEnv } from './runtimeEnv';
 
 export interface SpawnOptions {
@@ -26,12 +29,71 @@ export interface SpawnOptions {
   python: string;
   /** 桌面本机会话令牌：后端据此放行本机页面，不关闭鉴权。 */
   localSessionToken: string;
+  /** 桌面壳版本（写进日志分隔头，方便对着 startup.log 找同一轮启动）。 */
+  shellVersion?: string;
 }
 
 export interface BackendHandle {
   child: ChildProcess;
-  /** 优雅停止：SIGTERM/杀树 + 宽限期后强杀。 */
+  /**
+   * 后端进程是否还在运行：spawn 成功且未退出。
+   * spawn 失败（AV 拦截等）不触发 exit 事件、exitCode 保持 null，必须单独跟踪，
+   * 否则健康检查会把「从没起来过的进程」当成「还在慢慢初始化」干等到总超时。
+   */
+  isAlive: () => boolean;
+  /** 优雅停止：SIGTERM/杀树 + 宽限期后强杀（Windows 直接 taskkill /T /F，无优雅期）。 */
   stop: (graceMs?: number) => Promise<void>;
+}
+
+/** 后端日志的单文件大小上限；超过就轮转（backend.log → backend.log.1，只保两份）。 */
+const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
+
+/**
+ * 按大小轮转：`backend.log` 超过 5MB 时把旧的挪成 `backend.log.1`（原 .1 丢弃）。
+ * 尽力而为——轮转失败绝不能影响启动，只打一行主进程日志。
+ */
+function rotateLogIfNeeded(file: string): void {
+  try {
+    const stat = fs.statSync(file);
+    if (stat.size < LOG_ROTATE_BYTES) return;
+    try {
+      fs.rmSync(`${file}.1`);
+    } catch {
+      /* 旧 .1 不存在：正常 */
+    }
+    fs.renameSync(file, `${file}.1`);
+  } catch {
+    /* 文件不存在（首启）：无需轮转 */
+  }
+}
+
+/**
+ * 打开后端日志写入流：先轮转，再追加一行分隔头（时间 / 壳版本 / 端口 / python）。
+ * 打不开就返回 null（启动页还能看，主进程 stdout 在 CI / 开发模式仍可见）。
+ */
+function openBackendLog(opts: SpawnOptions): fs.WriteStream | null {
+  const file = backendLogPath();
+  try {
+    rotateLogIfNeeded(file);
+    const stream = fs.createWriteStream(file, { flags: 'a' });
+    // 写流错误是**异步 'error' 事件**，try/catch 抓不到；没有监听器时 Node 会
+    // 把它当未处理异常抛出，直接带走主进程。埋点绝不能反过来拦住启动。
+    stream.on('error', (err) => {
+      process.stdout.write(
+        `[backend] 后端日志写入失败（${err.message}），后续仅转发主进程 stdout\n`,
+      );
+    });
+    stream.write(
+      [
+        `\n===== ${new Date().toISOString()} 后端启动 port=${opts.port} ` +
+          `shell=${opts.shellVersion ?? 'dev'} python=${opts.python} =====\n`,
+      ].join(''),
+    );
+    return stream;
+  } catch (err) {
+    process.stdout.write(`[backend] 日志文件打不开（${(err as Error).message}），仅转发主进程 stdout\n`);
+    return null;
+  }
 }
 
 /**
@@ -108,6 +170,14 @@ export function spawnBackend(opts: SpawnOptions): BackendHandle {
         CODA_DESKTOP_SESSION_TOKEN: opts.localSessionToken,
         CODA_REGISTRATION_OPEN: 'false',
         PYTHONUNBUFFERED: '1',
+        // 内置解释器的依赖版本必须自成一体：用户目录的 site-packages
+        // （%APPDATA%\Python\Python311\site-packages）默认排在内置 site-packages
+        // **之前**，客户机上残留的旧 typing_extensions 曾把打包的 4.16 遮蔽掉
+        // （anyio import sentinel 失败、后端秒退）。PYTHONNOUSERSITE=1 禁用该目录；
+        // PYTHONHOME/PYTHONPATH 一并清空，防外部注入破坏解释器的路径推导。
+        PYTHONNOUSERSITE: '1',
+        PYTHONHOME: '',
+        PYTHONPATH: '',
         // 继承用户 PATH：内核（claude / codex / gemini）与 node 要能被 provisioning 找到
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -119,14 +189,35 @@ export function spawnBackend(opts: SpawnOptions): BackendHandle {
   }
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
+  // 落盘 + 转发：GUI 启动时主进程 stdout 用户看不到，backend.log 是唯一现场。
+  // CI 冒烟（CODA_DESKTOP_SMOKE=1）与开发模式保持纯转发，日志照写不误。
+  const logStream = openBackendLog(opts);
   const log = (line: string): void => {
     process.stdout.write(`[backend] ${line}`);
+    if (logStream && !logStream.destroyed) {
+      logStream.write(`[backend] ${line}`);
+    }
   };
   child.stdout.on('data', log);
   child.stderr.on('data', log);
+  // spawn 失败（ENOENT / EACCES / AV 拦截）：没有 exit 事件，exitCode 也不会被置位。
+  // 单独跟踪「确实起过」，让健康检查能立即失败而不是干等总超时。
+  let spawnFailed = false;
+  child.on('error', (err) => {
+    spawnFailed = true;
+    log(`后端进程启动失败：${err.message}\n`);
+    if (logStream && !logStream.destroyed) {
+      logStream.end();
+    }
+  });
   child.on('exit', (code, signal) => {
     log(`后端进程退出 code=${code} signal=${signal}\n`);
+    if (logStream && !logStream.destroyed) {
+      logStream.end();
+    }
   });
+  const isAlive = (): boolean =>
+    !spawnFailed && child.exitCode === null && child.signalCode === null;
 
   /** 等子进程真正退出（或超时）；迁移数据目录前必须确保 SQLite 已释放文件。 */
   const waitExit = (ms: number): Promise<void> =>
@@ -164,15 +255,5 @@ export function spawnBackend(opts: SpawnOptions): BackendHandle {
       });
     });
   };
-  return { child, stop };
-}
-
-/** venv 是否就绪（python 可执行存在）——启动流程用。 */
-export function venvReady(): boolean {
-  return fs.existsSync(venvPython());
-}
-
-/** 辅助：日志文件路径（backend.log 固定放 userData，不跟自定义数据目录跑）。 */
-export function backendLogPath(): string {
-  return path.join(userDataRoot(), 'backend.log');
+  return { child, isAlive, stop };
 }

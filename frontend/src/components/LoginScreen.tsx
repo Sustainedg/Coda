@@ -107,7 +107,7 @@ export function LoginScreen({ config, onAuthed, mobile }: Props) {
             </label>
           )}
           <label className="field">
-            <span className="field-label">口令</span>
+            <span className="field-label">密码</span>
             <input
               className="input"
               type="password"

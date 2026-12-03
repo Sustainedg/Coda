@@ -1701,6 +1701,8 @@ code, pre, .mono { font-family: var(--mono); }
 .modal-backdrop { position: fixed; inset: 0; background: rgba(5, 4, 10, 0.72); backdrop-filter: blur(4px); display: flex; align-items: flex-start; justify-content: center; padding: 5vh 20px; z-index: 50; overflow: auto; }
 .modal { background: var(--bg-panel); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); box-shadow: var(--shadow); width: 100%; max-width: 720px; display: flex; flex-direction: column; max-height: 90vh; }
 .modal.wide { max-width: 860px; }
+/* 窄弹窗：选择列表一类的小面板（如对话页的「换智能体」），不必占满默认宽度 */
+.modal.narrow { max-width: 440px; }
 .modal-head { display: flex; align-items: center; gap: 12px; padding: 18px 22px; border-bottom: 1px solid var(--border); }
 .modal-title { font-size: 16px; }
 .modal-body { padding: 20px 22px; overflow: auto; display: flex; flex-direction: column; gap: 16px; }
@@ -1748,6 +1750,11 @@ code, pre, .mono { font-family: var(--mono); }
 .star-btn.on { color: var(--star); }
 
 /* 「换智能体」面板里的一行：头像 + 名字 / 内核 + 当前标记 */
+/* 名单容器：列表一长时内部滚动，弹窗整体不被撑到满屏 */
+.agent-pick-list {
+  display: flex; flex-direction: column; gap: 6px;
+  max-height: 48vh; overflow: auto; padding: 2px;
+}
 .agent-pick {
   display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
   padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm);
@@ -3191,7 +3198,7 @@ code, pre, .mono { font-family: var(--mono); }
     var(--bg);
 }
 .auth-card {
-  width: min(420px, 100%);
+  width: min(360px, 100%);
   display: flex;
   flex-direction: column;
   gap: 18px;

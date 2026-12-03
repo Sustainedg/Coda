@@ -163,6 +163,8 @@ export function ChatPage() {
   const [modelDraft, setModelDraft] = useState('')
   /** 模型面板里的搜索词：白名单一长串时按名字过滤，省得从头翻到尾 */
   const [modelQuery, setModelQuery] = useState('')
+  /** 换智能体面板里的搜索词：名单一长时按名字 / 内核过滤，省得从头翻到尾 */
+  const [agentQuery, setAgentQuery] = useState('')
   /** @ 召唤：输入 @ 后弹出的智能体选择浮层（null = 关闭），值为 @ 后的过滤词 */
   const [mentionQuery, setMentionQuery] = useState<string | null>(null)
   /** 本轮召唤的智能体 id：随下一条消息发出，发送即清空（一次性语义） */
@@ -841,6 +843,7 @@ export function ChatPage() {
 
   const openAgentPanel = () => {
     setScopePanel('agent')
+    setAgentQuery('')
     void api
       .listAgents()
       .then(setScopeAgents)
@@ -1459,6 +1462,7 @@ export function ChatPage() {
       {scopePanel === 'agent' && active && (
         <Modal
           title="换智能体"
+          extraClass="narrow"
           onClose={() => setScopePanel(null)}
           footer={
             <button className="btn ghost" onClick={() => setScopePanel(null)}>
@@ -1473,7 +1477,33 @@ export function ChatPage() {
             {scopeAgents.length === 0 && (
               <p className="dim small">正在加载智能体…（一个都没有的话，先到「智能体」页创建）</p>
             )}
-            {scopeAgents.map((agent) => {
+            {/* 搜索框：智能体一多时按名字 / 内核 / 网关过滤（大小写不敏感，子串匹配） */}
+            {scopeAgents.length > 0 && (
+              <input
+                className="input"
+                type="search"
+                value={agentQuery}
+                onChange={(event) => setAgentQuery(event.target.value)}
+                placeholder="搜索智能体…"
+                aria-label="搜索智能体"
+                autoFocus
+              />
+            )}
+            {(() => {
+              const query = agentQuery.trim().toLowerCase()
+              const matches = (agent: (typeof scopeAgents)[number]) =>
+                !query ||
+                [agent.name, agent.type_name ?? agent.type_id, agent.gateway_name]
+                  .filter(Boolean)
+                  .some((text) => String(text).toLowerCase().includes(query))
+              const visibleAgents = scopeAgents.filter(matches)
+              return (
+                <>
+                  {scopeAgents.length > 0 && visibleAgents.length === 0 && (
+                    <p className="dim small">没有匹配「{agentQuery.trim()}」的智能体</p>
+                  )}
+                  <div className="agent-pick-list">
+                    {visibleAgents.map((agent) => {
               const current = agent.id === active.agent_profile_id
               return (
                 <button
@@ -1505,9 +1535,13 @@ export function ChatPage() {
                     </span>
                   </span>
                   {current && <span className="pill ok">当前</span>}
-                </button>
+                  </button>
+                  )
+                })}
+                  </div>
+                </>
               )
-            })}
+            })()}
           </div>
         </Modal>
       )}

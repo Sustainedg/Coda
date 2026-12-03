@@ -5,10 +5,10 @@ import { AvatarUploader } from './AvatarUploader'
 import { useAuth } from './AuthGate'
 
 /**
- * 个人资料与口令。
+ * 个人资料与密码。
  *
  * 两端共用：桌面端在「设置 → 账号」，移动端是独立的「账号」页。鉴权关闭的部署里
- * 当前用户是虚拟管理员，这里只显示说明，不提供改口令 / 退出。
+ * 当前用户是虚拟管理员，这里只显示说明，不提供改密码 / 退出。
  */
 export function AccountPanel() {
   const { user, authEnabled, logout, refreshUser } = useAuth()
@@ -87,7 +87,7 @@ export function AccountPanel() {
       saveSession(result.access_token, user)
       setOldPassword('')
       setNewPassword('')
-      setPasswordMessage('口令已更新，下次登录请用新口令')
+      setPasswordMessage('密码已更新，下次登录请用新密码')
     } catch (e) {
       setPasswordError(e instanceof ApiError ? e.message : '修改失败')
     } finally {
@@ -205,7 +205,7 @@ export function AccountPanel() {
         <p className="dim small">
           长效凭据，供 MCP 服务器等脚本以你的身份调用平台接口（请求头带
           <span className="mono-sm"> Authorization: Bearer pat_…</span>）。与登录令牌互不影响，
-          修改口令时会被一并吊销。
+          修改密码时会被一并吊销。
           重新生成或吊销后，平台内置的「系统管理」MCP 会自动换一份新令牌，不用手动改配置。
         </p>
         {patNew ? (
@@ -255,11 +255,11 @@ export function AccountPanel() {
       </section>
 
       <section className="card account-card">
-        <h2 className="card-title">修改口令</h2>
+        <h2 className="card-title">修改密码</h2>
         <form className="stack" onSubmit={changePassword}>
           <div className="grid two">
             <label className="field">
-              <span className="field-label">当前口令</span>
+              <span className="field-label">当前密码</span>
               <input
                 className="input"
                 type="password"
@@ -270,7 +270,7 @@ export function AccountPanel() {
               />
             </label>
             <label className="field">
-              <span className="field-label">新口令</span>
+              <span className="field-label">新密码</span>
               <input
                 className="input"
                 type="password"
@@ -287,7 +287,7 @@ export function AccountPanel() {
           {passwordMessage && <div className="banner ok">{passwordMessage}</div>}
           <div className="row">
             <button className="btn" type="submit" disabled={passwordBusy}>
-              {passwordBusy ? '更新中…' : '更新口令'}
+              {passwordBusy ? '更新中…' : '更新密码'}
             </button>
           </div>
         </form>

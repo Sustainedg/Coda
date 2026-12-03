@@ -43,7 +43,7 @@ export function MobileSettingsPage({ version }: { version: string }) {
                 <span className="m-item-main">
                   <span className="m-item-title">{user.display_name || user.username}</span>
                   <span className="m-item-sub">
-                    {user.role === 'admin' ? '管理员' : '成员'} · 资料 / 口令 / 退出登录
+                    {user.role === 'admin' ? '管理员' : '成员'} · 资料 / 密码 / 退出登录
                   </span>
                 </span>
                 <span className="m-item-chevron">›</span>

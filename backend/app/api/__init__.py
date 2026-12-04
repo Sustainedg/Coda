@@ -7,6 +7,7 @@ from . import (
     agent_types,
     api_keys,
     auth,
+    backup,
     conversations,
     credentials,
     gateways,
@@ -45,6 +46,8 @@ api_router.include_router(task_cards_internal.router)
 # 外部模型网关：外部客户端带 API Key 调 /api/model-gateway/...（同样不进公开文档）。
 api_router.include_router(model_gateway.router)
 api_router.include_router(update.router)
+# WebDAV 备份：配置 / 立即备份 / 历史 / 恢复（全部限管理员）。
+api_router.include_router(backup.router)
 api_router.include_router(collab_router)
 api_router.include_router(im_router)
 

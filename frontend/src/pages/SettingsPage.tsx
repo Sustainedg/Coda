@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { AccountPanel } from '../components/AccountPanel'
+import { BackupPanel } from '../components/BackupPanel'
 import { DesktopSettingsPanel } from '../components/DesktopSettingsPanel'
 import { UserAdminPanel } from '../components/UserAdminPanel'
 import { CredentialVault } from '../components/CredentialVault'
@@ -21,14 +22,15 @@ import type { Overview, UpdateStatus, VersionRecord } from '../lib/types'
 /**
  * 设置页的标签页：**按设置类型分组**，一页只放一类设置。
  *
- * 「关于」收的是**只读信息**（系统信息 · 版本记录）；
+ * 「关于」收的是**只读信息**（版本记录）；
  * 「内核管理」管各 CLI 内核本身（装没装 / 什么版本 / 安装 · 更新 · 卸载），
  * 以及「正在运行」的智能体（对话域 + 协作域，每 8 秒刷新，见 `KernelManager`）。
  * IM 不在这里：它是按智能体绑定的通道，收在每个智能体设定页的「IM」标签里。
- * 顺序按「日常会动的在前」排：外观 / 对话最常改，内核管理与关于基本只看。
+ * 顺序按「日常会动的在前」排：系统 / 对话最常改，内核管理与关于基本只看。
  */
 const ALL_TABS = [
-  { id: 'appearance', label: '外观' },
+  // 「系统」收本机/平台的基础开关：外观主题 + 网络代理。
+  { id: 'system', label: '系统' },
   // 桌面本机专属：数据目录（C 盘满了可以换到其他磁盘）。
   { id: 'desktop', label: '桌面' },
   { id: 'account', label: '账号' },
@@ -38,7 +40,7 @@ const ALL_TABS = [
   { id: 'external', label: '外部 API' },
   { id: 'credentials', label: '凭据' },
   { id: 'memory', label: '记忆系统' },
-  { id: 'network', label: '网络' },
+  { id: 'backup', label: '备份' },
   { id: 'kernels', label: '内核管理' },
   { id: 'about', label: '关于' },
 ] as const
@@ -69,13 +71,14 @@ export function SettingsPage() {
     if (item.id === 'users') return isAdmin && !desktopLocal
     if (item.id === 'account') return !desktopLocal
     if (item.id === 'desktop') return desktopLocal
+    if (item.id === 'backup') return isAdmin // 备份动的是全平台数据，只给管理员
     return true
   })
   const current = params.get('tab')
-  // 链接里的标签被隐藏时（例如从网页端书签跳到桌面端的 ?tab=account）落回外观，
+  // 链接里的标签被隐藏时（例如从网页端书签跳到桌面端的 ?tab=account）落回「系统」，
   // 不显示一个空页。
   const tab: SettingsTab =
-    isSettingsTab(current) && tabs.some((item) => item.id === current) ? current : 'appearance'
+    isSettingsTab(current) && tabs.some((item) => item.id === current) ? current : 'system'
   // 页头那一行说明直接用标签栏的同一份清单拼出来，避免两处各写一份、改一处忘另一处。
   const tabSummary = tabs.map((item) => item.label).join(' · ')
   const [overview, setOverview] = useState<Overview | null>(null)
@@ -83,7 +86,7 @@ export function SettingsPage() {
 
   const setTab = (next: SettingsTab) => {
     // replace：切标签不该往浏览器历史里塞一串记录 —— 退一次就离开设置页更符合直觉。
-    setParams(next === 'appearance' ? {} : { tab: next }, { replace: true })
+    setParams(next === 'system' ? {} : { tab: next }, { replace: true })
   }
 
   const reload = async () => {
@@ -181,30 +184,43 @@ export function SettingsPage() {
       <div className="page-body stack">
         {error && <div className="banner err">{error}</div>}
 
-        {tab === 'appearance' && (
-          <section className="stack">
-            <h2 className="card-section-title">主题</h2>
-            <div className="theme-picker">
-              {THEME_OPTIONS.map((option) => {
-                const active = mode === option.value
-                return (
-                  <button
-                    key={option.value}
-                    className={`theme-option${active ? ' active' : ''}`}
-                    aria-pressed={active}
-                    onClick={() => setMode(option.value)}
-                  >
-                    <span className="theme-option-head">
-                      <span className="theme-option-label">{option.label}</span>
-                      {active && <span className="theme-option-check">✓</span>}
-                    </span>
-                    <span className="theme-option-hint">{option.hint}</span>
-                  </button>
-                )
-              })}
-            </div>
-            <p className="dim small">外观是这台设备的个人偏好，只存在本机，不影响别人。</p>
-          </section>
+        {tab === 'system' && (
+          <>
+            {/* 外观主题：本机个人偏好。 */}
+            <section className="stack">
+              <h2 className="card-section-title">主题</h2>
+              <div className="theme-picker">
+                {THEME_OPTIONS.map((option) => {
+                  const active = mode === option.value
+                  return (
+                    <button
+                      key={option.value}
+                      className={`theme-option${active ? ' active' : ''}`}
+                      aria-pressed={active}
+                      onClick={() => setMode(option.value)}
+                    >
+                      <span className="theme-option-head">
+                        <span className="theme-option-label">{option.label}</span>
+                        {active && <span className="theme-option-check">✓</span>}
+                      </span>
+                      <span className="theme-option-hint">{option.hint}</span>
+                    </button>
+                  )
+                })}
+              </div>
+              <p className="dim small">外观是这台设备的个人偏好，只存在本机，不影响别人。</p>
+            </section>
+
+            {/* 网络代理：管理员配置的全平台出口。 */}
+            {isAdmin ? (
+              <ProxySettings />
+            ) : (
+              <section className="card">
+                <div className="card-title">网络代理由管理员配置</div>
+                <p className="dim small">这一项影响全平台的安装 / 更新，只有管理员能修改。</p>
+              </section>
+            )}
+          </>
         )}
 
         {tab === 'desktop' && <DesktopSettingsPanel />}
@@ -247,15 +263,7 @@ export function SettingsPage() {
             </section>
           ))}
 
-        {tab === 'network' &&
-          (isAdmin ? (
-            <ProxySettings />
-          ) : (
-            <section className="card">
-              <div className="card-title">网络代理由管理员配置</div>
-              <p className="dim small">这一项影响全平台的安装 / 更新，只有管理员能修改。</p>
-            </section>
-          ))}
+        {tab === 'backup' && isAdmin && <BackupPanel />}
 
         {tab === 'kernels' && <KernelManager />}
 
@@ -269,30 +277,6 @@ export function SettingsPage() {
                 onLatestRelease={(latest) => setRemoteRelease(releaseToRecord(latest))}
               />
             )}
-
-            {/* 系统信息：只读概况（版本 / 适配器 / 数据目录 / 工作目录根）。
-                任务运行状态已挪到「内核管理」页（那里每 8 秒刷新），
-                这一页只在进入时按需拉一次概览。 */}
-            <section className="stack">
-              <div className="row" style={{ gap: 8 }}>
-                <h2 className="card-section-title" style={{ flex: 1 }}>
-                  系统信息
-                </h2>
-                <button className="btn sm" onClick={() => void reload()}>
-                  ↻ 刷新
-                </button>
-              </div>
-              {overview ? (
-                <div className="grid">
-                  <Stat label="版本" value={overview.version} />
-                  <Stat label="适配器" value={`${overview.installed_types} / ${overview.agent_types} 可用`} />
-                  <Stat label="数据目录" value={overview.data_dir} mono />
-                  <Stat label="工作目录根" value={overview.workspaces_root} mono />
-                </div>
-              ) : (
-                <Loading />
-              )}
-            </section>
 
             {versionHistory.length > 0 && (
               <section className="stack">
@@ -368,26 +352,6 @@ export function SettingsPage() {
         )}
       </div>
     </>
-  )
-}
-
-function Stat({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
-  return (
-    <div className="card" style={{ gap: 6 }}>
-      <span className="card-section-title">{label}</span>
-      <span className={mono ? 'mono-sm' : ''} style={{ wordBreak: 'break-all' }}>
-        {value}
-      </span>
-    </div>
-  )
-}
-
-/** 概览还没回来时的占位：这些标签页只在需要时才拉数据，别让页面看起来是空的。 */
-function Loading() {
-  return (
-    <div className="row">
-      <span className="spin">◌</span> 正在加载…
-    </div>
   )
 }
 

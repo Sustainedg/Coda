@@ -186,6 +186,11 @@ class MemoryConfigItem:
 #: 都重跑太慢；平台自己的写操作会立刻失效，外部 CLI 改动最多延迟这个 TTL。
 _CONFIG_CACHE_TTL_SECONDS = 300.0
 _config_cache: tuple[float, list[MemoryConfigItem]] | None = None
+#: stale-while-revalidate 的后台刷新单飞标记：避免并发请求起多个 bm 子进程。
+_config_refreshing = False
+#: 后台刷新任务的强引用：asyncio 只持弱引用，不存的话任务可能被 GC 掉，
+#: 进而让 ``_config_refreshing`` 永远停在 True、后台刷新彻底停摆。
+_config_refresh_tasks: set[asyncio.Task[None]] = set()
 
 #: 向量状态缓存：`bm project info` 每个项目要起一次 Python（约 6 秒），面板自动刷新
 #: 不能每次都跑；写配置 / 重建索引后主动失效。
@@ -1225,18 +1230,8 @@ def _normalize(value: str) -> str | None:
     return value
 
 
-async def list_config(*, force: bool = False) -> list[MemoryConfigItem]:
-    """`bm config list --json` 的解析结果（值已归一、敏感项已脱敏）。
-
-    ``force=False`` 时命中 5 分钟进程内缓存；``force=True``（写操作 / 手动刷新）
-    一定会重新起子进程。
-    """
-    global _config_cache
-    now = asyncio.get_running_loop().time()
-    if not force and _config_cache is not None:
-        cached_at, cached_items = _config_cache
-        if now - cached_at <= _CONFIG_CACHE_TTL_SECONDS:
-            return list(cached_items)
+async def _load_config_items() -> list[MemoryConfigItem]:
+    """跑一次 `bm config list --json` 并解析（值已归一、敏感项已脱敏）。"""
     raw = await _run(["config", "list", "--json"])
     try:
         items = json.loads(raw)
@@ -1254,8 +1249,61 @@ async def list_config(*, force: bool = False) -> list[MemoryConfigItem]:
         if _is_secret(key):
             value = _mask(value)
         result.append(MemoryConfigItem(key=key, value=value, source=source))
-    _config_cache = (now, result)
-    return list(result)
+    return result
+
+
+async def _refresh_config_background() -> None:
+    """后台重跑一次 bm config list 刷新缓存（stale-while-revalidate 的后台半边）。
+
+    失败只记日志：调用方已经拿到了旧值，后台刷新失败不能打扰用户。
+    """
+    global _config_refreshing, _config_cache
+    try:
+        items = await _load_config_items()
+        _config_cache = (asyncio.get_running_loop().time(), items)
+    except MemorySettingsError:
+        logger.debug("记忆系统配置后台刷新跳过", exc_info=True)
+    except Exception:  # noqa: BLE001 - 后台刷新失败不能影响任何请求
+        logger.warning("记忆系统配置后台刷新异常", exc_info=True)
+    finally:
+        _config_refreshing = False
+
+
+async def list_config_with_refreshing(
+    *, force: bool = False
+) -> tuple[list[MemoryConfigItem], bool]:
+    """读全量配置，并告知调用方是否触发了后台刷新。
+
+    返回 ``(items, refreshing)``：缓存新鲜时 ``refreshing=False``；缓存过期
+    （stale-while-revalidate）时立即返回旧值并起后台任务重跑 bm，``refreshing=True``
+    供前端在后台刷新完成后静默补拉；``force=True`` 同步重跑。
+    """
+    global _config_cache, _config_refreshing
+    now = asyncio.get_running_loop().time()
+    if not force and _config_cache is not None:
+        cached_at, cached_items = _config_cache
+        if now - cached_at <= _CONFIG_CACHE_TTL_SECONDS:
+            return list(cached_items), False
+        # 缓存过期：先把旧值给出去（面板秒开），后台再刷新缓存。
+        if not _config_refreshing:
+            _config_refreshing = True
+            task = asyncio.get_running_loop().create_task(_refresh_config_background())
+            _config_refresh_tasks.add(task)
+            task.add_done_callback(_config_refresh_tasks.discard)
+        return list(cached_items), True
+    items = await _load_config_items()
+    _config_cache = (asyncio.get_running_loop().time(), items)
+    return list(items), False
+
+
+async def list_config(*, force: bool = False) -> list[MemoryConfigItem]:
+    """`bm config list --json` 的解析结果（值已归一、敏感项已脱敏）。
+
+    ``force=False`` 时命中 5 分钟进程内缓存，过期时先回旧值、后台刷新
+    （stale-while-revalidate）；``force=True``（写操作 / 手动刷新）一定会重新起子进程。
+    """
+    items, _ = await list_config_with_refreshing(force=force)
+    return items
 
 
 async def get_config(key: str, *, force: bool = False) -> MemoryConfigItem:
@@ -1613,6 +1661,7 @@ __all__ = [
     "invalidate_embedding_status_cache",
     "items_view",
     "list_config",
+    "list_config_with_refreshing",
     "list_projects",
     "notes_path",
     "project_directory",

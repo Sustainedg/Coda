@@ -8,7 +8,7 @@ import {
   SettingsIcon,
   type NavIconName,
 } from './components/Icons'
-import { ConversationList } from './components/ConversationList'
+import { SidebarAgentList } from './components/SidebarAgentList'
 import { api } from './lib/api'
 import {
   readSidebarCollapsed,
@@ -51,9 +51,10 @@ function CollabSettingsRedirect() {
 }
 
 /**
- * 桌面端外壳：左侧栏（品牌 + 主导航 + 对话列表）+ 右侧内容区。
+ * 桌面端外壳：左侧栏（品牌 + 主导航 + 智能体列表）+ 右侧内容区。
  *
- * 对话列表与移动端抽屉里那份同构 —— 导航和对话都在同一块，不再让聊天页自带第二条列表栏。
+ * 对话列表已挪进对话页内部（与协作页的「协作任务列表」同一位置）；
+ * 侧栏下半部分换成智能体列表（大头像 + 名称，点击进入智能体设定页）。
  * 导航的顺序、命名与行的样式（图标 · 文字 · 右侧箭头）也和移动端抽屉对齐；
  * 「内核管理」「自定义网关」不在主导航里，收在「设置」页的标签页里（与移动端一致）。
  */
@@ -145,7 +146,7 @@ export default function App() {
             </NavLink>
           ))}
         </nav>
-        <ConversationList />
+        <SidebarAgentList />
         <div className="sidebar-footer">
           {desktopLocal ? (
             // 桌面本机模式没有账号概念：头像 / 用户名 / 退出登录一律不出现，

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useAuth } from './AuthGate'
 import { api, ApiError } from '../lib/api'
 import type {
@@ -100,6 +100,41 @@ export function MemorySettingsPanel() {
     }
   }, [])
 
+  /** stale-while-revalidate：后台补拉的定时器（静默刷新，不转 loading）。 */
+  const refetchTimer = useRef<number | null>(null)
+
+  /** 静默补拉一次配置（不转 loading、失败不打扰用户）。 */
+  const silentRefetch = useCallback(async () => {
+    try {
+      const config = await api.listMemoryConfig(false)
+      setItems(config.items ?? [])
+      setInstallCommand(
+        config.installed === false
+          ? config.install_command ?? 'uv tool install basic-memory'
+          : null,
+      )
+      setError(null)
+    } catch {
+      // 后台补拉失败：面板上仍是旧值，不打扰用户。
+    }
+  }, [])
+
+  /** 服务端返回 refreshing=true（缓存过期、后台正在重跑 bm）时，稍后静默补拉一次。 */
+  const scheduleSilentRefetch = useCallback(() => {
+    if (refetchTimer.current !== null) window.clearTimeout(refetchTimer.current)
+    // 后台重跑 bm 约 1.7 秒（起一次 Python 解释器），3 秒后补拉基本已是新缓存。
+    refetchTimer.current = window.setTimeout(() => {
+      refetchTimer.current = null
+      void silentRefetch()
+    }, 3000)
+  }, [silentRefetch])
+
+  useEffect(() => {
+    return () => {
+      if (refetchTimer.current !== null) window.clearTimeout(refetchTimer.current)
+    }
+  }, [])
+
   const reload = useCallback(async (refresh = false) => {
     setLoading(true)
     try {
@@ -114,6 +149,8 @@ export function MemorySettingsPanel() {
           : null,
       )
       setError(null)
+      // 缓存过期：本次拿到的是旧值，后台刷新完成后静默补拉新值。
+      if (config.refreshing) scheduleSilentRefetch()
     } catch (e) {
       setError(describe(e))
     } finally {
@@ -137,7 +174,7 @@ export function MemorySettingsPanel() {
     }
     // 索引状态也在后台拉：首屏不被 7 秒的项目扫描拖住，状态到了自动出现。
     void loadEmbeddingStatus(refresh)
-  }, [loadEmbeddingStatus])
+  }, [loadEmbeddingStatus, scheduleSilentRefetch])
 
   useEffect(() => {
     // 记忆系统是平台级配置（管理员专用）：成员不拉接口，避免必现的 403。

@@ -1766,3 +1766,36 @@ export interface ImChat {
   conversation_id?: string | null
   updated_at: string
 }
+
+/** WebDAV 备份配置（GET/PUT /api/backup/config；口令只回掩码，写入留空 = 不改动）。 */
+export interface BackupConfigView {
+  base_url: string
+  username: string
+  password_set: boolean
+  password_preview: string | null
+  remote_dir: string
+  keep_count: number
+  backup_config_enabled: boolean
+  backup_full_enabled: boolean
+  schedule_mode: 'interval' | 'daily'
+  interval_hours: number
+  daily_time: string
+}
+
+/** 一次备份 / 恢复动作的历史记录。 */
+export interface BackupRunView {
+  id: string
+  kind: 'config' | 'full'
+  status: 'running' | 'success' | 'failed' | 'staged'
+  remote_name: string | null
+  size: number
+  error: string | null
+  trigger: 'manual' | 'scheduled'
+  started_at: string
+  finished_at: string | null
+}
+
+/** 当前暂存待重启生效的恢复内容。 */
+export interface BackupRestorePending {
+  pending: { kind: 'config' | 'full'; file: string; size: number; staged_at: string }[]
+}

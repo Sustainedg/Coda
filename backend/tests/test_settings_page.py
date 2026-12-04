@@ -1,6 +1,6 @@
 """桌面端设置页的信息架构守卫。
 
-设置按**类型**分标签页：一页只放一类设置，只读信息（系统信息 / 版本记录）收进「关于」。
+设置按**类型**分标签页：一页只放一类设置，只读信息（版本记录）收进「关于」。
 分页只是分组 —— 各项设置的组件与文档语义都没变，这条守卫防的是后续改动
 把分页拆掉、或又把只读信息摊回每个标签页里。
 
@@ -34,17 +34,30 @@ def test_desktop_settings_is_grouped_into_tabs_by_type():
     assert "className={`tab" in page, "标签栏应当复用全站的 `.tab` 样式"
 
     for key, label, component in (
-        ("appearance", "外观", "THEME_OPTIONS"),
+        ("system", "系统", "THEME_OPTIONS"),
         ("chat", "对话", "<TitleSettingsSection />"),
         ("gateways", "网关", "<GatewayManager />"),
         ("credentials", "凭据", "<CredentialVault />"),
-        ("network", "网络", "<ProxySettings />"),
+        ("backup", "备份", "<BackupPanel />"),
         ("kernels", "内核管理", "<KernelManager />"),
         ("about", "关于", "版本记录"),
     ):
         assert f"id: '{key}', label: '{label}'" in page, f"设置页少了「{label}」这个标签"
         assert f"tab === '{key}'" in page, f"少了「{label}」标签页的分支"
         assert component in page, f"「{label}」标签页里没有对应的内容（{component}）"
+
+    # 「系统」标签收外观主题与网络代理（原「外观」「网络」两个标签已并入）。
+    assert "id: 'appearance'" not in page, "「外观」标签已并入「系统」，设置页不该再有"
+    assert "id: 'network'" not in page, "「网络」标签已并入「系统」，设置页不该再有"
+    system_block = page.split("tab === 'system'", 1)[1].split("tab === '", 1)[0]
+    assert "THEME_OPTIONS" in system_block, "「系统」标签页里要有外观主题"
+    assert "<ProxySettings />" in system_block, "「系统」标签页里要有网络代理"
+
+    # 备份是平台级运维动作（后端 /api/backup/* 限管理员）：标签与面板都要存在，
+    # 且渲染分支必须带管理员条件，不能对普通成员显示（否则只会拿到 403）。
+    assert "item.id === 'backup'" in page, "「备份」标签要按管理员过滤（item.id === 'backup'）"
+    backup_block = page.split("tab === 'backup'", 1)[1].split("tab === '", 1)[0]
+    assert "isAdmin && <BackupPanel />" in backup_block, "「备份」标签页内容必须限管理员"
 
     # IM 标签已经移进智能体设定页，设置页不得再出现。
     assert "id: 'im'" not in page, "IM 已移到智能体设定页，设置页不该再有「IM」标签"
@@ -236,14 +249,15 @@ def test_kernel_card_opens_a_dedicated_detail_page():
 
 
 @needs_frontend
-def test_version_history_and_system_info_live_in_the_about_tab():
-    """版本记录与系统信息是只读信息，收在「关于」里，不再和设置项混在同一页。"""
+def test_version_history_lives_in_the_about_tab_without_system_info():
+    """版本记录是只读信息，收在「关于」里；系统信息已按需求剔除。"""
     page = SETTINGS.read_text(encoding="utf-8")
     parts = page.split("tab === 'about'", 1)
     assert len(parts) == 2, "设置页里找不到「关于」标签页"
     about = parts[1]
-    for marker in ("系统信息", "版本记录", "version-timeline"):
+    for marker in ("版本记录", "version-timeline"):
         assert marker in about, f"「关于」标签页里少了{marker}"
+    assert "系统信息" not in about, "「关于」标签页不该再展示系统信息"
 
     # 「正在运行」板块已按需求从「内核管理」页移除（运行状态在对话页与协作页各自可见）。
     kernel = (FRONTEND / "src" / "components" / "KernelManager.tsx").read_text(encoding="utf-8")

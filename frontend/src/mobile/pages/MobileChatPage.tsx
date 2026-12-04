@@ -631,10 +631,10 @@ export function MobileChatPage() {
     void send(content)
   }
 
-  // 换到别的对话时清空队列：上一段对话的消息不能发进新对话。
+  // 召唤目标跟着对话作废：那是针对上一段对话的一次性选择。
+  // 待发送队列不清：每条消息带着自己的 conversationId，发回哪条对话由归属守卫决定，
+  // 切走再切回来，排队的消息还等着这轮回复结束后发出。
   useEffect(() => {
-    setQueue([])
-    // 召唤目标也跟着作废：那是针对上一段对话的一次性选择。
     setSummonId(null)
     setMentionQuery(null)
   }, [conversationId])
@@ -680,11 +680,13 @@ export function MobileChatPage() {
   }
 
   // 待发送队列：本轮回复结束后按顺序自动发出。
+  // 只挑属于当前对话的条目：队列里可能还留着别的对话切走前排下的消息，
+  // 不能因为「队首属于别人」就把当前对话的消息也一直堵着。
   useEffect(() => {
     if (queue.length === 0 || !active || runActive) return
-    const next = queue[0]
-    if (next.conversationId !== active.id) return
-    setQueue((prev) => prev.slice(1))
+    const next = queue.find((item) => item.conversationId === active.id)
+    if (!next) return
+    setQueue((prev) => prev.filter((item) => item !== next))
     // 发送失败时由 `send` 把正文与附件还回输入区（只还「一个事件都没收到」的那种）；
     // 这里不再兜一次，免得消息其实已经落库、却把内容重复挂回输入框。
     void send(next.content, false, next.attachments)
@@ -970,6 +972,15 @@ export function MobileChatPage() {
   // 线程里有没有消息（空会话保持原来的居中空状态；有消息时从顶部开始往下排，
   // 不再做「短对话贴输入区」的 margin-top:auto —— 用户要求默认从顶部开始）。
   const hasThreadContent = chatMessages.length > 0 || liveMessage !== null
+
+  /**
+   * 当前对话的待发送队列：队列按消息各自归属的对话保留（切走再切回来不丢），
+   * 界面只显示 / 取消属于当前对话的那几条，别的对话的条目交给各自的归属守卫发送。
+   */
+  const activeQueue = useMemo(
+    () => queue.filter((item) => item.conversationId === active?.id),
+    [queue, active?.id],
+  )
 
   const usage = useMemo(() => {
     const assistants = messages.filter((m) => m.role === 'assistant')
@@ -1273,17 +1284,21 @@ export function MobileChatPage() {
                   <span>{active.agent_name}</span>
                 </button>
               </div>
-              {queue.length > 0 && (
+              {activeQueue.length > 0 && (
                 <div className="m-queued-row" title="本轮回复结束后自动发出">
                   <span className="m-queued-tag">待发送</span>
                   <span className="m-queued-text">
-                    {queue[0].content.trim() || `附件 ${queue[0].attachments.length} 个`}
+                    {activeQueue[0].content.trim() || `附件 ${activeQueue[0].attachments.length} 个`}
                   </span>
-                  {queue.length > 1 && <span className="m-queued-count">+{queue.length - 1}</span>}
+                  {activeQueue.length > 1 && (
+                    <span className="m-queued-count">+{activeQueue.length - 1}</span>
+                  )}
                   <button
                     type="button"
                     className="m-queued-cancel"
-                    onClick={() => setQueue([])}
+                    onClick={() =>
+                      setQueue((prev) => prev.filter((item) => item.conversationId !== active?.id))
+                    }
                     aria-label="取消全部待发送消息"
                     title="取消全部待发送消息"
                   >

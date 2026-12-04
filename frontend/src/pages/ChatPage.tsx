@@ -14,6 +14,7 @@ import {
   TraceIcon,
   TrashIcon,
 } from '../components/Icons'
+import { ConversationList } from '../components/ConversationList'
 import { TraceDrawer } from '../components/TraceDrawer'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { MascotStage } from '../components/MascotStage'
@@ -90,7 +91,8 @@ interface QueuedMessage {
 }
 
 /**
- * 对话页（桌面端）：左侧栏（导航 + 对话列表，见 `App.tsx`）选中一条对话，这里显示它。
+ * 对话页（桌面端）：页内左栏是对话列表（与协作页的任务列表同一位置），选中一条对话，
+ * 这里显示它；外壳左侧栏的下半部分是智能体列表（见 App.tsx / SidebarAgentList）。
  *
  * 与移动端同一套设计与分工：
  * - 顶栏右上角只有「导出 + 朗读」两个图标按钮（导出可选图片 / Markdown、
@@ -647,10 +649,10 @@ export function ChatPage() {
     void send(content)
   }
 
-  // 换到别的对话时清空队列：上一段对话的消息不能发进新对话。
+  // 召唤目标跟着对话作废：那是针对上一段对话的一次性选择。
+  // 待发送队列不清：每条消息带着自己的 conversationId，发回哪条对话由归属守卫决定，
+  // 切走再切回来，排队的消息还等着这轮回复结束后发出。
   useEffect(() => {
-    setQueue([])
-    // 召唤目标也跟着作废：那是针对上一段对话的一次性选择。
     setSummonId(null)
     setMentionQuery(null)
   }, [conversationId])
@@ -697,11 +699,13 @@ export function ChatPage() {
   }
 
   // 待发送队列：本轮回复结束后按顺序自动发出。
+  // 只挑属于当前对话的条目：队列里可能还留着别的对话切走前排下的消息，
+  // 不能因为「队首属于别人」就把当前对话的消息也一直堵着。
   useEffect(() => {
     if (queue.length === 0 || !active || runActive) return
-    const next = queue[0]
-    if (next.conversationId !== active.id) return
-    setQueue((prev) => prev.slice(1))
+    const next = queue.find((item) => item.conversationId === active.id)
+    if (!next) return
+    setQueue((prev) => prev.filter((item) => item !== next))
     // 发送失败时由 `send` 把正文与附件还回输入区（只还「一个事件都没收到」的那种）；
     // 这里不再兜一次，免得消息其实已经落库、却把内容重复挂回输入框。
     void send(next.content, next.attachments)
@@ -998,6 +1002,15 @@ export function ChatPage() {
     }
   }, [active, scopeAgents])
 
+  /**
+   * 当前对话的待发送队列：队列按消息各自归属的对话保留（切走再切回来不丢），
+   * 界面只显示 / 取消属于当前对话的那几条，别的对话的条目交给各自的归属守卫发送。
+   */
+  const activeQueue = useMemo(
+    () => queue.filter((item) => item.conversationId === active?.id),
+    [queue, active?.id],
+  )
+
   // 历史消息的线程项同样用 useMemo 固定：对象引用稳定，memo 后的 MessageView
   // 在流式输出时才不会把整条历史全部重画一遍（live 两项每次渲染重建，代价可忽略）。
   const historyItems: ConversationThreadItem[] = useMemo(() => {
@@ -1072,6 +1085,12 @@ export function ChatPage() {
   return (
     <MediaUrlProvider resolver={resolveMediaUrl}>
       <div className="chat-shell">
+      {/* 对话列表与协作页的「协作任务列表」同一位置：页内左栏。
+          侧栏下半部分换成了智能体列表（见 App.tsx / SidebarAgentList）。 */}
+      <div className="chat-body">
+        <aside className="chat-conv-list">
+          <ConversationList />
+        </aside>
       <section className="chat-pane">
         {active ? (
           <>
@@ -1269,17 +1288,21 @@ export function ChatPage() {
                           <span>{active.agent_name}</span>
                         </button>
                       </div>
-                      {queue.length > 0 && (
+                      {activeQueue.length > 0 && (
                         <div className="chat-queued-row" title="本轮回复结束后自动发出">
                           <span className="chat-queued-tag">待发送</span>
                           <span className="chat-queued-text">
-                            {queue[0].content.trim() || `附件 ${queue[0].attachments.length} 个`}
+                            {activeQueue[0].content.trim() || `附件 ${activeQueue[0].attachments.length} 个`}
                           </span>
-                          {queue.length > 1 && <span className="chat-queued-count">+{queue.length - 1}</span>}
+                          {activeQueue.length > 1 && (
+                            <span className="chat-queued-count">+{activeQueue.length - 1}</span>
+                          )}
                           <button
                             type="button"
                             className="chat-queued-cancel"
-                            onClick={() => setQueue([])}
+                            onClick={() =>
+                              setQueue((prev) => prev.filter((item) => item.conversationId !== active?.id))
+                            }
                             aria-label="取消全部待发送消息"
                             title="取消全部待发送消息"
                           >
@@ -1392,6 +1415,7 @@ export function ChatPage() {
           </div>
         )}
       </section>
+      </div>
 
       {exportOpen && active && (
         <Modal title="导出对话" onClose={() => !exporting && setExportOpen(false)}>

@@ -391,6 +391,23 @@ code, pre, .mono { font-family: var(--mono); }
 .sidebar-scroll { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: calc(4px * var(--sbs)); }
 .sidebar-picker { display: flex; flex-direction: column; gap: calc(4px * var(--sbs)); }
 
+/* 侧栏下半部分的智能体列表：头像 + 名称（点击进入智能体设定页）。
+   头像与字号对齐上面的主导航行（图标 20 / 字 14 级别的密度），视觉不抢戏。 */
+.sidebar-agent-item {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: calc(6px * var(--sbs, 1)) calc(8px * var(--sbs, 1));
+  border-radius: var(--radius-sm); border: 1px solid transparent;
+  background: none; cursor: pointer; color: inherit; font: inherit; text-align: left;
+  transition: background 0.15s, border-color 0.15s;
+}
+.sidebar-agent-item:hover { background: var(--bg-hover); }
+.sidebar-agent-item.disabled { opacity: 0.55; }
+.sidebar-agent-name {
+  font-size: calc(13px * var(--sbs, 1)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+}
+.sidebar-agent-name .pill { flex: none; }
+
 .sidebar-footer {
   margin-top: auto; padding: calc(8px * var(--sbs)) 0 calc(2px * var(--sbs));
   border-top: 1px solid var(--border);
@@ -530,6 +547,30 @@ code, pre, .mono { font-family: var(--mono); }
 
 /* ---------- 对话 ---------- */
 .chat-shell { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+
+/* 对话页的页内左栏（对话列表）与协作页的协作任务列表同一版式。 */
+.chat-body { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.chat-conv-list {
+  /* 与 `.sidebar` 同一份缩放：对话行原来住在侧栏里，挪到页内后要继承同样的
+     字号 / 图标缩放，否则行变宽、悬停浮出的操作图标会被右边缘裁掉。 */
+  --sbs: 0.963;
+  width: 300px; flex: none; min-height: 0;
+  padding: 12px 14px 12px 10px;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+/* 关键：列布局 + 允许收缩。之前这里是行向 flex，`.sidebar-conversations` 作为行项
+   `min-width: auto` 撑到内容的最小宽度（长标题 / 时间都是 nowrap），整块超出 280px 后
+   被 `overflow: hidden` 从右边裁掉 —— 视觉上就是「时间/图标显示不全、像被挤扁」。 */
+.chat-conv-list .sidebar-conversations { flex: 1; min-width: 0; width: 100%; }
+/* 纵向照常滚动，横向一律不滚；行本身也允许收缩，让 ellipsis 生效。 */
+.chat-conv-list .sidebar-scroll { overflow-x: hidden; }
+.chat-conv-list .chat-item { min-width: 0; }
+/* 两枚操作图标（✎ / 🗑）实际只占 ~62px：悬停时让开 68px 即可，
+   比原来的 84px 多还给副行 16px，时间不会再被挤掉。 */
+.chat-conv-list .chat-item:hover .chat-item-main,
+.chat-conv-list .chat-item:focus-within .chat-item-main { padding-right: calc(68px * var(--sbs, 1)); }
+/* 列表根节点原本带侧栏的「分隔线 + 上边距」样式，页内左栏不需要。 */
+.chat-conv-list .sidebar-conversations { margin-top: 0; border-top: none; }
 
 /* ---------- 对话行（左侧栏列表 / 选智能体新建对话共用） ----------
    鼠标移上去时右上角浮出「⋯ 会话操作 / ✎ 重命名 / 🗑 删除」三个小图标（见 ConversationList）。
@@ -2345,6 +2386,7 @@ code, pre, .mono { font-family: var(--mono); }
   .skill-shell { grid-template-columns: 1fr; }
   .collab-shell, .collab-settings { grid-template-columns: 1fr; }
   .collab-list { display: none; }
+  .chat-conv-list { display: none; }
   .collab-drawer-body { grid-template-columns: 1fr; }
   .collab-tree { border-right: none; border-bottom: 1px solid var(--border); max-height: 38%; }
   .collab-detail-grid { grid-template-columns: 1fr; }

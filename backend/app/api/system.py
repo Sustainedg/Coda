@@ -321,18 +321,19 @@ async def get_memory_config(
 ) -> dict:
     """列出记忆系统的全部配置（`bm config list` 的外壳）。
 
-    默认命中 5 分钟进程内缓存（面板秒开）；``?refresh=true`` 强制重跑 bm。
+    默认命中 5 分钟进程内缓存（面板秒开）；缓存过期时先回旧值、后台重跑 bm，
+    响应里的 ``refreshing: true`` 提示前端稍后静默补拉；``?refresh=true`` 强制同步重跑。
     敏感键（api_key 等）只回掩码；`source` 标记值来自文件还是环境变量
     （env 来源只读，界面要置灰）。bm 未安装时返回 ``installed: false``，
     由界面展示安装引导而不是报错。仅管理员。
     """
     try:
-        items = await memory_service.list_config(force=refresh)
+        items, refreshing = await memory_service.list_config_with_refreshing(force=refresh)
     except memory_service.MemoryNotInstalledError:
         return _not_installed_response()
     except memory_service.MemorySettingsError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
-    return {"installed": True, "items": memory_service.items_view(items)}
+    return {"installed": True, "items": memory_service.items_view(items), "refreshing": refreshing}
 
 
 @router.put("/system/memory/config/{key}")

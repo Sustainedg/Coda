@@ -414,7 +414,14 @@ def test_replying_keeps_input_usable_and_queues_messages():
         assert re.search(r"\}, \[queue, runActive, active\?\.id\]\)", text), (
             f"{page.name} 的自动发送 effect 依赖不对"
         )
-        assert "setQueue([])" in text, f"{page.name} 换对话时要清空队列"
+        # 队列按消息归属的对话保留：换对话不清空（切走再切回来，排队的消息不丢），
+        # 只在界面里按 activeQueue 过滤显示 / 取消。
+        assert "activeQueue" in text, f"{page.name} 待发送队列要按对话过滤显示"
+        assert "setQueue([])" not in text, f"{page.name} 换对话时不应清空整个待发送队列"
+        # 自动发送要挑当前对话的条目，不能只看队首 —— 否则会被别的对话排在前面的消息堵住。
+        assert re.search(
+            r"queue\.find\(\(item\) => item\.conversationId === active\.id\)", text
+        ), f"{page.name} 自动发送应只挑当前对话的队列条目"
         assert chip in text, f"{page.name} 缺少待发送提示条（{chip}）"
 
 

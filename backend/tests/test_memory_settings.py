@@ -9,6 +9,7 @@ CI 的干净 runner 上没有 bm —— basic-memory 要求 Python ≥3.12，项
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -241,6 +242,45 @@ async def test_list_config_cache_avoids_repeated_subprocess(monkeypatch: pytest.
     assert calls == 1
     assert first == second
     await ms.list_config(force=True)
+    assert calls == 2
+    ms.invalidate_config_cache()
+
+
+@pytest.mark.asyncio
+async def test_stale_cache_returns_old_items_and_refreshes_background(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """stale-while-revalidate：缓存过期先回旧值，后台刷新后缓存变新。"""
+    ms.invalidate_config_cache()
+    calls = 0
+    payloads = [
+        json.dumps([{"key": "auto_update", "value": "old", "source": "file"}]),
+        json.dumps([{"key": "auto_update", "value": "new", "source": "file"}]),
+    ]
+
+    async def fake_run(args, *, timeout=ms._TIMEOUT_SECONDS):
+        nonlocal calls
+        calls += 1
+        return payloads[min(calls, len(payloads)) - 1]
+
+    monkeypatch.setattr(ms, "_run", fake_run)
+    await ms.list_config()  # 第一次：填充缓存
+    # 把缓存时间戳拨回 TTL 之前，模拟「过期但还有旧值」
+    cached_at, cached_items = ms._config_cache
+    ms._config_cache = (cached_at - ms._CONFIG_CACHE_TTL_SECONDS - 1, cached_items)
+    items, refreshing = await ms.list_config_with_refreshing()
+    assert refreshing is True, "过期缓存应触发后台刷新标记"
+    assert items[0].value == "old", "过期缓存应先返回旧值（面板秒开）"
+    assert calls == 1, "返回旧值不应同步起子进程"
+    # 等后台刷新任务跑完
+    for _ in range(100):
+        if not ms._config_refreshing:
+            break
+        await asyncio.sleep(0.01)
+    assert ms._config_refreshing is False
+    fresh, refreshing2 = await ms.list_config_with_refreshing()
+    assert refreshing2 is False, "后台刷新完成后缓存应已变新"
+    assert fresh[0].value == "new"
     assert calls == 2
     ms.invalidate_config_cache()
 

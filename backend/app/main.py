@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlmodel import select
 
 from . import __version__, collab
+from . import backup as backup_service
 from .agents import all_agents
 from .im import im_manager
 from .api import api_router
@@ -171,6 +172,14 @@ async def lifespan(app: FastAPI):
     # 模型目录：先读磁盘旧快照（同步、很快），新版本放到后台下载，绝不阻塞启动。
     model_catalog.load_from_disk()
     mark("model_catalog.load_from_disk")
+    # 恢复暂存（设置页「恢复备份」下载到 restore-pending/）：必须在 init_db 之前落地，
+    # 否则新库刚被建好又要被覆盖。旧库自动保留为 coda.db.pre-restore.bak。
+    try:
+        restore_note = backup_service.apply_pending_restore()
+        if restore_note:
+            mark("restore-pending-applied")
+    except Exception:  # noqa: BLE001 - 恢复失败不拦启动，暂存包保留下次再试
+        logger.warning("应用恢复暂存失败，暂存包保留（可在重启重试）", exc_info=True)
     await init_db()
     mark("init_db")
     async with SessionLocal() as session:
@@ -233,6 +242,8 @@ async def lifespan(app: FastAPI):
     memory_config_task = asyncio.create_task(memory_settings.warm_config_cache())
     # IM 连接：只连「启用了、凭据齐全」的那些；连不上不影响服务启动（状态显示在设置页）。
     im_task = asyncio.create_task(_start_im())
+    # WebDAV 定时备份：每分钟醒一次查到期，到点在后台执行；没配置时只是空转检查。
+    backup_task = asyncio.create_task(backup_service.scheduler())
     # 共享知识库 HTTP MCP 预热：不阻塞启动，失败静默（用到时会重试 / 回落 stdio）。
     memory_task = (
         asyncio.create_task(agent_memory.warm_shared()) if shared_memory_enabled else None
@@ -268,6 +279,11 @@ async def lifespan(app: FastAPI):
             im_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await im_task
+        # 定时备份：退出时停表；已经派生的单次备份任务不随调度器取消，跑完为止（历史按现状保留）。
+        if not backup_task.done():
+            backup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await backup_task
         # P1 预热队列：退出时取消未完成的步骤（协作恢复中断也无妨，重启会再恢复）。
         if not warmup_task.done():
             warmup_task.cancel()

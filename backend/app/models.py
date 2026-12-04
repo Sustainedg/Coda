@@ -952,3 +952,30 @@ class User(SQLModel, table=True):
     trace_debug: bool = Field(default=False, sa_column=Column(Boolean, nullable=False, default=False))
     created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
     updated_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+
+
+class BackupRun(SQLModel, table=True):
+    """一次备份 / 恢复动作的历史记录。
+
+    备份配置（WebDAV 地址、口令、定时策略）存在 ``platform_settings`` 键值表里
+    （键 ``webdav_backup``，口令经 :mod:`app.security` 加密落库）；这张表只记
+    「每次跑得怎么样」：状态、体积、远端文件名与失败原因，供设置页展示历史。
+    """
+
+    __tablename__ = "backup_runs"
+
+    id: str = Field(default_factory=new_id, primary_key=True)
+    #: 备份类型：``config``（数据库快照）/ ``full``（数据库快照 + 数据目录文件）
+    kind: str = Field(sa_column=Column(String(16), nullable=False))
+    #: 状态：``running`` / ``success`` / ``failed`` / ``staged``（已下载到本地待重启恢复）
+    status: str = Field(sa_column=Column(String(16), nullable=False))
+    #: 远端文件名（WebDAV 上相对路径前缀的文件名）；为空表示还没上传成功
+    remote_name: str | None = Field(default=None, sa_column=Column(String(300)))
+    #: 压缩后的备份体积（字节）
+    size: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
+    #: 失败 / 中断原因（面向管理员，中文）
+    error: str | None = Field(default=None, sa_column=Column(Text))
+    #: 触发方式：``manual``（管理员手动）/ ``scheduled``（定时）
+    trigger: str = Field(default="manual", sa_column=Column(String(16), nullable=False))
+    started_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+    finished_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))

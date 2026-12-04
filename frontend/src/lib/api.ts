@@ -39,6 +39,9 @@ import type {
   ImConnectionOptions,
   ImPeer,
   ImPlatform,
+  BackupConfigView,
+  BackupRunView,
+  BackupRestorePending,
 } from './types'
 
 const BASE = import.meta.env.VITE_API_BASE ?? ''
@@ -259,6 +262,18 @@ export const api = {
   /** 「设置 → 关于」的版本更新：检测（GitHub Release）、本地状态。 */
   updateCheck: () => request<UpdateStatus>('/api/update/check'),
   updateStatus: () => request<UpdateStatus>('/api/update/status'),
+
+  // --- WebDAV 备份（管理员） -----------------------------------------------
+  backupConfig: () => request<BackupConfigView>('/api/backup/config'),
+  saveBackupConfig: (body: Partial<BackupConfigView> & { password?: string }) =>
+    request<BackupConfigView>('/api/backup/config', { method: 'PUT', body: JSON.stringify(body) }),
+  backupTest: () => request<{ ok: boolean; message: string }>('/api/backup/test', { method: 'POST' }),
+  backupRun: (kind: 'config' | 'full') =>
+    request<BackupRunView>('/api/backup/run', { method: 'POST', body: JSON.stringify({ kind }) }),
+  backupRuns: () => request<BackupRunView[]>('/api/backup/runs'),
+  backupRestore: (id: string) =>
+    request<BackupRestorePending>(`/api/backup/runs/${id}/restore`, { method: 'POST' }),
+  backupRestorePending: () => request<BackupRestorePending>('/api/backup/restore/pending'),
   getProxy: () => request<{ proxy_url: string | null }>('/api/system/proxy'),
   setProxy: (proxyUrl: string | null) =>
     request<{ proxy_url: string | null }>('/api/system/proxy', {
@@ -480,7 +495,14 @@ export const api = {
 
   /** 记忆系统（Basic Memory）设置：`bm config` 的外壳（管理员）。 */
   listMemoryConfig: (refresh = false) =>
-    request<{ installed: boolean; items: MemoryConfigItem[]; message?: string; install_command?: string }>(
+    request<{
+      installed: boolean
+      items: MemoryConfigItem[]
+      message?: string
+      install_command?: string
+      /** true = 本次返回的是过期缓存，后台正在重跑 bm；前端稍后静默补拉一次 */
+      refreshing?: boolean
+    }>(
       `/api/system/memory/config${refresh ? '?refresh=true' : ''}`,
     ),
   setMemoryConfig: (key: string, value: string) =>

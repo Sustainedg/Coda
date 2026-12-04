@@ -12,6 +12,7 @@ from .qq import QQAdapter
 from .slack import SlackAdapter
 from .telegram import TelegramAdapter
 from .wecom import WeComAdapter
+from .weixin import WeixinAdapter
 
 #: 平台 id → 适配器实例。``base.PLATFORMS`` 里 ``available=False`` 的平台不在这里。
 ADAPTERS: dict[str, Adapter] = {
@@ -24,6 +25,7 @@ ADAPTERS: dict[str, Adapter] = {
         QQAdapter(),
         DiscordAdapter(),
         SlackAdapter(),
+        WeixinAdapter(),
     )
 }
 

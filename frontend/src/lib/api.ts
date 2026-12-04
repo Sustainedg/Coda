@@ -39,6 +39,8 @@ import type {
   ImConnectionOptions,
   ImPeer,
   ImPlatform,
+  ImQrPoll,
+  ImQrStart,
   BackupConfigView,
   BackupRunView,
   BackupRestorePending,
@@ -689,6 +691,12 @@ export const api = {
     }),
   removeImChat: (connectionId: string, chatId: string) =>
     request<void>(`/api/im/connections/${connectionId}/chats/${chatId}`, { method: 'DELETE' }),
+  startImQr: (body: {
+    platform: string
+    agent_profile_id: string
+    options?: Partial<ImConnectionOptions>
+  }) => request<ImQrStart>('/api/im/qr/sessions', { method: 'POST', body: JSON.stringify(body) }),
+  pollImQr: (session: string) => request<ImQrPoll>(`/api/im/qr/sessions/${session}`),
 
   // --- 协作域 ---------------------------------------------------------------
   // 协作组（可视化编排图）

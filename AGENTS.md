@@ -31,7 +31,7 @@
 | 技能 | 各内核自带技能（`SKILL.md` 目录）由适配器只读扫描，统一编目进 `skills` 表，**只能通过智能体分配生效**（`agent_skills`） |
 | MCP | MCP 服务器（stdio/http/sse）统一编目进 `mcp_servers` 表：平台可新建「通用」服务器，各内核配置里的只读收录；**只能通过智能体分配生效**（`agent_mcp_servers`）。平台内置服务器（`builtin_key` 非空，声明在 `app/builtin_mcp.py`：图片生成 / 系统管理 / 任务进度卡）启动时逐用户播种、连接方式由平台维护（详见 `docs/架构/architecture.md` §6） |
 | 协作域 | `backend/app/collab/` —— 多智能体「工单」协作（可视化编排 + 波次并行引擎，默认串行），独立于对话域，见 `docs/计划任务/collaboration-design.md` |
-| IM 域 | `backend/app/im/` —— 把智能体连到聊天软件（Telegram / 飞书 / 钉钉 / 企业微信 / QQ / Discord / Slack；`PLATFORMS` 里另有 `weixin` 占位项，`available=False` 仅作「即将支持」展示）；入口在每个智能体设定页的「IM」标签，见 `docs/功能文档/im.md` |
+| IM 域 | `backend/app/im/` —— 把智能体连到聊天软件（Telegram / 飞书 / 钉钉 / 企业微信 / QQ / Discord / Slack / 微信个人号）；入口在每个智能体设定页的「IM」标签，见 `docs/功能文档/im.md` |
 
 ---
 
@@ -404,6 +404,10 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
    不要自己写文件。
 4. 加测试：参考 `tests/test_im.py`（用假适配器验证框架行为）与 `tests/test_im_architecture.py`。
 5. 平台只支持「客户端往外连」（WebSocket / 长轮询）：需要公网回调地址的接口不做。
+6. **扫码登录**：支持的平台声明 `qr=True` 并实现 `qr_start()` / `qr_poll()`（`QrStart` / `QrPoll`
+   契约在 `base.py`，会话管理在 `im/onboarding.py`，二维码渲染在 `im/qr.py`）；运行状态里含
+   会话级凭据时在适配器声明 `runtime_secret=True`，框架按 `{"enc": ...}` 形状加密落库、启动时解密
+   （参考 `platforms/weixin.py`）。
 
 ### 4.10 让运行时可由平台安装 / 更新 / 卸载 / 登录
 1. 在适配器声明 `provisioner = RuntimeProvisioner(manager=…, package=…, install_argv=…,

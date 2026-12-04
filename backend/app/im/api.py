@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Annotated
 
@@ -16,6 +17,7 @@ from ..auth_deps import current_user, owner_id_for, require_owned
 from ..db import get_session
 from ..models import AgentProfile, User
 from ..security import encrypt
+from . import qr as qr_render
 from .base import (
     AdapterError,
     clean_fields,
@@ -25,6 +27,7 @@ from .base import (
     required_fields,
     scrub,
 )
+from .onboarding import QrStore
 from .platforms import adapter_for
 from .schemas import (
     ImChatRead,
@@ -34,11 +37,19 @@ from .schemas import (
     ImConnectionUpdate,
     ImPairRequest,
     ImPeerRead,
+    ImQrPollRead,
+    ImQrStartRead,
+    ImQrStartRequest,
 )
 from .service import ImError, manager, runtime_fields
 from .tables import ImChat, ImConnection, ImPeer
 
 router = APIRouter(prefix="/im", tags=["im"])
+
+logger = logging.getLogger(__name__)
+
+#: 扫码会话登记表（进程内存；服务重启后未完成的扫码作废，重新点一次即可）。
+_qr_store = QrStore()
 
 
 # --- 视图 -------------------------------------------------------------------
@@ -344,6 +355,110 @@ async def retry_connection(
     except ImError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
     return {"ok": True, "state": manager().status_of(row.id)}
+
+
+# --- 扫码登录 ---------------------------------------------------------------
+
+
+@router.post("/qr/sessions", status_code=201)
+async def start_qr_session(
+    payload: ImQrStartRequest,
+    session: AsyncSession = Depends(get_session),
+    user: Annotated[User, Depends(current_user)] = None,
+) -> dict:
+    """发起一次扫码登录：向平台要一个二维码，会话只存在进程内存。
+
+    连接由轮询确认后自动创建（见 ``poll_qr_session``），本接口不落库。
+    """
+    platform = platform_of(payload.platform)
+    if platform is None:
+        raise HTTPException(status_code=422, detail="不支持的平台")
+    if not platform.available:
+        raise HTTPException(status_code=422, detail=platform.note or "这个平台暂不支持连接")
+    adapter = adapter_for(platform.id)
+    if adapter is None:
+        raise HTTPException(status_code=422, detail="这个平台暂不支持连接")
+    profile = await _check_profile(session, payload.agent_profile_id, user)
+    if profile is None:
+        raise HTTPException(status_code=422, detail="请先选择要对话的智能体")
+    try:
+        started = await adapter.qr_start()
+    except AdapterError as exc:
+        raise HTTPException(status_code=502, detail=f"扫码登录不可用：{scrub(str(exc))}") from None
+    if started is None:
+        raise HTTPException(status_code=422, detail="这个平台不支持扫码登录")
+    try:
+        qr_session = _qr_store.create(
+            user_id=user.id,
+            platform=platform.id,
+            agent_profile_id=profile.id,
+            options=clean_options(payload.options.model_dump()),
+            state=started.state,
+            interval=started.interval,
+            expires_in=started.expires_in,
+        )
+    except ImError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    return ImQrStartRead(
+        session=qr_session.id,
+        image=qr_render.qr_data_url(started.content),
+        interval=qr_session.interval,
+        expires_in=qr_session.expires_in,
+    ).model_dump()
+
+
+@router.get("/qr/sessions/{session_id}")
+async def poll_qr_session(
+    session_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: Annotated[User, Depends(current_user)] = None,
+) -> dict:
+    """轮询扫码进度；确认后在这里创建连接（token 立刻加密，响应里绝不回明文）。"""
+    try:
+        qr_session = _qr_store.get(session_id, user.id)
+    except ImError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    adapter = adapter_for(qr_session.platform)
+    if adapter is None:
+        raise HTTPException(status_code=422, detail="这个平台暂不支持连接")
+    try:
+        poll = await adapter.qr_poll(qr_session.state)
+    except AdapterError as exc:
+        raise HTTPException(status_code=502, detail=f"扫码登录失败：{scrub(str(exc))}") from None
+    status = str(poll.status or "wait")
+    if status not in ("wait", "scaned", "expired", "confirmed"):
+        # 适配器协议升级时前端不会拿到没见过的字符串直接崩掉；服务端留痕。
+        logger.warning("IM 扫码返回了未知状态：%s（平台 %s）", status, qr_session.platform)
+        status = "wait"
+    if status != "confirmed":
+        return ImQrPollRead(status=status).model_dump()
+    _qr_store.pop(session_id)
+    profile = await _check_profile(session, qr_session.agent_profile_id, user)
+    if profile is None:
+        raise HTTPException(status_code=422, detail="绑定的智能体已不存在，请重新发起扫码")
+    row = ImConnection(
+        platform=qr_session.platform,
+        agent_profile_id=profile.id,
+        options=dict(qr_session.options),
+        enabled=True,
+        owner_id=user.id,
+    )
+    _apply_fields(row, poll.fields or {})
+    _validate_fields(row)
+    account = poll.account
+    if account is not None:
+        row.account_id = account.id
+        row.account_name = account.name
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    await manager().sync(row.id)
+    row = await session.get(ImConnection, row.id) or row
+    counts = await _counts(session, row.id)
+    return ImQrPollRead(
+        status="confirmed",
+        connection=ImConnectionRead(**_to_read(row, profile, counts).model_dump()),
+    ).model_dump()
 
 
 # --- 配对 -------------------------------------------------------------------

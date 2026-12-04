@@ -1,8 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Modal } from './Modal'
 import { PlatformIcon } from './PlatformIcon'
 import { api, ApiError } from '../lib/api'
-import type { AgentProfile, ImChat, ImConnection, ImPeer, ImPlatform } from '../lib/types'
+import type {
+  AgentProfile,
+  ImChat,
+  ImConnection,
+  ImPeer,
+  ImPlatform,
+  ImQrStart,
+} from '../lib/types'
 
 /**
  * 智能体设定页的「IM」标签：把**这一个智能体**连到聊天软件。
@@ -456,9 +463,90 @@ function AddAgentConnectionModal({
   })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  /** 扫码会话（支持扫码的平台才有）：null = 还没发起或已结束。 */
+  const [qr, setQr] = useState<ImQrStart | null>(null)
+  const [qrStatus, setQrStatus] = useState<string>('')
+  const qrTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** 触屏设备（手机）没法扫自己屏幕上的二维码，扫码入口只在有鼠标指针的设备渲染。 */
+  const touchOnly = useMemo(
+    () =>
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches,
+    [],
+  )
+
+  useEffect(() => {
+    return () => {
+      if (qrTimer.current) clearTimeout(qrTimer.current)
+    }
+  }, [])
+
+  const stopQrPolling = () => {
+    if (qrTimer.current) {
+      clearTimeout(qrTimer.current)
+      qrTimer.current = null
+    }
+  }
+
+  const pollQr = useCallback(
+    (session: string) => {
+      const tick = async () => {
+        try {
+          const poll = await api.pollImQr(session)
+          setQrStatus(poll.status)
+          if (poll.status === 'confirmed') {
+            stopQrPolling()
+            await onSaved()
+            return
+          }
+          if (poll.status === 'expired') {
+            stopQrPolling()
+            setQr(null)
+            setQrStatus('expired')
+            return
+          }
+          qrTimer.current = setTimeout(() => void tick(), 2000)
+        } catch (e) {
+          // 404 = 会话过期；其它错误也停掉轮询，让用户重新生成
+          stopQrPolling()
+          setQr(null)
+          setQrStatus('expired')
+          setError(describe(e))
+        }
+      }
+      stopQrPolling()
+      qrTimer.current = setTimeout(() => void tick(), 2000)
+    },
+    [onSaved],
+  )
+
+  const startQr = async () => {
+    setBusy(true)
+    setError(null)
+    setQrStatus('')
+    try {
+      const started = await api.startImQr({
+        platform: platform.id,
+        agent_profile_id: agent.id,
+      })
+      setQr(started)
+      pollQr(started.session)
+    } catch (e) {
+      setError(describe(e))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const missing = useMemo(
-    () => platform.fields.some((field) => field.options.length === 0 && !(values[field.key] ?? '').trim()),
+    () =>
+      platform.fields.some(
+        (field) =>
+          field.options.length === 0 &&
+          field.required &&
+          !(values[field.key] ?? '').trim(),
+      ),
     [platform.fields, values],
   )
 
@@ -479,6 +567,55 @@ function AddAgentConnectionModal({
       setBusy(false)
     }
   }
+
+  const qrStatusText = (() => {
+    switch (qrStatus) {
+      case 'wait':
+        return '等待扫码…'
+      case 'scaned':
+        return '已扫码，请在手机上确认'
+      case 'expired':
+        return '二维码已过期'
+      default:
+        return ''
+    }
+  })()
+
+  /** 平台声明的字段表单（扫码平台里它收进「手动填写凭据」折叠区）。 */
+  const manualFields = platform.fields.map((field) =>
+    field.options.length > 0 ? (
+      <label className="field" key={field.key}>
+        <span className="field-label">{field.label}</span>
+        <select
+          className="select"
+          value={values[field.key] ?? field.options[0].value}
+          onChange={(event) => setValues((prev) => ({ ...prev, [field.key]: event.target.value }))}
+        >
+          {field.options.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </label>
+    ) : (
+      <label className="field" key={field.key}>
+        <span className="field-label">
+          {field.label}
+          {!field.required && <span className="dim small">（可选）</span>}
+        </span>
+        <input
+          className="input"
+          type={field.secret ? 'password' : 'text'}
+          autoComplete="off"
+          spellCheck={false}
+          placeholder={field.hint ? `${field.hint}…` : field.label}
+          value={values[field.key] ?? ''}
+          onChange={(event) => setValues((prev) => ({ ...prev, [field.key]: event.target.value }))}
+        />
+      </label>
+    ),
+  )
 
   return (
     <Modal
@@ -520,41 +657,66 @@ function AddAgentConnectionModal({
           <span className="field-help">这条连接将绑定到「{agent.name}」；创建后在这个标签里管理。</span>
         </div>
 
-        {platform.fields.map((field) =>
-          field.options.length > 0 ? (
-            <label className="field" key={field.key}>
-              <span className="field-label">{field.label}</span>
-              <select
-                className="select"
-                value={values[field.key] ?? field.options[0].value}
-                onChange={(event) => setValues((prev) => ({ ...prev, [field.key]: event.target.value }))}
-              >
-                {field.options.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : (
-            <label className="field" key={field.key}>
-              <span className="field-label">{field.label}</span>
-              <input
-                className="input"
-                type={field.secret ? 'password' : 'text'}
-                autoComplete="off"
-                spellCheck={false}
-                placeholder={field.hint ? `${field.hint}…` : field.label}
-                value={values[field.key] ?? ''}
-                onChange={(event) => setValues((prev) => ({ ...prev, [field.key]: event.target.value }))}
-              />
-            </label>
-          ),
+        {platform.qr && (
+          <div className="stack" style={{ gap: 8 }}>
+            {touchOnly ? (
+              <div className="banner info">
+                请在电脑端打开这个智能体的「设定 → IM」标签完成扫码；也可以在下面手动填写凭据。
+              </div>
+            ) : (
+              <>
+                <div className="row" style={{ gap: 10 }}>
+                  <button className="btn primary" disabled={busy} onClick={() => void startQr()}>
+                    {busy ? '正在取二维码…' : qr ? '重新生成二维码' : '扫码登录'}
+                  </button>
+                  {qrStatusText && <span className="pill">{qrStatusText}</span>}
+                </div>
+                {qr && (
+                  <div className="row" style={{ gap: 12, alignItems: 'center' }}>
+                    {/* eslint-disable-next-line jsx-a11y/alt-text */}
+                    <img
+                      src={qr.image}
+                      alt="登录二维码"
+                      width={200}
+                      height={200}
+                      style={{ borderRadius: 8, background: '#fff' }}
+                    />
+                    <span className="dim small" style={{ maxWidth: 240 }}>
+                      请用微信扫码，并在手机上确认授权；确认后连接会自动创建。
+                    </span>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
         )}
 
-        <p className="dim small">
-          保存前会先向平台核对一次凭据，核对不通过就不会保存。凭据加密保存在本机，界面只显示「已填」。
-        </p>
+        {platform.qr && (
+          <details>
+            <summary className="card-section-title" style={{ cursor: 'pointer' }}>
+              手动填写凭据（兜底）
+            </summary>
+            <div className="stack" style={{ gap: 10, paddingTop: 8 }}>
+              {manualFields}
+              <button className="btn primary" disabled={busy || missing} onClick={() => void submit()}>
+                {busy ? '正在核对…' : '连接'}
+              </button>
+            </div>
+          </details>
+        )}
+        {!platform.qr && manualFields}
+
+        {platform.qr && (
+          <p className="dim small">
+            推荐用上面的扫码登录；手动填写只在扫码不可用时兜底。
+            保存前会先向平台核对一次凭据，核对不通过就不会保存。凭据加密保存在本机，界面只显示「已填」。
+          </p>
+        )}
+        {!platform.qr && (
+          <p className="dim small">
+            保存前会先向平台核对一次凭据，核对不通过就不会保存。凭据加密保存在本机，界面只显示「已填」。
+          </p>
+        )}
       </div>
     </Modal>
   )

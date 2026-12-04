@@ -40,12 +40,14 @@ from helpers import make_agent
 
 def test_platforms_declare_the_expected_shape():
     items = {item["id"]: item for item in platform_dicts()}
-    assert {"telegram", "feishu", "dingtalk", "wecom", "qq", "discord", "slack"} <= set(items)
+    assert {"telegram", "feishu", "dingtalk", "wecom", "qq", "discord", "slack", "weixin"} <= set(items)
     telegram = items["telegram"]
     assert telegram["fields"][0]["key"] == "token" and telegram["fields"][0]["secret"] is True
     assert telegram["buttons"] is True
-    # 微信（个人号）暂不支持：元数据里要写明原因，添加按钮不能出现
-    assert items["weixin"]["available"] is False
+    # 微信支持扫码登录：qr 标记、字段齐全（手动填凭据仍是兜底入口）
+    assert items["weixin"]["available"] is True
+    assert items["weixin"]["qr"] is True
+    assert {item["key"] for item in items["weixin"]["fields"]} == {"account_id", "token", "base_url"}
     assert items["weixin"]["note"]
 
 
@@ -198,9 +200,10 @@ async def test_connection_requires_a_working_platform_check(
 
 async def test_unavailable_platform_cannot_be_added(client: httpx.AsyncClient):
     agent = await make_agent(client)
+    # 微信已可用；不存在的平台 id 走同一条「不支持」分支（避免真的发起上游 HTTP）
     response = await client.post(
         "/api/im/connections",
-        json={"platform": "weixin", "agent_profile_id": agent["id"], "fields": {}},
+        json={"platform": "no-such-platform", "agent_profile_id": agent["id"], "fields": {}},
     )
     assert response.status_code == 422
 

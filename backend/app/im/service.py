@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from datetime import datetime, timezone
@@ -22,7 +23,7 @@ from sqlmodel import select
 
 from ..db import SessionLocal
 from ..models import AgentProfile
-from ..security import decrypt
+from ..security import decrypt, encrypt
 from . import bridge
 from .base import (
     AdapterError,
@@ -302,7 +303,7 @@ class ConnectionManager:
         live = _Live(connection_id, _PlaceholderHandle(handlers))
         self._live[connection_id] = live
         try:
-            handle = await adapter.connect(fields, handlers, dict(row.runtime or {}))
+            handle = await adapter.connect(fields, handlers, _runtime_state(adapter, row))
         except AdapterError as exc:
             self._live.pop(connection_id, None)
             await _save_status(connection_id, "error", str(exc))
@@ -316,17 +317,22 @@ class ConnectionManager:
             return
         live.handle = handle
         live.sender.handle = handle
-        self._attach_state_saver(connection_id, handle)
+        self._attach_state_saver(connection_id, handle, adapter)
         handle.begin()
 
-    def _attach_state_saver(self, connection_id: str, handle: ConnectionBase) -> None:
+    def _attach_state_saver(
+        self, connection_id: str, handle: ConnectionBase, adapter: Any
+    ) -> None:
         """让适配器的运行状态（长轮询游标）能落库：给它一个节流的保存回调。
 
         游标每条消息都会变，但没必要每条都写库：0.4 秒内只写一次（后到的覆盖先到的）。
+        适配器声明 ``runtime_secret`` 时，状态里含会话级凭据（如微信的 context_token），
+        落库前整段加密 —— 存储按 ``{"enc": ...}`` 形状自描述，与适配器声明各自独立成立。
         """
         state = getattr(handle, "state", None)
         if state is None:
             return
+        encrypted = bool(getattr(adapter, "runtime_secret", False))
 
         async def persist() -> None:
             await asyncio.sleep(0.4)
@@ -335,7 +341,12 @@ class ConnectionManager:
                 row = await session.get(ImConnection, connection_id)
                 if row is None:
                     return
-                row.runtime = dict(state.get())
+                if encrypted:
+                    row.runtime = {
+                        "enc": encrypt(json.dumps(state.get(), ensure_ascii=False)) or ""
+                    }
+                else:
+                    row.runtime = dict(state.get())
                 row.updated_at = datetime.now(timezone.utc)
                 session.add(row)
                 await session.commit()
@@ -579,6 +590,24 @@ async def _save_status(
         await session.commit()
 
 
+def _runtime_state(adapter: Any, row: ImConnection) -> dict[str, Any]:
+    """取出要传给 ``adapter.connect`` 的运行状态。
+
+    存储按形状自描述：runtime 里出现 ``{"enc": ...}`` 就解密（不依赖适配器声明是否与
+    存储格式同步）；没有 ``enc`` 键就当明文老数据原样使用。
+    """
+    raw = dict(row.runtime or {})
+    if "enc" in raw:
+        try:
+            plain = decrypt(str(raw.get("enc") or ""))
+            data = json.loads(plain) if plain else {}
+        except ValueError:
+            logger.warning("IM 连接 %s 的运行状态解密失败，按空状态继续", row.id)
+            data = {}
+        return data if isinstance(data, dict) else {}
+    return raw
+
+
 def runtime_fields(row: ImConnection) -> dict[str, Any]:
     """把库里的字段与解密后的密钥拼成适配器要的 ``fields``。
 
@@ -605,7 +634,7 @@ def _has_secrets(row: ImConnection) -> bool:
         if item.secret and not (row.secrets or {}).get(item.key):
             return False
         value = str((row.fields or {}).get(item.key) or "").strip()
-        if not item.secret and not item.options and not value:
+        if not item.secret and not item.options and item.required and not value:
             return False
     return True
 

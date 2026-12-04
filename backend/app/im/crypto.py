@@ -31,4 +31,31 @@ def decrypt_aes256_cbc(encrypted: bytes, key: bytes) -> bytes:
     return plain
 
 
-__all__ = ["b64", "decrypt_aes256_cbc"]
+def parse_aes_key(value: object) -> bytes:
+    """解析协议里给的 AES 密钥：base64 的 16 字节裸密钥，或 base64 的 32 字符 hex。
+
+    两种编码都出现在上游实现里；解析不出来返回空 bytes，由调用方按「没有密钥」处理。
+    """
+    raw = b64(value)
+    if len(raw) == 16:
+        return raw
+    try:
+        hexed = bytes.fromhex(raw.decode("ascii"))
+    except (ValueError, UnicodeDecodeError):
+        return b""
+    return hexed if len(hexed) == 16 else b""
+
+
+def decrypt_aes128_ecb(encrypted: bytes, key: bytes) -> bytes:
+    """微信媒体下载用的 AES-128-ECB 解密（含 PKCS7 摘填充）。"""
+    if len(key) != 16 or not encrypted:
+        return b""
+    decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+    plain = decryptor.update(encrypted) + decryptor.finalize()
+    pad = plain[-1] if plain else 0
+    if 1 <= pad <= 16 and pad <= len(plain) and plain[-pad:] == bytes([pad]) * pad:
+        return plain[:-pad]
+    return plain
+
+
+__all__ = ["b64", "decrypt_aes128_ecb", "decrypt_aes256_cbc", "parse_aes_key"]

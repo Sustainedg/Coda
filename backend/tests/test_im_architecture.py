@@ -132,7 +132,7 @@ def test_platform_metadata_is_localised_and_complete():
     for platform in PLATFORMS:
         assert platform.name, f"{platform.id} 缺少名字"
         if platform.available:
-            assert platform.fields or platform.id == "weixin", f"{platform.id} 没有任何字段"
+            assert platform.fields, f"{platform.id} 没有任何字段"
         for item in platform.fields:
             assert CJK.search(item.label), f"{platform.id}.{item.key} 的 label 必须是中文"
 

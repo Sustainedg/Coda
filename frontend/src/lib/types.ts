@@ -1689,6 +1689,8 @@ export interface ImPlatformField {
   key: string
   label: string
   secret: boolean
+  /** 没有值就必须填；可选字段（逃生门）为 false */
+  required: boolean
   hint?: string | null
   options: { value: string; label: string }[]
 }
@@ -1703,6 +1705,8 @@ export interface ImPlatform {
   groups: boolean
   buttons: boolean
   available: boolean
+  /** 支持扫码登录：添加弹窗会出现扫码入口 */
+  qr: boolean
   note?: string | null
   docs?: string | null
   steps: string[]
@@ -1738,6 +1742,20 @@ export interface ImConnection {
   peers: number
   pending: number
   chats: number
+}
+
+/** 发起扫码登录的响应：会话 id + 二维码 PNG 的 data URL + 轮询参数。 */
+export interface ImQrStart {
+  session: string
+  image: string
+  interval: number
+  expires_in: number
+}
+
+/** 一次扫码轮询：confirmed 时连接已由服务端创建。 */
+export interface ImQrPoll {
+  status: 'wait' | 'scaned' | 'expired' | 'confirmed'
+  connection?: ImConnection
 }
 
 /** 配对过的账号 / 等待允许的连接请求。 */

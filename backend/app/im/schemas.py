@@ -91,6 +91,29 @@ class ImChatUpdate(BaseModel):
     agent_profile_id: str | None = None
 
 
+class ImQrStartRequest(BaseModel):
+    """发起一次扫码登录：平台 + 要绑定的智能体 + 过程内容开关。"""
+
+    platform: str = Field(min_length=1, max_length=32)
+    agent_profile_id: str = Field(min_length=1)
+    options: ImOptions = Field(default_factory=ImOptions)
+
+
+class ImQrStartRead(BaseModel):
+    session: str
+    #: 二维码 PNG 的 data URL；为空串表示渲染失败，前端降级展示链接
+    image: str
+    interval: float
+    expires_in: float
+
+
+class ImQrPollRead(BaseModel):
+    #: wait / scaned / expired / confirmed（接口层归一，未知状态一律归并为 wait）
+    status: str
+    #: confirmed 时连接已创建，回一份连接视图（凭据只回「已填」字段名）
+    connection: ImConnectionRead | None = None
+
+
 __all__ = [
     "ImOptions",
     "ImChatRead",
@@ -100,4 +123,7 @@ __all__ = [
     "ImConnectionUpdate",
     "ImPairRequest",
     "ImPeerRead",
+    "ImQrPollRead",
+    "ImQrStartRead",
+    "ImQrStartRequest",
 ]

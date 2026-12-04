@@ -58,6 +58,8 @@ class PlatformField:
     secret: bool = False
     hint: str | None = None
     options: list[tuple[str, str]] = field(default_factory=list)
+    #: 没有值就必须填；可选字段（如 base_url 这类「一般不用改」的逃生门）置 False
+    required: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +67,7 @@ class PlatformField:
             "label": self.label,
             "secret": self.secret,
             "hint": self.hint,
+            "required": self.required,
             "options": [{"value": value, "label": label} for value, label in self.options],
         }
 
@@ -83,6 +86,8 @@ class Platform:
     note: str | None = None
     docs: str | None = None
     steps: tuple[str, ...] = ()
+    #: 支持扫码登录：添加表单会多出一个「扫码登录」入口（会话接口见 im/onboarding.py）
+    qr: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,6 +101,7 @@ class Platform:
             "note": self.note,
             "docs": self.docs,
             "steps": list(self.steps),
+            "qr": self.qr,
         }
 
 
@@ -209,10 +215,27 @@ PLATFORMS: tuple[Platform, ...] = (
         id="weixin",
         name="微信",
         icon="/icons/im/weixin.webp",
-        available=False,
-        note="微信个人号（iLink 扫码）暂未支持；企业场景请用企业微信。",
+        available=True,
         groups=False,
         buttons=False,
+        qr=True,
+        fields=(
+            PlatformField("account_id", "Bot Account ID（机器人标识）"),
+            PlatformField("token", "Bot Token（机器人令牌）", secret=True),
+            PlatformField(
+                "base_url",
+                "iLink 服务地址（Base URL）",
+                required=False,
+                hint="默认 https://ilinkai.weixin.qq.com，一般不用改",
+            ),
+        ),
+        note="微信个人号（iLink Bot）：仅支持私聊，不能加入群聊。",
+        docs="https://www.npmjs.com/package/@tencent-weixin/openclaw-weixin",
+        steps=(
+            "点「扫码登录」，用微信扫码并在手机上确认授权。",
+            "扫码成功后会自动创建连接；也可以展开「手动填写凭据」兜底。",
+            "第一次在微信里给机器人发消息后，在控制台允许配对。",
+        ),
     ),
 )
 
@@ -304,6 +327,10 @@ class Adapter:
     """一个平台的收发实现。"""
 
     id: str = ""
+    #: runtime 里是否含凭据；为 True 时由框架在落库前加密、启动前解密。
+    #: 声明在 Adapter 上而不是 ConnectionBase，是因为解密发生在 connect() 调用**之前**，
+    #: 那时连接对象还不存在、无从读它的声明 —— 适配器实例随时可查。
+    runtime_secret: bool = False
 
     async def check(self, fields: dict[str, Any]) -> Account:  # pragma: no cover
         raise NotImplementedError
@@ -316,6 +343,41 @@ class Adapter:
     ) -> "ConnectionBase":
         """建立连接。``runtime`` 是连接级的小状态（如长轮询游标），重启后由框架恢复。"""
         raise NotImplementedError
+
+    async def qr_start(self) -> "QrStart | None":
+        """发起一次扫码登录；返回 None 表示这个平台不支持扫码登录。"""
+        return None
+
+    async def qr_poll(self, state: dict[str, Any]) -> "QrPoll":
+        """轮询扫码进度。``state`` 是 :meth:`qr_start` 给出的不透明状态，可原地更新。"""
+        raise NotImplementedError
+
+
+@dataclass(slots=True)
+class QrStart:
+    """扫码登录的第一步：要渲染成二维码的内容 + 适配器自己的会话状态。"""
+
+    #: 要编码成二维码的内容（微信 iLink 是一个 URL；框架统一用 segno 渲染成 PNG）
+    content: str
+    #: 适配器自己的不透明状态（qrcode、base URL…）；框架只负责存取，不解释
+    state: dict[str, Any]
+    #: 建议的轮询间隔（秒）
+    interval: float = 2.0
+    #: 会话有效期（秒），超时后框架丢弃会话
+    expires_in: float = 480.0
+
+
+@dataclass(slots=True)
+class QrPoll:
+    """一次扫码轮询的结果。
+
+    ``status`` 由适配器自由返回，接口层归一为 wait / scaned / expired / confirmed。
+    ``fields`` 只在 confirmed 时给出（明文凭据，只在服务端流转，绝不进接口响应）。
+    """
+
+    status: str
+    fields: dict[str, Any] | None = None
+    account: Account | None = None
 
 
 # --- 小工具 -----------------------------------------------------------------
@@ -337,8 +399,8 @@ def clean_options(given: Any) -> dict[str, bool]:
 
 
 def required_fields(platform: Platform) -> list[str]:
-    """没有默认选项、且没给默认值的必填字段。"""
-    return [item.key for item in platform.fields if not item.options]
+    """没有选项、声明为必填的字段（``required=False`` 的逃生门不算）。"""
+    return [item.key for item in platform.fields if not item.options and item.required]
 
 
 def clean_fields(
@@ -581,6 +643,8 @@ __all__ = [
     "PLATFORMS",
     "Platform",
     "PlatformField",
+    "QrPoll",
+    "QrStart",
     "RuntimeState",
     "Sender",
     "clean_fields",

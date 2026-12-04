@@ -437,9 +437,10 @@ async def test_desktop_local_owner_is_earliest_admin(auth_client, monkeypatch):
     me = await auth_client.get("/api/auth/me", headers=_auth("desktop-test-token"))
     assert me.status_code == 200, me.text
     assert me.json()["id"] == first["user"]["id"]
-    # 没有令牌仍然 401：本机模式没有把鉴权拆掉
-    denied = await auth_client.get("/api/auth/me")
-    assert denied.status_code == 401
+    # 回环地址的免令牌请求也按本机 owner 放行（浏览器直接打开 127.0.0.1 免登录）
+    anon = await auth_client.get("/api/auth/me")
+    assert anon.status_code == 200, anon.text
+    assert anon.json()["id"] == first["user"]["id"]
 
 
 async def test_desktop_local_creates_owner_when_empty(auth_client, monkeypatch):

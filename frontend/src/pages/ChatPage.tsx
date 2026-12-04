@@ -92,7 +92,7 @@ interface QueuedMessage {
 
 /**
  * 对话页（桌面端）：页内左栏是对话列表（与协作页的任务列表同一位置），选中一条对话，
- * 这里显示它；外壳左侧栏的下半部分是智能体列表（见 App.tsx / SidebarAgentList）。
+ * 这里显示它。
  *
  * 与移动端同一套设计与分工：
  * - 顶栏右上角只有「导出 + 朗读」两个图标按钮（导出可选图片 / Markdown、
@@ -1085,8 +1085,7 @@ export function ChatPage() {
   return (
     <MediaUrlProvider resolver={resolveMediaUrl}>
       <div className="chat-shell">
-      {/* 对话列表与协作页的「协作任务列表」同一位置：页内左栏。
-          侧栏下半部分换成了智能体列表（见 App.tsx / SidebarAgentList）。 */}
+      {/* 对话列表与协作页的「协作任务列表」同一位置：页内左栏。 */}
       <div className="chat-body">
         <aside className="chat-conv-list">
           <ConversationList />

@@ -63,6 +63,16 @@ async def current_user(
             raise HTTPException(status_code=401, detail="令牌只能放在 Authorization 请求头里")
         token = access_token
     if not token:
+        # 桌面本机模式：回环请求免令牌（浏览器直接打开 127.0.0.1 也能用，身份记到本机
+        # owner 名下）。仍然挡住两件事：局域网地址（非回环）照样 401；本机其他进程
+        # 虽然能访问，但这是「桌面单机」形态的已知取舍（settings.desktop_local 的说明）。
+        if (
+            settings.desktop_local
+            and settings.desktop_session_token
+            and request.client is not None
+            and request.client.host in ("127.0.0.1", "::1", "localhost")
+        ):
+            return await _load_desktop_owner(request)
         raise HTTPException(status_code=401, detail="未登录或令牌缺失")
     # 桌面本机模式：Electron 每次启动注入的令牌 → 本机 owner（不是虚拟管理员）。
     # 仍保留 Bearer 校验，127.0.0.1 上的其他进程拿不到令牌照样 401。
@@ -74,14 +84,7 @@ async def current_user(
             token.encode("utf-8"), settings.desktop_session_token.encode("utf-8")
         )
     ):
-        owner_id = getattr(request.app.state, "desktop_owner_id", None)
-        if not owner_id:
-            raise HTTPException(status_code=401, detail="本机会话未初始化")
-        async with SessionLocal() as session:
-            owner = await session.get(User, owner_id)
-        if owner is None or not owner.is_active:
-            raise HTTPException(status_code=401, detail="本机用户不可用")
-        return owner
+        return await _load_desktop_owner(request)
     async with SessionLocal() as session:
         if token.startswith(PAT_PREFIX):
             # 长效个人访问令牌：库里按哈希找用户（256 位随机熵，哈希即唯一键），
@@ -113,6 +116,18 @@ async def current_user(
     if payload.get("ver", 0) != (user.token_version or 0):
         raise HTTPException(status_code=401, detail="登录状态已失效，请重新登录")
     return user
+
+
+async def _load_desktop_owner(request: Request) -> User:
+    """按启动时登记的 ``desktop_owner_id`` 载入本机 owner；没登记 / 已失效一律 401。"""
+    owner_id = getattr(request.app.state, "desktop_owner_id", None)
+    if not owner_id:
+        raise HTTPException(status_code=401, detail="本机会话未初始化")
+    async with SessionLocal() as session:
+        owner = await session.get(User, owner_id)
+    if owner is None or not owner.is_active:
+        raise HTTPException(status_code=401, detail="本机用户不可用")
+    return owner
 
 
 async def require_admin(user: Annotated[User, Depends(current_user)]) -> User:

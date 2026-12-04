@@ -9,7 +9,6 @@ import {
 } from 'react'
 import { api, ApiError } from '../lib/api'
 import { clearSession, getAccessToken, getStoredUser, UNAUTHORIZED_EVENT } from '../lib/auth'
-import { isDesktopShell } from '../lib/desktop'
 import type { AuthConfig, AuthSession, AuthUser } from '../lib/types'
 import { LoginScreen } from './LoginScreen'
 
@@ -41,10 +40,9 @@ export function useAuth(): AuthState {
  * 鉴权关闭的部署（`CODA_AUTH_ENABLED=false`）也能正常进入：后端会把每个请求
  * 当虚拟管理员，这里拿到的 `user.id === '__system__'`，只是不显示账号相关入口。
  *
- * 桌面本机模式（`desktop_local=true`）走另一条路：壳在 preload 里注入一次性令牌，
- * 这里照常请求 `/me`。只有「后端是本机模式」且「页面确实在壳里」时才跳过登录页；
- * 用普通浏览器打开桌面模式的后端（没有 preload，永远拿不到令牌）仍显示登录页，
- * 不会把人卡在一个既登录不了、也没有令牌的死页面。
+ * 桌面本机模式（`desktop_local=true`）走另一条路：后端对回环地址的免令牌请求
+ * 直接按本机 owner 放行（壳内页面仍带 preload 注入的令牌，两条路都通），
+ * 这里照常请求 `/me`，浏览器直接打开桌面模式的后端也能免登录使用。
  */
 export function AuthGate({ children, mobile }: { children: ReactNode; mobile?: boolean }) {
   const [status, setStatus] = useState<'loading' | 'anon' | 'ready' | 'error'>('loading')
@@ -59,8 +57,9 @@ export function AuthGate({ children, mobile }: { children: ReactNode; mobile?: b
       const cfg = await api.authConfig()
       setConfig(cfg)
       if (!getAccessToken()) {
-        // 鉴权关闭时 /me 不要求令牌；先试一次，免得这种部署也被拦在登录页。
-        if (!cfg.auth_enabled) {
+        // 鉴权关闭时 /me 不要求令牌；桌面本机模式对回环的免令牌请求也放行（后端
+        // 按本机 owner 处理）。先试一次，免得这两种部署被拦在登录页。
+        if (!cfg.auth_enabled || cfg.desktop_local) {
           const me = await api.me()
           setUser(me)
           setStatus('ready')
@@ -114,8 +113,8 @@ export function AuthGate({ children, mobile }: { children: ReactNode; mobile?: b
 
   const refreshUser = useCallback((next: AuthUser) => setUser(next), [])
 
-  /** 只有「后端是本机模式」且「页面确实在壳里」才算免登录形态（见 `isDesktopShell`）。 */
-  const desktopLocal = (config?.desktop_local ?? false) && isDesktopShell()
+  /** 后端是桌面本机模式：登录页 / 账号入口都隐藏（回环免令牌请求由后端放行）。 */
+  const desktopLocal = config?.desktop_local ?? false
 
   const value = useMemo<AuthState>(
     () => ({
@@ -154,9 +153,8 @@ export function AuthGate({ children, mobile }: { children: ReactNode; mobile?: b
   }
 
   if (status === 'anon' || !user) {
-    // 桌面本机模式（且确实在壳里）：令牌没注入成功也绝不回退到登录 / 注册页，
-    // 而是明确提示重试。用浏览器直接打开同一个后端时 preload 不存在，
-    // 这里会照常落到登录页（本机 owner 的口令是随机的，登录不了，但至少提示正确）。
+    // 桌面本机模式：正常不会再落到这里（回环免令牌请求由后端放行）；万一 /me
+    // 失败（后端异常重启中途），明确提示重试，而不是回退到登录页。
     if (desktopLocal) {
       return (
         <div className={`auth-screen${mobile ? ' auth-mobile' : ''}`}>
@@ -164,7 +162,7 @@ export function AuthGate({ children, mobile }: { children: ReactNode; mobile?: b
             <div className="auth-heading">
               <h1>本机会话未就绪</h1>
               <p className="dim small">
-                桌面端已启用免登录模式，但本机会话令牌没有注入成功。
+                桌面端已启用免登录模式，但会话请求没有成功。
                 请点击重试；仍然失败时退出并重新打开应用。
               </p>
             </div>

@@ -391,23 +391,6 @@ code, pre, .mono { font-family: var(--mono); }
 .sidebar-scroll { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: calc(4px * var(--sbs)); }
 .sidebar-picker { display: flex; flex-direction: column; gap: calc(4px * var(--sbs)); }
 
-/* 侧栏下半部分的智能体列表：头像 + 名称（点击进入智能体设定页）。
-   头像与字号对齐上面的主导航行（图标 20 / 字 14 级别的密度），视觉不抢戏。 */
-.sidebar-agent-item {
-  display: flex; align-items: center; gap: 10px; width: 100%;
-  padding: calc(6px * var(--sbs, 1)) calc(8px * var(--sbs, 1));
-  border-radius: var(--radius-sm); border: 1px solid transparent;
-  background: none; cursor: pointer; color: inherit; font: inherit; text-align: left;
-  transition: background 0.15s, border-color 0.15s;
-}
-.sidebar-agent-item:hover { background: var(--bg-hover); }
-.sidebar-agent-item.disabled { opacity: 0.55; }
-.sidebar-agent-name {
-  font-size: calc(13px * var(--sbs, 1)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  display: flex; align-items: center; gap: 6px; min-width: 0;
-}
-.sidebar-agent-name .pill { flex: none; }
-
 .sidebar-footer {
   margin-top: auto; padding: calc(8px * var(--sbs)) 0 calc(2px * var(--sbs));
   border-top: 1px solid var(--border);

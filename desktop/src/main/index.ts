@@ -697,14 +697,15 @@ async function main(): Promise<void> {
     progress('就绪');
     logStartupLine(`startup complete (${Date.now() - bootAnchor}ms)`);
     if (smokeMode) {
-      // 本机免登录链路也纳入冒烟：带壳注入的令牌请求 /api/auth/me 必须 200，
-      // 不带令牌仍应 401 —— 证明「免登录」没有把鉴权拆掉。
+      // 本机免登录链路也纳入冒烟：桌面本机模式下，回环地址（127.0.0.1）带不带
+      // 令牌都应按本机 owner 放行（200）—— 这是 0.1.13 起「浏览器直开本机地址
+      // 免登录」的既定语义；局域网仍 401 由后端 test_auth 覆盖，不在这里重复断言。
       const base = `http://127.0.0.1:${backendPort}`;
       const authed = await fetch(`${base}/api/auth/me`, {
         headers: { Authorization: `Bearer ${localSessionToken}` },
       });
       const anonymous = await fetch(`${base}/api/auth/me`);
-      if (!authed.ok || anonymous.status !== 401) {
+      if (!authed.ok || !anonymous.ok) {
         process.stderr.write(
           `[desktop] smoke failed: 本机会话校验异常（带令牌 ${authed.status}，匿名 ${anonymous.status}）\n`,
         );

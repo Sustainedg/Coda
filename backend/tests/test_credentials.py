@@ -70,6 +70,23 @@ def test_scrub_event_wipes_secrets_from_text_and_payload():
     assert "***" in event.payload["output"]
 
 
+def test_scrub_event_never_corrupts_session_ids():
+    """会话号是标识符不是凭据：值里含"密钥"子串时也不能被擦。
+
+    平台把 ``session_id`` 写回数据库后，下一轮要原样交给 ``--resume``；
+    一旦被擦成 ``ca1edb90-…-8***9-…``，内核会直接报 ``not a UUID``。
+    """
+    from app.agents.events import session, tool_result
+
+    session_id = "ca1edb90-b865-4646-8609-c12103a6c72a"
+    scrubbed = scrub_event(session(session_id), ["60"])
+    assert scrubbed.payload["session_id"] == session_id
+
+    # 同一份密钥列表对普通文本仍然生效
+    text_event = scrub_event(tool_result("t1", "超时 60 秒"), ["60"])
+    assert text_event.payload["output"] == "超时 *** 秒"
+
+
 # --- 凭据库接口 -------------------------------------------------------------
 
 

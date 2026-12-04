@@ -12,7 +12,7 @@ from typing import Any, AsyncIterator, Callable
 
 from ..agents import AgentContext, AgentDefinition, AgentRun, Runtime
 from ..agents.events import AgentEvent, error, log, run_finished, run_started
-from ..credentials import scrub, scrub_event, secret_variants, url_secret_values
+from ..credentials import mcp_secret_values, scrub, scrub_event
 from ..egress import proxy_env_for_subprocess
 from ..settings import get_settings
 from .kernel_network import apply_to_run_env
@@ -101,10 +101,9 @@ def _run_secrets(ctx: AgentContext) -> list[str]:
     if ctx.api_key:
         secrets.append(ctx.api_key)
     for spec in ctx.mcp_servers or []:
-        secrets.extend(
-            secret_variants([*spec.env.values(), *spec.headers.values()])
-        )
-        secrets.extend(url_secret_values(spec.url))
+        # 只收真正像密钥的值：``CODA_TIMEOUT=60`` 这类配置若也进擦除名单，
+        # 子串替换会误伤 UUID（详见 ``credentials.mcp_secret_values``）。
+        secrets.extend(mcp_secret_values(spec.env, spec.headers, spec.url))
     return list(dict.fromkeys(secrets))
 
 

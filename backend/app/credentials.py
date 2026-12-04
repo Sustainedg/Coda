@@ -25,6 +25,34 @@ from .security import decrypt, encrypt, mask
 #: 凭据名要能直接当环境变量名用，否则注入后内核读不到。
 ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
+#: 键名里出现这些词就按密钥处理，不论值多长
+#: （``GITHUB_TOKEN`` / ``X-Api-Key`` …）。
+_SECRET_KEY_MARKERS = (
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "AUTH",
+    "CREDENTIAL",
+    "PRIVATE",
+)
+
+#: 键名不像密钥时，值至少这么长才可能是密钥。
+#: 短值是配置（超时 ``60``、模式 ``rw``），不是密钥；
+#: 把它们加进擦除名单会因 **子串替换** 误伤 UUID、时间戳、路径等
+#: 正常文本（历史上的 ``8***9`` 会话号就是这么来的）。
+_MIN_UNNAMED_SECRET_LEN = 16
+
+#: URL query 里取出的值没有键名可判断，单独用一个更低门槛
+#: （``sk-url`` 这类 6 位 token 很常见）。
+_MIN_URL_SECRET_LEN = 6
+
+#: 这些 payload 字段是**标识符**而不是凭据，绝不参与子串擦除：
+#: ``session_id`` 会被内核拿去 ``--resume``，一旦被擦成 ``ca1edb90-…-8***9-…``
+#: 就变成非法会话号，下一轮直接报 ``not a UUID``。
+_OPAQUE_PAYLOAD_KEYS = frozenset({"session_id", "sessionId", "kernel_session_id"})
+
 #: 凭据的只读视图（界面 / 接口用）：``{id, name, description, has_value, masked}``。
 
 
@@ -142,6 +170,72 @@ def url_secret_values(url: str | None) -> list[str]:
     return [value for _, value in parse_qsl(query, keep_blank_values=False) if value]
 
 
+def is_secret_name(name: str) -> bool:
+    """键名是否像凭据（KEY / TOKEN / SECRET / PASSWORD / AUTH …）。"""
+    upper = str(name or "").upper()
+    return any(marker in upper for marker in _SECRET_KEY_MARKERS)
+
+
+def _looks_like_secret_value(value: str, *, min_len: int) -> bool:
+    """没有可信键名时的兜底判断。
+
+    够长、不是纯数字、不是 URL，也不像带空格的普通文案。
+    """
+    text = str(value or "").strip()
+    if len(text) < min_len:
+        return False
+    if text.isdigit():
+        # 纯数字短值多半是端口 / 超时；足够长才按 token 处理。
+        return len(text) >= max(min_len, _MIN_UNNAMED_SECRET_LEN)
+    if any(ch.isspace() for ch in text) or "://" in text:
+        return False
+    return True
+
+
+def mcp_secret_values(
+    env: dict[str, Any] | None = None,
+    headers: dict[str, Any] | None = None,
+    url: str | None = None,
+) -> list[str]:
+    """MCP 配置里**真正该擦除**的值。
+
+    历史教训：早先实现把 ``env`` 的**所有值**都当密钥，
+    ``CODA_TIMEOUT=60`` 这种纯配置也进了擦除名单；而擦除是子串替换，
+    会话号里的 ``60`` 被换成 ``***`` 后写回数据库，下一轮 ``--resume``
+    就报「not a UUID」。这里改成按键名判断，只有键名不像密钥时才
+    退回值形态判断；URL query 单独用更低的长度门槛。
+    """
+    raw: list[str] = []
+    for key, value in (env or {}).items():
+        text = str(value or "").strip()
+        if not text:
+            continue
+        if is_secret_name(key) or _looks_like_secret_value(
+            text, min_len=_MIN_UNNAMED_SECRET_LEN
+        ):
+            raw.append(text)
+        elif "?" in text:
+            # 有的服务器把带 token 的完整 URL 塞在 env 里。
+            raw.extend(
+                item
+                for item in url_secret_values(text)
+                if _looks_like_secret_value(item, min_len=_MIN_URL_SECRET_LEN)
+            )
+    for key, value in (headers or {}).items():
+        text = str(value or "").strip()
+        if text and (
+            is_secret_name(key)
+            or _looks_like_secret_value(text, min_len=_MIN_UNNAMED_SECRET_LEN)
+        ):
+            raw.append(text)
+    raw.extend(
+        item
+        for item in url_secret_values(url)
+        if _looks_like_secret_value(item, min_len=_MIN_URL_SECRET_LEN)
+    )
+    return secret_variants(raw)
+
+
 def scrub(text: str | None, secrets: Iterable[str]) -> str | None:
     """把文本里出现的凭据值抹成 ``***``（命令回显、日志与模型输出共用一份实现）。"""
     if not text:
@@ -174,7 +268,14 @@ def _scrub_payload(value: Any, secrets: Sequence[str]) -> Any:
     if isinstance(value, str):
         return scrub(value, secrets)
     if isinstance(value, dict):
-        return {key: _scrub_payload(item, secrets) for key, item in value.items()}
+        return {
+            key: (
+                item
+                if str(key) in _OPAQUE_PAYLOAD_KEYS
+                else _scrub_payload(item, secrets)
+            )
+            for key, item in value.items()
+        }
     if isinstance(value, list):
         return [_scrub_payload(item, secrets) for item in value]
     return value
@@ -184,6 +285,8 @@ __all__ = [
     "CredentialError",
     "clean_description",
     "decrypt_all",
+    "is_secret_name",
+    "mcp_secret_values",
     "notice",
     "reads",
     "scrub",

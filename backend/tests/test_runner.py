@@ -91,6 +91,26 @@ def test_run_secrets_includes_mcp_env_and_headers():
     assert "sk-cred" in secrets
 
 
+def test_run_secrets_ignores_short_config_values():
+    """短配置值（超时 ``60`` / 模式 ``rw``）不是密钥。
+
+    它们一旦进入擦除名单，子串替换会把 UUID 里的 ``60`` 换成 ``***``，
+    会话号被写脏后下一轮 ``--resume`` 直接报 ``not a UUID``。
+    """
+    spec = McpServerSpec(
+        name="平台 MCP",
+        slug="coda-admin",
+        env={"CODA_TIMEOUT": "60", "CODA_MODE": "rw", "CODA_TOKEN": "sk-token"},
+        headers={"Authorization": "Bearer sk-header"},
+    )
+    ctx = AgentContext(agent_id="a", agent_name="a", mcp_servers=[spec])
+    secrets = runner.run_secrets(ctx)
+    assert "60" not in secrets
+    assert "rw" not in secrets
+    assert "sk-token" in secrets
+    assert "sk-header" in secrets  # Authorization 的裸 token 仍要擦
+
+
 def test_secret_variants_expand_scheme_and_url_query():
     from app.credentials import secret_variants, url_secret_values
 

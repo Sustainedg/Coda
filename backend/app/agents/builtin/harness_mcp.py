@@ -26,7 +26,7 @@ from urllib.parse import urljoin
 
 import httpx
 
-from ...credentials import secret_variants, url_secret_values
+from ...credentials import mcp_secret_values
 from ...egress import blocked_message, host_allowed, wrap_client
 from ..base import AgentContext
 from ..mcp import McpServerSpec
@@ -801,10 +801,9 @@ class McpPool:
             )
             specs = specs[:MAX_SERVERS]
         for spec in specs:
-            self._secrets.extend(
-                secret_variants([*spec.env.values(), *spec.headers.values()])
-            )
-            self._secrets.extend(url_secret_values(spec.url))
+            # 与运行层同一口径：只收像密钥的值，
+            # 短配置值（超时 / 模式）不进擦除名单。
+            self._secrets.extend(mcp_secret_values(spec.env, spec.headers, spec.url))
         if not specs:
             return warnings
         results = await asyncio.gather(

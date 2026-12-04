@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Any, Iterable
@@ -128,6 +129,15 @@ _MCP_FILE = "mcp.json"
 #: 旗标自 2.1.300（2026-10）起存在，早于它的版本不认这个参数会拒绝启动；
 #: 但平台只管理 2.1.3xx 的官方内核，遇见老内核时可让用户在「额外命令行参数」里自行处理。
 _SNAPSHOT_OFF_ARGS = ("--system-prompt-snapshot", "off")
+
+#: Claude Code 的 ``--resume`` 只认标准 UUID（也认会话标题，
+#: 但平台从不存标题）。库里的值如果不是这个形状
+#: （旧会话、别的内核的 id、被误擦成 ``8***9``），传进去会直接报
+#: ``--resume requires a valid session ID or session title``；不如当新会话跑。
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
 
 
 def config_dir(home: str | Path | None = None) -> Path:
@@ -553,7 +563,10 @@ class ClaudeCodeAgent(AgentDefinition):
             # 传进去的人格文本，仍然重放会话第一次请求时记录的旧版本。
             argv += _SNAPSHOT_OFF_ARGS
 
-        if ctx.session_id:
+        # 只续接合法 UUID：带 ``***`` 的脏会话号（见
+        # ``credentials.mcp_secret_values`` 的历史 bug）传进去会让内核整轮启动
+        # 失败，退化成新会话反而是可用的。
+        if ctx.session_id and _UUID_RE.match(ctx.session_id):
             argv += ["--resume", ctx.session_id]
 
         # 原生 auto-compact 窗口：配置了才传，未配置走 Claude Code 自己的默认。
@@ -608,7 +621,9 @@ class ClaudeCodeAgent(AgentDefinition):
             env["ANTHROPIC_AUTH_TOKEN"] = ctx.api_key
 
     def new_session_hint(self, ctx: AgentContext) -> str | None:
-        return None if ctx.session_id else str(uuid.uuid4())
+        if ctx.session_id and _UUID_RE.match(ctx.session_id):
+            return None
+        return str(uuid.uuid4())
 
     # -- 解析输出 ------------------------------------------------------------
 

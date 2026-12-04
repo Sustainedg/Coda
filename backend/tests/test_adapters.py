@@ -294,17 +294,42 @@ def test_claude_code_system_prompt_disables_snapshot():
     assert "--append-system-prompt" not in replaced.argv
     assert replaced.argv[replaced.argv.index("--system-prompt-snapshot") + 1] == "off"
 
-    # resume 场景：续接 + 人格注入，旗标仍在
+    # resume 场景：续接 + 人格注入，旗标仍在（Claude Code 只认标准 UUID）
+    session_id = "4d7abac2-103e-4c1a-9d2e-1234567890ab"
     resumed = definition.build_invocation(
-        ctx(session_id="s-1", options={"system_prompt_mode": "replace"})
+        ctx(session_id=session_id, options={"system_prompt_mode": "replace"})
     )
-    assert resumed.argv[resumed.argv.index("--resume") + 1] == "s-1"
+    assert resumed.argv[resumed.argv.index("--resume") + 1] == session_id
     assert resumed.argv[resumed.argv.index("--system-prompt-snapshot") + 1] == "off"
 
     # 没有人格时不带旗标：快照开着与否无从谈起，保持命令行最小
     bare = definition.build_invocation(ctx(system_prompt=None))
     assert "--system-prompt-snapshot" not in bare.argv
     assert "--append-system-prompt" not in bare.argv
+
+
+def test_claude_code_only_resumes_valid_uuid():
+    """脏会话号（旧内核 id / 被误擦成 ``8***9``）不能传给 ``--resume``。
+
+    Claude Code 在 ``-p`` 模式下对非法会话号是**硬报错**，整轮直接起不来；
+    退化成新会话至少还能继续聊，下一轮再把干净的 id 写回去。
+    """
+    definition = get_agent("claude-code")
+
+    dirty = definition.build_invocation(
+        ctx(session_id="ca1edb90-b865-4646-8***9-c12103a6c72a")
+    )
+    assert "--resume" not in dirty.argv
+
+    foreign = definition.build_invocation(
+        ctx(session_id="session-b263f0fb-4ddc-4fea-9acb-8617ce147cff")
+    )
+    assert "--resume" not in foreign.argv
+
+    # 合法 UUID（哪怕含 "60"）照常续接
+    valid = "ca1edb90-b865-4646-8609-c12103a6c72a"
+    resumed = definition.build_invocation(ctx(session_id=valid))
+    assert resumed.argv[resumed.argv.index("--resume") + 1] == valid
 
 
 def test_claude_code_stream_parsing_dedupes_partial_text():

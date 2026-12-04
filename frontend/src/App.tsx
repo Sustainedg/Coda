@@ -15,6 +15,7 @@ import {
   toggleSidebarCollapsed,
 } from './lib/sidebarCollapsed'
 import { useAuth } from './components/AuthGate'
+import { ConversationList } from './components/ConversationList'
 import { ChatPage } from './pages/ChatPage'
 import { CollabPage } from './pages/CollabPage'
 import { AgentEditPage } from './pages/AgentEditPage'
@@ -113,10 +114,9 @@ export default function App() {
             </div>
             <div className="brand-sub">多智能体控制台</div>
           </div>
-          {/* 折叠入口有两处：这里的 ‹/› 与对话页顶栏的汉堡（同一份状态，见 lib/sidebarCollapsed）。
-              非对话页面没有顶栏汉堡，这里的按钮是它们唯一的折叠出口。
-              **任何宽度都要渲染**：窄窗默认折叠，但用户仍能点它把侧栏展开
-              （展开后挤压的是右侧内容区，不是侧栏本身）。 */}
+          {/* 折叠入口在侧栏自带的 ‹/› 按钮：折叠后整栏收成图标列，
+              下半部分的对话列表也随之收起（展开后挤压右侧内容区）。
+              **任何宽度都要渲染**：窄窗默认折叠，但用户仍能点它把侧栏展开。 */}
           <button
             type="button"
             className="sidebar-toggle"
@@ -144,6 +144,8 @@ export default function App() {
             </NavLink>
           ))}
         </nav>
+        {/* 对话列表住在左侧菜单栏下半部分（导航在上、列表在下，与移动端抽屉同构）。 */}
+        <ConversationList />
         <div className="sidebar-footer">
           {desktopLocal ? (
             // 桌面本机模式没有账号概念：头像 / 用户名 / 退出登录一律不出现，

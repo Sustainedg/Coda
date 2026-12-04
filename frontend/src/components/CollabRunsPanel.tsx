@@ -9,7 +9,7 @@ import { CollabProgressBoard } from './CollabProgressBoard'
 import { Composer } from './Composer'
 import { ConversationThread, type ConversationThreadItem } from './ConversationThread'
 import { useAuth } from './AuthGate'
-import { ClipboardIcon } from './Icons'
+import { ClipboardIcon, PlusIcon } from './Icons'
 import type { RenderMessage } from './MessageView'
 import { TicketBoard } from './TicketBoard'
 import { Modal } from './Modal'
@@ -734,14 +734,18 @@ export function CollabRunsPanel({ runId, teams, agents, onOpenRun }: Props) {
     >
     <div className="collab-shell">
       <aside className="collab-list">
-        <button
-          className="btn primary collab-new-run"
-          onClick={() => setPicking(true)}
-          title="新建协作任务"
-          aria-label="新建协作任务"
-        >
-          ＋
-        </button>
+        {/* 头部与对话列表同一版式：标题在左，右侧一枚品牌色小加号（文字收进 title） */}
+        <div className="collab-list-head">
+          <span className="card-section-title">协作任务</span>
+          <button
+            className="collab-new-btn"
+            onClick={() => setPicking(true)}
+            title="新建协作任务"
+            aria-label="新建协作任务"
+          >
+            <PlusIcon size={15} />
+          </button>
+        </div>
         {runs.map((run) => (
           <button
             key={run.id}
@@ -750,7 +754,7 @@ export function CollabRunsPanel({ runId, teams, agents, onOpenRun }: Props) {
           >
             <div className="chat-item-title">
               <span className={`pill ${RUN_STATUS[run.status]?.pill ?? ''}`}>{RUN_STATUS[run.status]?.label ?? run.status}</span>
-              {run.title}
+              <span className="collab-item-title-text">{run.title}</span>
             </div>
             <div className="chat-item-meta">
               <span>{run.team_name}</span>

@@ -139,6 +139,26 @@ export function MenuIcon(props: IconProps) {
   )
 }
 
+/** 新建对话：对话气泡 + 气泡内一枚加号（顶栏「新建对话」）。 */
+export function ChatPlusIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M8.2 17.75H16.25A4.25 4.25 0 0 0 20.5 13.5V8.75A4.25 4.25 0 0 0 16.25 4.5H7.75A4.25 4.25 0 0 0 3.5 8.75V13.5A4.25 4.25 0 0 0 5.65 17.2L4.6 19.65A0.55 0.55 0 0 0 5.35 20.35L8.2 17.75Z" />
+      <path d="M12 7.6v5.2" />
+      <path d="M9.4 10.2h5.2" />
+    </Icon>
+  )
+}
+
+/** 轨迹调试：心电图式脉冲线（比列表式图标更能传达「过程回放」）。 */
+export function ActivityIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M3 12h3.2l1.9-5.2 2.6 10.4 2.1-7.4 1.6 2.2H21" />
+    </Icon>
+  )
+}
+
 /** 细线对勾：勾选型气泡里的选中标记（选中显示、未选中隐藏）。 */
 export function CheckIcon(props: IconProps) {
   return (
@@ -428,19 +448,4 @@ const NAV_ICONS: Record<NavIconName, ComponentType<IconProps>> = {
 export function NavIcon({ name, ...props }: IconProps & { name: NavIconName }) {
   const Component = NAV_ICONS[name]
   return <Component {...props} />
-}
-
-/** 时间线：一条竖轴串三个节点（轨迹调试视图的入口，只读旁路的意思） */
-export function TraceIcon(props: IconProps) {
-  return (
-    <Icon {...props}>
-      <path d="M6 4.5v15" />
-      <circle cx="6" cy="6.5" r="1.7" />
-      <circle cx="6" cy="12" r="1.7" />
-      <circle cx="6" cy="17.5" r="1.7" />
-      <path d="M11 6.5h9" />
-      <path d="M11 12h9" />
-      <path d="M11 17.5h9" />
-    </Icon>
-  )
 }

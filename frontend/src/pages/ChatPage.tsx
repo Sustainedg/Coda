@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { Composer } from '../components/Composer'
 import { ContextMeter } from '../components/ContextMeter'
@@ -6,15 +6,13 @@ import { ConversationThread, type ConversationThreadItem } from '../components/C
 import {
   AgentIcon,
   FolderIcon,
-  MenuIcon,
   ModelIcon,
-  PlusIcon,
+  ChatPlusIcon,
+  ActivityIcon,
   ShareIcon,
   SpeakerIcon,
-  TraceIcon,
   TrashIcon,
 } from '../components/Icons'
-import { ConversationList } from '../components/ConversationList'
 import { TraceDrawer } from '../components/TraceDrawer'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { MascotStage } from '../components/MascotStage'
@@ -43,11 +41,6 @@ import {
   markdownFileName,
   type ExportChoice,
 } from '../lib/conversationExport'
-import {
-  readSidebarCollapsed,
-  subscribeSidebarCollapsed,
-  toggleSidebarCollapsed,
-} from '../lib/sidebarCollapsed'
 import { useThemeMode } from '../lib/theme'
 import { useSpeechOutput } from '../lib/tts'
 import { useShowTools } from '../lib/finalOnly'
@@ -108,10 +101,6 @@ export function ChatPage() {
   const { theme } = useThemeMode()
   /** 当前用户：自己发的消息画真头像（见 MessageView 的 user prop） */
   const { user } = useAuth()
-  /** 侧栏折叠：与外壳（App）共用同一份真值
-   *  （顶栏的折叠按钮也能折，见 lib/sidebarCollapsed）。
-   *  宽窗读本机偏好；窄窗默认折叠、但允许从这里临时展开。 */
-  const sidebarCollapsed = useSyncExternalStore(subscribeSidebarCollapsed, readSidebarCollapsed)
   /** 顶栏「新建对话」正在创建（期间按钮置灰，避免连点开出两条） */
   const [creating, setCreating] = useState(false)
   /**
@@ -720,8 +709,8 @@ export function ChatPage() {
   }
 
   /**
-   * 顶栏的「新建对话」：与侧栏「＋ 新建」同一条路 —— 用默认智能体开一条新对话，
-   * 工作目录留空（进去后随时改）；还没设过默认智能体时把错误亮出来，让用户去侧栏挑一个。
+   * 顶栏的「新建对话」：用默认智能体开一条新对话，工作目录留空（进去后随时改）；
+   * 还没设过默认智能体时把错误亮出来，让用户去列表里挑一个。
    *
    * 先找「从未被使用」的空对话：有就直接跳过去（标题没动过、没发过消息、输入框没草稿），
    * 连点这个按钮也不会堆出一排「新对话」；确实没有才真开一条新的。
@@ -1085,30 +1074,15 @@ export function ChatPage() {
   return (
     <MediaUrlProvider resolver={resolveMediaUrl}>
       <div className="chat-shell">
-      {/* 对话列表与协作页的「协作任务列表」同一位置：页内左栏。 */}
+      {/* 对话列表已回到左侧菜单栏下半部分（见 App 外壳），这里只留对话主区。 */}
       <div className="chat-body">
-        <aside className="chat-conv-list">
-          <ConversationList />
-        </aside>
       <section className="chat-pane">
         {active ? (
           <>
-            {/* 顶栏左侧：折叠侧栏 + 新建对话（与移动端顶栏同一套布局）；中间不放标题 ——
-                对话名左侧栏一直看得见，顶栏不重复它。右侧是导出 / 朗读。
-                折叠按钮**任何宽度都渲染**：窄窗默认折叠，
-                但它就是窄窗下展开侧栏的入口。 */}
+            {/* 顶栏左侧：新建对话；中间不放标题 —— 对话名左侧栏一直看得见。
+                右侧是导出 / 朗读。 */}
             <div className="chat-topbar">
               <div className="chat-topbar-lead">
-                <button
-                  className="icon-btn"
-                  onClick={toggleSidebarCollapsed}
-                  aria-expanded={!sidebarCollapsed}
-                  aria-controls="app-sidebar"
-                  aria-label={sidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'}
-                  title={sidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'}
-                >
-                  <MenuIcon size={18} />
-                </button>
                 <button
                   className="icon-btn"
                   onClick={() => void startConversation()}
@@ -1116,7 +1090,7 @@ export function ChatPage() {
                   aria-label="新建对话"
                   title="用默认智能体开一条新对话（智能体与工作目录进去后还能改）"
                 >
-                  <PlusIcon size={18} />
+                  <ChatPlusIcon size={18} />
                 </button>
                 {/* 调试按钮紧挨「新建对话」：显隐只认后端权威开关 user.trace_debug，
                     关闭时整颗按钮不渲染（不是 display:none，避免被误点）。 */}
@@ -1128,7 +1102,7 @@ export function ChatPage() {
                     aria-pressed={traceOpen}
                     title="查看这条对话的调试轨迹（只读，不发写请求）"
                   >
-                    <TraceIcon size={18} />
+                    <ActivityIcon size={18} />
                   </button>
                 )}
               </div>

@@ -182,15 +182,6 @@ export function ConversationList() {
     <div className="sidebar-conversations">
       <div className="sidebar-section-head">
         <span className="card-section-title">对话</span>
-        <button
-          className="btn sm ghost"
-          disabled={creating}
-          onClick={() => (pickerOpen ? setPickerOpen(false) : void create())}
-          aria-expanded={pickerOpen}
-          title="用默认智能体开一条新对话（智能体与工作目录进去后还能改）"
-        >
-          {pickerOpen ? '取消' : '＋ 新建'}
-        </button>
       </div>
 
       {error && <div className="banner err">{error}</div>}
@@ -203,6 +194,14 @@ export function ConversationList() {
             </p>
           ) : (
             <div className="sidebar-picker">
+              {/* 原来的「取消」靠头部新建按钮切换；入口挪到顶栏后在这里给一条返回 */}
+              <button
+                className="chat-item"
+                onClick={() => setPickerOpen(false)}
+                title="返回对话列表"
+              >
+                <span className="chat-item-title">← 返回对话列表</span>
+              </button>
               {agents.map((agent) => (
                 <button
                   key={agent.id}
@@ -236,7 +235,7 @@ export function ConversationList() {
           </p>
         ) : conversations.length === 0 ? (
           <p className="dim small" style={{ padding: '8px 8px 4px', lineHeight: 1.6 }}>
-            还没有对话：点上面的「＋ 新建」直接用默认智能体开始，进去后还能在输入框上方换智能体与工作目录。
+            还没有对话：点顶栏左上角的「新建对话」图标直接用默认智能体开始，进去后还能在输入框上方换智能体与工作目录。
           </p>
         ) : (
           conversations.map((conversation) => {

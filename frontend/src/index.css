@@ -489,7 +489,8 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .app-shell.collapsed .brand-text,
 .app-shell.collapsed .nav-link .nav-label,
-.app-shell.collapsed .nav-chevron,
+.app-shell.collapsed .nav-chevron { display: none; }
+/* 菜单栏折叠成图标列时，下半部分的对话列表一并收起（68px 放不下）。 */
 .app-shell.collapsed .sidebar-conversations { display: none; }
 /* 折叠态的导航图标：行距放大（呼吸感），图标 hover 弹大一档，名字气泡从右侧滑入。
    气泡平时藏在图标左边外侧（看不见），hover 时滑到右侧并淡入 —— 不用 JS，纯 CSS。 */
@@ -531,29 +532,8 @@ code, pre, .mono { font-family: var(--mono); }
 /* ---------- 对话 ---------- */
 .chat-shell { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 
-/* 对话页的页内左栏（对话列表）与协作页的协作任务列表同一版式。 */
+/* 对话列表住在左侧菜单栏下半部分（App 外壳），页内只留对话主区。 */
 .chat-body { display: flex; flex: 1; min-height: 0; min-width: 0; }
-.chat-conv-list {
-  /* 与 `.sidebar` 同一份缩放：对话行原来住在侧栏里，挪到页内后要继承同样的
-     字号 / 图标缩放，否则行变宽、悬停浮出的操作图标会被右边缘裁掉。 */
-  --sbs: 0.963;
-  width: 300px; flex: none; min-height: 0;
-  padding: 12px 14px 12px 10px;
-  display: flex; flex-direction: column; overflow: hidden;
-}
-/* 关键：列布局 + 允许收缩。之前这里是行向 flex，`.sidebar-conversations` 作为行项
-   `min-width: auto` 撑到内容的最小宽度（长标题 / 时间都是 nowrap），整块超出 280px 后
-   被 `overflow: hidden` 从右边裁掉 —— 视觉上就是「时间/图标显示不全、像被挤扁」。 */
-.chat-conv-list .sidebar-conversations { flex: 1; min-width: 0; width: 100%; }
-/* 纵向照常滚动，横向一律不滚；行本身也允许收缩，让 ellipsis 生效。 */
-.chat-conv-list .sidebar-scroll { overflow-x: hidden; }
-.chat-conv-list .chat-item { min-width: 0; }
-/* 两枚操作图标（✎ / 🗑）实际只占 ~62px：悬停时让开 68px 即可，
-   比原来的 84px 多还给副行 16px，时间不会再被挤掉。 */
-.chat-conv-list .chat-item:hover .chat-item-main,
-.chat-conv-list .chat-item:focus-within .chat-item-main { padding-right: calc(68px * var(--sbs, 1)); }
-/* 列表根节点原本带侧栏的「分隔线 + 上边距」样式，页内左栏不需要。 */
-.chat-conv-list .sidebar-conversations { margin-top: 0; border-top: none; }
 
 /* ---------- 对话行（左侧栏列表 / 选智能体新建对话共用） ----------
    鼠标移上去时右上角浮出「⋯ 会话操作 / ✎ 重命名 / 🗑 删除」三个小图标（见 ConversationList）。
@@ -1941,19 +1921,42 @@ code, pre, .mono { font-family: var(--mono); }
 /* ---------- 协作：运行 / 设置 两栏骨架 ---------- */
 .collab-shell { display: grid; grid-template-columns: 268px 1fr; flex: 1; min-height: 0; }
 .collab-settings { display: grid; grid-template-columns: 250px 1fr; flex: 1; min-height: 0; }
-.collab-list { border-right: 1px solid var(--border); overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
-/* 新建协作任务：列表顶部一枚紧凑的加号按钮（全文字收进 title / aria-label）。 */
-.collab-list .collab-new-run {
-  width: 100%; height: 34px; padding: 0; justify-content: center;
-  font-size: 18px; line-height: 1;
+.collab-list { border-right: 1px solid var(--border); overflow: auto; padding: 12px 10px; display: flex; flex-direction: column; gap: 4px; }
+/* 头部与对话列表同一版式：「协作任务」标题在左、品牌色小加号在右 */
+.collab-list-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 4px 6px;
 }
+.collab-new-btn {
+  flex: none; width: 26px; height: 26px;
+  display: grid; place-items: center;
+  border: 1px solid transparent; border-radius: 8px; background: none;
+  color: var(--brand); cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.collab-new-btn:hover { background: var(--brand-soft); color: var(--brand); }
+/* 列表行：与对话行同版式 —— 两行结构、标题可省略、副行淡色 */
 .collab-item {
-  display: block; width: 100%; text-align: left; padding: 10px 11px; cursor: pointer; color: inherit;
-  border: 1px solid transparent; border-radius: var(--radius-sm); background: none;
+  display: block; width: 100%; text-align: left; padding: 8px 10px; cursor: pointer; color: inherit;
+  border: 1px solid transparent; border-radius: var(--radius-sm); background: none; font: inherit;
   transition: background 0.15s, border-color 0.15s;
 }
 .collab-item:hover { background: var(--bg-hover); }
 .collab-item.active { background: var(--brand-soft); border-color: rgba(217, 79, 208, 0.3); }
+.collab-item .chat-item-title {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 13px; font-weight: 550; line-height: 1.45;
+}
+/* 标题长时省略：状态 pill 固定占位，标题自己收缩 */
+.collab-item .chat-item-title { min-width: 0; }
+.collab-item .pill { flex: none; }
+.collab-item-title-text {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.collab-item .chat-item-meta {
+  display: flex; gap: 4px; margin-top: 2px;
+  font-size: 11.5px; color: var(--text-dim);
+}
 .collab-main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 /* 输入区复用普通对话的版式（.chat-composer）：不参与弹性收缩，消息区自己滚动。 */
 .collab-main > .chat-composer { flex: none; }
@@ -2369,7 +2372,6 @@ code, pre, .mono { font-family: var(--mono); }
   .skill-shell { grid-template-columns: 1fr; }
   .collab-shell, .collab-settings { grid-template-columns: 1fr; }
   .collab-list { display: none; }
-  .chat-conv-list { display: none; }
   .collab-drawer-body { grid-template-columns: 1fr; }
   .collab-tree { border-right: none; border-bottom: 1px solid var(--border); max-height: 38%; }
   .collab-detail-grid { grid-template-columns: 1fr; }

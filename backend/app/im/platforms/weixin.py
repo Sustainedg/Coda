@@ -55,6 +55,11 @@ MAX_MEDIA_BYTES = 20 * 1024 * 1024
 MEDIA_TIMEOUT = 60.0
 #: 长轮询超时（秒）；响应里的 ``longpolling_timeout_ms`` 可覆盖。
 POLL_TIMEOUT = 35.0
+#: typing_ticket 的缓存时长（秒）：官方插件按 24h 随机刷新，这里取整。
+TYPING_TICKET_TTL = 24 * 3600
+#: sendtyping 的 status：1 = 正在输入（协议没有明确的“停止”，指示会自己过期）。
+TYPING_STATUS = 1
+
 #: peers（每用户 context_token）只保留最近这么多个：runtime 是节流全量落库的 JSON，
 #: 无上限增长会让库越来越肥；被淘汰的 peer 下次发消息会带来新 token，自愈无损耗。
 PEER_LIMIT = 200
@@ -427,6 +432,51 @@ class WeixinConnection(ConnectionBase):
             data=plain,
             media_type=_guess_media_type(kind, name),
         )
+
+    async def typing(self, chat: ChatRef) -> None:
+        """「正在输入」：先经 getconfig 拿 typing_ticket（按 peer 缓存 24h），再 sendtyping。
+
+        全程尽力而为：拿不到 ticket（对方没发过消息、上游拒绝）或发送失败都静默返回，
+        不影响正常收发。ticket 失效时清缓存，下一次节拍会重新取。
+        """
+        peer = (self.state.get().get("peers") or {}).get(chat.key) or {}
+        context_token = str(peer.get("context_token") or "")
+        if not context_token:
+            return
+        ticket = str(peer.get("typing_ticket") or "")
+        cached_at = float(peer.get("ticket_at") or 0.0)
+        if not ticket or time.time() - cached_at > TYPING_TICKET_TTL:
+            try:
+                data = await _request(
+                    self.client, f"{self.base_url}/ilink/bot/getconfig",
+                    token=self.token,
+                    payload={"ilink_user_id": chat.key, "context_token": context_token},
+                    timeout=10.0,
+                )
+            except AdapterError:
+                return
+            if _code_of(data) != 0:
+                return
+            ticket = str(data.get("typing_ticket") or "")
+            if not ticket:
+                return
+            peers = dict(self.state.get().get("peers") or {})
+            if chat.key in peers:
+                peers[chat.key] = {**peers[chat.key], "typing_ticket": ticket, "ticket_at": time.time()}
+                self.state.set(peers=peers)
+        try:
+            await _request(
+                self.client, f"{self.base_url}/ilink/bot/sendtyping",
+                token=self.token,
+                payload={"ilink_user_id": chat.key, "typing_ticket": ticket, "status": TYPING_STATUS},
+                timeout=10.0,
+            )
+        except AdapterError:
+            # ticket 可能已被上游轮换：清掉缓存，下次节拍重新 getconfig。
+            peers = dict(self.state.get().get("peers") or {})
+            if chat.key in peers and peers[chat.key].get("typing_ticket") == ticket:
+                peers[chat.key] = {k: v for k, v in peers[chat.key].items() if k not in ("typing_ticket", "ticket_at")}
+                self.state.set(peers=peers)
 
     async def send(self, chat: ChatRef, message: OutboundMessage) -> None:
         peer = (self.state.get().get("peers") or {}).get(chat.key) or {}

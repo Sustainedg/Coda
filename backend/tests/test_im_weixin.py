@@ -317,6 +317,83 @@ async def test_peers_are_capped_to_the_recent_window():
     assert after["new@im.wechat"]["context_token"] == "ctx-new"
 
 
+# --- 阶段 3：typing「正在输入」 ----------------------------------------------
+
+
+async def test_typing_fetches_ticket_then_sends(monkeypatch: pytest.MonkeyPatch):
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_request(client: Any, path: str, **kwargs: Any) -> dict[str, Any]:
+        payload = kwargs["payload"]
+        calls.append((path.rsplit("/", 1)[-1], payload))
+        if "getconfig" in path:
+            return {"ret": 0, "typing_ticket": "ticket-1"}
+        return {"ret": 0}
+
+    monkeypatch.setattr(wx, "_request", fake_request)
+    handle = _make_connection()
+    handle.state.set(peers={"p@im.wechat": {"context_token": "ctx", "last_seen": 0}})
+    await handle.typing(ChatRef(key="p@im.wechat"))
+    assert [name for name, _ in calls] == ["getconfig", "sendtyping"]
+    assert calls[0][1] == {"ilink_user_id": "p@im.wechat", "context_token": "ctx"}
+    assert calls[1][1]["typing_ticket"] == "ticket-1"
+    assert calls[1][1]["status"] == wx.TYPING_STATUS
+    peer = handle.state.get()["peers"]["p@im.wechat"]
+    assert peer["typing_ticket"] == "ticket-1" and peer["ticket_at"] > 0
+
+
+async def test_typing_reuses_cached_ticket(monkeypatch: pytest.MonkeyPatch):
+    paths: list[str] = []
+
+    async def fake_request(client: Any, path: str, **kwargs: Any) -> dict[str, Any]:
+        paths.append(path.rsplit("/", 1)[-1])
+        return {"ret": 0, "typing_ticket": "ticket-x"} if "getconfig" in path else {"ret": 0}
+
+    monkeypatch.setattr(wx, "_request", fake_request)
+    handle = _make_connection()
+    handle.state.set(peers={"p": {"context_token": "c", "last_seen": 0}})
+    await handle.typing(ChatRef(key="p"))
+    await handle.typing(ChatRef(key="p"))
+    assert paths == ["getconfig", "sendtyping", "sendtyping"]
+
+
+async def test_typing_without_context_token_is_a_no_op():
+    _mock(lambda request: pytest.fail("没有 context_token 不应发起任何请求"))
+    handle = _make_connection()
+    await handle.typing(ChatRef(key="stranger"))  # 不抛错即通过
+
+
+async def test_typing_failure_clears_cached_ticket(monkeypatch: pytest.MonkeyPatch):
+    calls: list[str] = []
+
+    async def fake_request(client: Any, path: str, **kwargs: Any) -> dict[str, Any]:
+        name = path.rsplit("/", 1)[-1]
+        calls.append(name)
+        if name == "getconfig":
+            return {"ret": 0, "typing_ticket": "stale"}
+        raise wx.AdapterError("微信返回 -2: ticket 失效")
+
+    monkeypatch.setattr(wx, "_request", fake_request)
+    handle = _make_connection()
+    handle.state.set(peers={"p": {"context_token": "c", "last_seen": 0}})
+    await handle.typing(ChatRef(key="p"))
+    peer = handle.state.get()["peers"]["p"]
+    assert "typing_ticket" not in peer
+    # 下一次节拍会重新 getconfig
+    await handle.typing(ChatRef(key="p"))
+    assert calls == ["getconfig", "sendtyping", "getconfig", "sendtyping"]
+
+
+async def test_typing_swallows_getconfig_errors(monkeypatch: pytest.MonkeyPatch):
+    async def fake_request(client: Any, path: str, **kwargs: Any) -> dict[str, Any]:
+        raise wx.AdapterError("微信连接失败：超时")
+
+    monkeypatch.setattr(wx, "_request", fake_request)
+    handle = _make_connection()
+    handle.state.set(peers={"p": {"context_token": "c", "last_seen": 0}})
+    await handle.typing(ChatRef(key="p"))  # 不抛错即通过
+
+
 # --- check 的弱校验 ---------------------------------------------------------
 
 

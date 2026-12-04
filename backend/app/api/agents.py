@@ -109,7 +109,7 @@ async def _ensure_memory_project(profile: AgentProfile) -> None:
     except memory_service.MemoryNotInstalledError as exc:
         raise HTTPException(
             status_code=422,
-            detail=f"记忆系统尚未安装，无法启用知识库：{exc}",
+            detail=f"知识库尚未安装，无法启用：{exc}",
         ) from None
     except memory_service.MemorySettingsError as exc:
         raise HTTPException(status_code=422, detail=f"知识库项目准备失败：{exc}") from None

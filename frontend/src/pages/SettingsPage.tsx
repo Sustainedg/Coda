@@ -39,7 +39,7 @@ const ALL_TABS = [
   { id: 'gateways', label: '网关' },
   { id: 'external', label: '外部 API' },
   { id: 'credentials', label: '凭据' },
-  { id: 'memory', label: '记忆系统' },
+  { id: 'memory', label: '知识库' },
   { id: 'backup', label: '备份' },
   { id: 'kernels', label: '内核管理' },
   { id: 'about', label: '关于' },
@@ -251,14 +251,14 @@ export function SettingsPage() {
 
         {tab === 'credentials' && <CredentialVault />}
 
-        {/* 记忆系统：Basic Memory 的平台级配置（embedding 提供商 / 敏感参数 / 存储状态），
+        {/* 知识库：Basic Memory 的平台级配置（embedding 提供商 / 敏感参数 / 存储状态），
             外壳模式不改 basic-memory 源码 —— 仅管理员，与网关 / 凭据同级的平台基础设施。 */}
         {tab === 'memory' &&
           (isAdmin ? (
             <MemorySettingsPanel />
           ) : (
             <section className="card">
-              <div className="card-title">记忆系统由管理员配置</div>
+              <div className="card-title">知识库由管理员配置</div>
               <p className="dim small">这一项管理全平台共享的记忆库（Basic Memory），只有管理员能修改。</p>
             </section>
           ))}

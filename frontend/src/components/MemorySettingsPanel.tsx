@@ -16,7 +16,7 @@ import {
 } from '../lib/memoryConfigMeta'
 import type { MemoryConfigGroupId } from '../lib/memoryConfigMeta'
 /**
- * 记忆系统设置（两端共用）：Basic Memory 的 `bm config` 外壳面板。
+ * 知识库设置（两端共用）：Basic Memory 的 `bm config` 外壳面板。
  *
  * 按 docs/计划任务/basic-memory-layering-plan.md §P3 的铁律实现：
  * - 只碰标准 key，按 `memoryConfigMeta` 里的中文说明分组；未收录的新字段落到
@@ -25,7 +25,7 @@ import type { MemoryConfigGroupId } from '../lib/memoryConfigMeta'
  * - `source=env` 的值置灰只读（由环境变量控制）；
  * - 敏感键（api_key 等）只回掩码，保存时传回掩码＝保持原值；
  * - 修改后需重启 MCP 进程才生效（面板给出提示）；
- * - bm 未安装时展示「安装记忆系统」引导（复制安装命令 → 装好重新检测）。
+ * - bm 未安装时展示「安装知识库」引导（复制安装命令 → 装好重新检测）。
  * 两端复用同一份（桌面端＝设置页标签、移动端＝设置页配置入口），
  * 样式只用 `card` / `field` / `banner` 等两端样式表都有的原语类。
  */
@@ -177,7 +177,7 @@ export function MemorySettingsPanel() {
   }, [loadEmbeddingStatus, scheduleSilentRefetch])
 
   useEffect(() => {
-    // 记忆系统是平台级配置（管理员专用）：成员不拉接口，避免必现的 403。
+    // 知识库是平台级配置（管理员专用）：成员不拉接口，避免必现的 403。
     if (!isAdmin) {
       setLoading(false)
       return
@@ -242,7 +242,7 @@ export function MemorySettingsPanel() {
         }
         if (event.type === 'finished') {
           if (event.ok) {
-            setNotice('安装完成，记忆系统已就绪')
+            setNotice('安装完成，知识库已就绪')
           } else {
             setError(event.error ?? '安装失败：请查看输出')
           }
@@ -454,7 +454,7 @@ export function MemorySettingsPanel() {
   if (loading) {
     return (
       <section className="card">
-        <div className="card-title">记忆系统</div>
+        <div className="card-title">知识库</div>
         <p className="dim small">
           <span className="spin">◌</span> 正在读取 Basic Memory 配置…
         </p>
@@ -466,7 +466,7 @@ export function MemorySettingsPanel() {
   if (!isAdmin) {
     return (
       <section className="card">
-        <div className="card-title">记忆系统由管理员配置</div>
+        <div className="card-title">知识库由管理员配置</div>
         <p className="dim small">这一项管理全平台共享的记忆库（Basic Memory），只有管理员能修改。</p>
       </section>
     )
@@ -476,9 +476,9 @@ export function MemorySettingsPanel() {
   if (installCommand !== null) {
     return (
       <section className="card">
-        <div className="card-title">安装记忆系统</div>
+        <div className="card-title">安装知识库</div>
         <p className="dim small" style={{ marginBottom: 10 }}>
-          {health?.message ?? '记忆系统（Basic Memory）尚未安装。'}
+          {health?.message ?? '知识库（Basic Memory）尚未安装。'}
           它是各智能体共享的知识库：笔记跨对话持久保存，按项目分层、按智能体分配可见范围。
         </p>
         <div className="field">

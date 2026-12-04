@@ -1,11 +1,67 @@
 from __future__ import annotations
 
-__version__ = "V0.1.12"
+__version__ = "V0.1.13"
 
 #: 版本记录（最新在前）。版本号只在公开发版时递增，日常提交不动版本号。
 #: 版本号采用「V主.次.修订」三段式：V0.1 是首个公开版本，后续修订顺延。
 #: 此前的 V0.01–V0.43 为内部迭代编号，不再逐条单列。
 VERSION_HISTORY: tuple[dict[str, object], ...] = (
+    {
+        "version": "V0.1.13",
+        "date": "2026-12-04",
+        "title": "WebDAV 备份 · 上下文双层配置 · 桌面端启动加速与免登录",
+        "highlights": (
+            "【功能】新增管理员 WebDAV 备份与恢复：配置 / 立即备份 / 历史 / 恢复四件套。"
+            "config 备份是 SQLite 在线快照，full 备份在快照之外再把用户文件打包成 tar.gz；"
+            "上传走统一的 egress 出口过滤，WebDAV 口令经 security 加密落库、接口只回掩码，"
+            "留空表示不改动。备份路径全部取自运行时 settings：数据库地址尊重 "
+            "CODA_DATABASE_URL，工作目录 / 技能库分别取 workspaces_root / "
+            "skill_libraries_root；恢复按当前 settings 映射回真实目录，临时库放在目标库"
+            "同目录，避免跨盘 rename 失败。restore-pending 在 init_db 之前落地，旧库保留"
+            "为 .bak、WAL 一并清理，重启后生效",
+            "【功能】上下文配置双层化：用户级配置之外新增对话级覆盖"
+            "（conversations.context_settings_json，按 ADDITIVE_COLUMNS 登记迁移）；"
+            "PUT /api/system/context 带 conversation_id 写覆盖、reset=true 清除；"
+            "运行与面板统一走 resolve_settings，优先级「对话覆盖 > 用户级」。对话页上下文"
+            "计量条显示当前生效值，移动端对话页也接入 ContextMeter",
+            "【功能】桌面端启动加速与安装期预热（P0–P3）：P0 把 startup.log / backend.log "
+            "落盘并按大小轮转，分阶段埋点，失败弹窗按阶段给出可操作建议；健康检查改为进程"
+            "感知，后端退出立即失败而非空转 180 秒，失败后先停后端再弹窗，杜绝僵尸进程。"
+            "P1 把技能扫描 / 内置 MCP 播种 / 协作恢复移到 yield 之后的后台串行队列，"
+            "/api/health 秒级可用，warmup 状态随健康接口暴露（只加不改）。P2 由 NSIS "
+            "customInstall 调用 Coda.exe --prewarm，提前物化后端、校验方案 A、compileall "
+            "预编译，失败静默、首启自动补做。P3 打包加固：check-runtimes 深度校验关键包 / "
+            "依赖指纹 / wheelhouse，生成 runtime-manifest.json，CODA_OFFLINE=1 可禁止在线 "
+            "pip 兜底；后端子进程设置 PYTHONNOUSERSITE=1 并清空 PYTHONHOME / PYTHONPATH，"
+            "避免用户级 Python 包污染打包依赖",
+            "【功能】待发送队列按消息所属对话保留：切换对话不再清空排队消息，自动发送只挑"
+            "当前对话的条目，避免被其他对话排在前面的消息阻塞",
+            "【功能】内核管理卡片展示远端最新版本：内核缓存表补 latest 两列（同样按 "
+            "ADDITIVE_COLUMNS 登记），列表接口随行返回；scheduler 启动补齐改为异步会话，"
+            "不再拖住启动。内核管理页移除「正在运行」板块",
+            "【界面】导航与对话列表回正：对话列表回到左侧栏，顶栏左侧改为「新建对话」"
+            "气泡＋号（创建期间置灰防连点，确实没有可用对话才真开一条）；侧栏下半部分的"
+            "智能体列表移除，智能体统一从智能体页进入。轨迹调试入口换成心电图式脉冲线图标，"
+            "协作运行列表版式与对话列表对齐",
+            "【界面】设置页重组：「外观 / 网络」合并为「系统」，新增仅管理员可见的「备份」"
+            "标签；「关于」移除系统信息；「记忆系统」统一更名为「知识库」，接口错误文案与"
+            "安装引导同步调整；移动端设置页补备份入口。换智能体弹窗增加搜索、收窄为窄版式，"
+            "登录卡收窄；账号相关文案「口令」统一改为「密码」",
+            "【修复】桌面本机模式回环免令牌：desktop_local 且已配置会话令牌时，回环地址"
+            "（127.0.0.1）的无令牌请求按本机 owner 放行，浏览器直接打开本机地址免登录；"
+            "局域网访问仍返回 401。AuthGate 与 desktop.ts 的免登录判断只看后端 "
+            "desktop_local，不再要求页面运行在桌面壳内",
+            "【修复】知识库配置读取改为 stale-while-revalidate：过期先返回旧值、后台刷新"
+            "后前端静默补拉，后台任务持强引用防 GC；面板不再因为一次刷新失败就整块报错",
+            "【文档】新增多份内核接入方案（OpenCode / Pi Coding Agent / QwenPaw 等）与 "
+            "OpenAI harness 架构升级方案；桌面说明补充诊断日志、环境变量开关与启动预热",
+            "【验证】后端 pytest 1399 passed / 1 skipped；前端 tsc --noEmit 与 npm run build "
+            "通过；移动端外壳缓存版本 +1（SHELL_CACHE v158 / ASSET_CACHE v157）",
+            "【其他】桌面端与网页 / 后端同版本 0.1.13（desktop/package.json 与 "
+            "package-lock 同步）；安装包由桌面 CI 追加到同一个 v0.1.13 Release，并刷新"
+            "滚动 Release desktop-latest",
+        ),
+    },
     {
         "version": "V0.1.12",
         "date": "2026-12-03",

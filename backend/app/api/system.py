@@ -308,7 +308,7 @@ def _not_installed_response() -> dict:
     """bm 未安装时的统一响应：不是错误，而是「待安装」状态（前端展示安装引导）。"""
     return {
         "installed": False,
-        "message": "记忆系统（Basic Memory）尚未安装",
+        "message": "知识库（Basic Memory）尚未安装",
         "install_command": "uv tool install basic-memory",
         "items": [],
     }
@@ -346,7 +346,7 @@ async def set_memory_config(
     try:
         item = await memory_service.set_config(key, payload.value)
     except memory_service.MemoryNotInstalledError:
-        raise HTTPException(status_code=503, detail="记忆系统尚未安装，请先安装 Basic Memory") from None
+        raise HTTPException(status_code=503, detail="知识库尚未安装，请先安装 Basic Memory") from None
     except memory_service.MemorySettingsError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     return {"item": {"key": item.key, "value": item.value, "source": item.source}}
@@ -361,7 +361,7 @@ async def unset_memory_config(
     try:
         item = await memory_service.unset_config(key)
     except memory_service.MemoryNotInstalledError:
-        raise HTTPException(status_code=503, detail="记忆系统尚未安装，请先安装 Basic Memory") from None
+        raise HTTPException(status_code=503, detail="知识库尚未安装，请先安装 Basic Memory") from None
     except memory_service.MemorySettingsError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
     return {"item": {"key": item.key, "value": item.value, "source": item.source}}

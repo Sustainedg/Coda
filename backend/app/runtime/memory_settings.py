@@ -166,7 +166,7 @@ class MemorySettingsError(RuntimeError):
 
 
 class MemoryNotInstalledError(MemorySettingsError):
-    """bm 命令不存在：记忆系统（Basic Memory）尚未安装。
+    """bm 命令不存在：知识库（Basic Memory）尚未安装。
 
     与其它错误分开：接口层据此返回「未安装」状态而不是 503，
     前端展示安装引导而不是报错横幅。
@@ -255,7 +255,7 @@ def find_bm() -> str:
         except OSError:
             continue
     raise MemoryNotInstalledError(
-        "记忆系统（Basic Memory）尚未安装：找不到 bm 命令。"
+        "知识库（Basic Memory）尚未安装：找不到 bm 命令。"
         "安装：uv tool install basic-memory"
     )
 

@@ -111,8 +111,9 @@ for (const ext of names) {
   moved.push([link, bak]);
   console.log('已把本机既有的 ' + link + ' 挪到 ' + bak + '：它不属于平台的这份安装，npm 不肯直接覆盖');
 }
+const installArgs = __INSTALL_ARGS__;
 const registryArgs = __REGISTRY_ARGS__;
-const result = spawnSync(NPM, ['install', '-g', spec, ...registryArgs], { stdio: 'inherit', shell: WIN });
+const result = spawnSync(NPM, ['install', '-g', spec, ...installArgs, ...registryArgs], { stdio: 'inherit', shell: WIN });
 if (result.status !== 0 && moved.length) {
   for (const [link, bak] of moved) {
     try { fs.renameSync(bak, link); } catch (e) {}
@@ -189,6 +190,7 @@ def npm_install_argv(
     bin_name: str,
     latest: bool = False,
     registry: str | None = None,
+    extra_args: tuple[str, ...] = (),
 ) -> list[str]:
     """构造「npm 全局安装 / 更新」的命令，顺带处理本机既有的 bin 占位。
 
@@ -206,12 +208,18 @@ def npm_install_argv(
 
     ``registry`` 用于官方文档明确要求指定源的包（镜像站可能没有）：只影响这一次安装，
     不改用户本机的 npm 配置。
+
+    ``extra_args`` 是追加到 ``npm install -g`` 上的旗标（例如 ``--ignore-scripts``）。
+    它们会被写进包装脚本里，而不是拼在 ``node -e`` 外面 —— 真正执行安装的是脚本
+    内部的 ``spawnSync``。
     """
     spec = f"{package}@latest" if latest else package
     registry_args = ["--registry", registry] if registry else []
+    install_args = [str(arg).strip() for arg in extra_args if str(arg).strip()]
     script = (
         _NPM_INSTALL_JS.replace("__BIN_NAME__", json.dumps(bin_name))
         .replace("__SPEC__", json.dumps(spec))
+        .replace("__INSTALL_ARGS__", json.dumps(install_args))
         .replace("__REGISTRY_ARGS__", json.dumps(registry_args))
     )
     return ["node", "-e", script]

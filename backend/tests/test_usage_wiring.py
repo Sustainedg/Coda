@@ -102,6 +102,7 @@ def test_adapter_context_tokens_uses_the_same_core():
         ("codex", m.PROTOCOL_OPENAI_RESPONSES),
         ("deepseek-harness", m.PROTOCOL_DEEPSEEK),
         ("openai-harness", m.PROTOCOL_OPENAI_CHAT),
+        ("pi", m.PROTOCOL_PI),
         # 未采到真实样本：显式 unknown（pending 阻塞）。
         ("hermes-agent", m.PROTOCOL_UNKNOWN),
         ("antigravity-cli", m.PROTOCOL_UNKNOWN),

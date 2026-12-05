@@ -254,6 +254,7 @@ def test_registry_exposes_first_party_adapters():
         "codebuddy-cli",
         "doubao-cli",
         "qwen-cli",
+        "pi",
     ):
         assert expected in known_ids()
 

@@ -99,6 +99,26 @@
       "notes": "真实帧；缓存读是大头。该帧是整轮累计，不能当作窗口快照使用。"
     },
     {
+      "file": "pi_message_end_real.json",
+      "kernel": "pi",
+      "source": "native",
+      "frame": "message_end(message.usage)（单次请求）",
+      "protocol": "pi_camel",
+      "provenance": "real",
+      "captured_from": "Pi Coding Agent 1.8.0 + 本地 mock OpenAI 端点回环实测",
+      "extract": null,
+      "expected": {
+        "input_tokens": 10,
+        "output_tokens": 2,
+        "cache_read_tokens": 0,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 0,
+        "context_tokens": 10,
+        "total_tokens": 12
+      },
+      "notes": "真实帧；input 与 cacheRead / cacheWrite 分离，窗口占用 = 三者相加；reasoning 已包含在 output 里，只做明细。缓存非零的样本待补采。"
+    },
+    {
       "file": "openai_chat_cached.json",
       "kernel": "openai-chat（任意兼容端点）",
       "source": "gateway/harness",

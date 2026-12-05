@@ -152,7 +152,7 @@ HOST_PROJECT_DIR=/path/to/projects \
 
 ## 🧭 上手只要五步
 
-0. **设置 → 内核管理** —— 按需安装内核（Claude Code / Codex / Antigravity CLI / Hermes / DeepSeek Harness / 豆包 CLI / Qwen Code）。镜像与首次启动都**不预装**内核，不装就没有可用的智能体类型（为什么？见 [FAQ](#-常见问题)）；豆包、Qwen Code 这类账号型内核在详情里点「登录」扫码即可。
+0. **设置 → 内核管理** —— 按需安装内核（Claude Code / Codex / Antigravity CLI / Hermes / DeepSeek Harness / 豆包 CLI / Qwen Code / Pi）。镜像与首次启动都**不预装**内核，不装就没有可用的智能体类型（为什么？见 [FAQ](#-常见问题)）；豆包、Qwen Code 这类账号型内核在详情里点「登录」扫码即可。
 1. **设置 → 自定义网关** —— 新建网关（名称、地址、协议、鉴权、API 密钥），点「获取模型」拿到可选模型并勾选
 2. **智能体 → 新建** —— 选内核类型、选网关、定默认模型，写头像与系统提示词，按需勾选技能 / MCP，点「连通性测试」确认一次通过
 3. **对话 → 新建对话** —— 选择智能体开始聊天；工具调用、推理过程、token 用量实时展开
@@ -174,6 +174,7 @@ HOST_PROJECT_DIR=/path/to/projects \
 | `codebuddy-cli` | CLI `codebuddy` | ✅ `--resume` | ✅ | 腾讯 CodeBuddy Code：内核详情里点「登录」出授权二维码（`--serve` API），支持**多账号存档与切换**；也支持环境变量凭据；自定义网关走 `models.json`（仅 OpenAI 兼容） |
 | `doubao-cli` | CLI `doubao` | ✅ `--resume` | ➖ 注入到 prompt | 豆包 CLI：扫码登录（无 API Key），内核详情里直接出二维码 |
 | `qwen-cli` | CLI `qwen` | ✅ `--resume` | ✅ | 阿里 Qwen Code：设备码登录（内核详情里点「登录」出二维码）；自定义网关走 OpenAI 兼容的 `settings.json`；技能与 MCP 严格仅分配 |
+| `pi` | CLI `pi` | ✅ `--session-id` | ✅ | Earendil Works Pi：JSON 事件流；隔离家收口 `models.json` / 技能 / MCP；支持原生压缩与 `context.usage` |
 | `deepseek-harness` | CLI `dsh` | ✅ `--session-id` | ✅ 写入 `AGENTS.md` | DeepSeek Harness headless：JSON 事件、沙箱权限、技能与 MCP |
 | `openai-harness` | 进程内 API | ✅ | ✅ | 任意 OpenAI 兼容端点：OpenRouter、vLLM、Ollama…；自带最小 MCP 客户端（stdio / HTTP / SSE）与技能索引 + `read_skill`（不再出现在新建入口） |
 | `custom-cli` | 任意 CLI 命令 | 可声明 | ➖ | **零代码**接入私有 CLI 智能体（不再出现在新建入口） |
@@ -191,6 +192,9 @@ HOST_PROJECT_DIR=/path/to/projects \
 > Qwen Code CLI（`qwen`）要求 **Node.js ≥ 22**；Docker 镜像与桌面版已满足。
 > 它的自定义网关走隔离目录里的 `.qwen/settings.json`（`modelProviders`），
 > 官方链路是设备码登录，不需要 API Key。
+>
+> Pi Coding Agent（`pi`）要求 **Node.js ≥ 22.19**；自定义网关写隔离目录里的
+> `models.json`，官方登录态 P0 不共享（请先绑定网关）。
 
 ### IM 平台（只用长连接 / 长轮询，不开公网端口）
 

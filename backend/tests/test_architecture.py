@@ -60,6 +60,7 @@ BUILTIN_IDS = {
     "codebuddy-cli",
     "doubao-cli",
     "qwen-cli",
+    "pi",
 }
 
 CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -249,6 +250,8 @@ KERNEL_SKILL_MARKERS = (
     "CLAUDE_CONFIG_DIR",
     ".qwen/skills",
     "QWEN_HOME",
+    ".pi/skills",
+    "PI_CODING_AGENT_DIR",
 )
 
 

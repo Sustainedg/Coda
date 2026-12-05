@@ -1,6 +1,7 @@
 # Pi Coding Agent 接入方案
 
-> 状态：**方案评审稿，尚未落地**。
+> 状态：**方案已落地**（`backend/app/agents/builtin/pi.py`）。落地后的真实行为、
+> 测试与偏差记录见 `docs/cli/pi.md`；本文保留为设计与调研依据。
 > 适用对象：要把 Pi（`@earendil-works/pi-coding-agent`）接成平台一等公民的工程师。
 > 调研版本：npm `@earendil-works/pi-coding-agent@1.8.0`（2026-12），Node.js ≥ 22.19.0。
 > 事实基线：Coda 当前工作区。**代码是唯一事实来源**；本文与代码冲突时以代码为准。
@@ -745,7 +746,8 @@ class PiAgent(AgentDefinition):
    - 会话：合法 id 加 `--session-id`，非法 id 不加；
    - 技能：有分配时 `--no-skills --skill <home>/skills`；
    - MCP：`--no-extensions -e builtin:mcp`，没有额外 `--mcp-config`；
-   - auxiliary：`--no-session --no-tools --no-mcp`，不写 models/settings。
+   - auxiliary：`--no-session --no-tools --no-mcp`；**仍写 models/settings**
+     （否则 Pi 没有可用 provider，落地时按可运行性修正，见 `docs/cli/pi.md` §4.10）。
 2. **parse_line**
    - 用本方案实测的真实事件样本：session / text_delta / thinking_delta /
      toolcall_* / message_end / tool_execution_* / compaction_end / agent_settled；

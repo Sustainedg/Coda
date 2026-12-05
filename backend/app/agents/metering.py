@@ -53,6 +53,9 @@ PROTOCOL_OPENAI_RESPONSES = "openai_responses"
 PROTOCOL_OPENAI_COMPAT_CAMEL = "openai_compat_camel"
 PROTOCOL_GEMINI = "gemini"
 PROTOCOL_DEEPSEEK = "deepseek_camel"
+#: Pi Coding Agent 的 Usage：``input`` / ``output`` / ``cacheRead`` / ``cacheWrite``
+#: 驼峰且输入与缓存**分离**（见 ``docs/架构/usage-normalization.md``）。
+PROTOCOL_PI = "pi_camel"
 #: 哨兵：协议未知 / 未采到真实样本。显式传入时**硬阻塞**，不得被字段探测“救活”。
 PROTOCOL_UNKNOWN = "unknown"
 
@@ -63,6 +66,7 @@ PROTOCOLS = (
     PROTOCOL_OPENAI_COMPAT_CAMEL,
     PROTOCOL_GEMINI,
     PROTOCOL_DEEPSEEK,
+    PROTOCOL_PI,
 )
 
 #: 旧调用点 / 网关配置里的粗粒度名字 → 本模块协议。
@@ -81,6 +85,8 @@ _PROTOCOL_ALIASES: dict[str, str | None] = {
     PROTOCOL_GEMINI: PROTOCOL_GEMINI,
     PROTOCOL_DEEPSEEK: PROTOCOL_DEEPSEEK,
     "deepseek": PROTOCOL_DEEPSEEK,
+    PROTOCOL_PI: PROTOCOL_PI,
+    "pi": PROTOCOL_PI,
     "openai": None,
 }
 
@@ -133,6 +139,12 @@ RAW_USAGE_KEY_FIELDS = (
     "reasoningTokens",
     "reasoningOutputTokens",
     "thinking_tokens",
+    # Pi Coding Agent（驼峰且输入 / 缓存分离）
+    "input",
+    "output",
+    "cacheRead",
+    "cacheWrite",
+    "reasoning",
     "total_tokens",
     "totalTokens",
     "input_tokens_details",
@@ -220,6 +232,15 @@ _RULES: dict[str, ProtocolRules] = {
         reasoning_in_output=False,
         verified=False,
     ),
+    # Pi 的 message-types 明确「reasoning 已包含在 output」；input 与
+    # cacheRead / cacheWrite 分开计数（1.8.0 真机 mock 服务样本已核对，
+    # 缓存非零的样本待补采，先把 verified 保持 False）。
+    PROTOCOL_PI: ProtocolRules(
+        protocol=PROTOCOL_PI,
+        cache_in_input=False,
+        reasoning_in_output=True,
+        verified=False,
+    ),
 }
 
 
@@ -237,6 +258,7 @@ _SHAPE_BY_PROTOCOL = {
     PROTOCOL_OPENAI_CHAT: RESPONSE_SHAPE_CHAT,
     PROTOCOL_OPENAI_RESPONSES: RESPONSE_SHAPE_RESPONSES,
     PROTOCOL_OPENAI_COMPAT_CAMEL: RESPONSE_SHAPE_CHAT,
+    PROTOCOL_PI: RESPONSE_SHAPE_CHAT,
     PROTOCOL_GEMINI: RESPONSE_SHAPE_GEMINI,
 }
 
@@ -288,7 +310,8 @@ def detect_protocol(raw: Any) -> str | None:
     3. ``usageMetadata`` / ``promptTokenCount`` → Gemini。
     4. ``input_tokens`` → OpenAI Responses（裸 ``input_tokens`` 默认包含式）。
     5. 驼峰 ``inputTokens`` / ``outputTokens`` → OpenAI 兼容驼峰。
-    6. 认不出 → ``None``。
+    6. 精确的 ``cacheRead`` / ``cacheWrite`` 键 → Pi Coding Agent。
+    7. 认不出 → ``None``。
     """
     if not isinstance(raw, Mapping) or not raw:
         return None
@@ -317,6 +340,9 @@ def detect_protocol(raw: Any) -> str | None:
         )
     ):
         return PROTOCOL_OPENAI_COMPAT_CAMEL
+    # Pi Coding Agent 的 Usage 用 ``cacheRead`` / ``cacheWrite`` 这两个精确键。
+    if "cacheRead" in raw or "cacheWrite" in raw:
+        return PROTOCOL_PI
     return None
 
 
@@ -529,6 +555,27 @@ def _normalize_deepseek(raw: Mapping[str, Any]) -> dict[str, int | None]:
     )
 
 
+def _normalize_pi(raw: Mapping[str, Any]) -> dict[str, int | None]:
+    """Pi Coding Agent：``input`` / ``cacheRead`` / ``cacheWrite`` 分离计数。
+
+    Pi 的 ``message-types`` 明确 ``reasoning`` 已包含在 ``output`` 里，不能重复计费。
+    ``totalTokens`` 只做一致性参考，窗口占用按 ``input + cacheRead + cacheWrite`` 派生。
+    """
+    input_tokens = _num0(raw, "input")
+    cache_read = _num0(raw, "cacheRead", "cache_read")
+    cache_creation = _num0(raw, "cacheWrite", "cache_write")
+    output = _num0(raw, "output")
+    reasoning = _num(raw, "reasoning")
+    return _finish(
+        input_tokens=input_tokens,
+        output_tokens=output,
+        cache_read=cache_read,
+        cache_creation=cache_creation,
+        reasoning=reasoning,
+        context=input_tokens + cache_read + cache_creation,
+    )
+
+
 _NORMALIZERS = {
     PROTOCOL_ANTHROPIC: _normalize_anthropic,
     PROTOCOL_OPENAI_CHAT: _normalize_openai_chat,
@@ -536,6 +583,7 @@ _NORMALIZERS = {
     PROTOCOL_OPENAI_COMPAT_CAMEL: _normalize_openai_compat_camel,
     PROTOCOL_GEMINI: _normalize_gemini,
     PROTOCOL_DEEPSEEK: _normalize_deepseek,
+    PROTOCOL_PI: _normalize_pi,
 }
 
 
@@ -698,6 +746,7 @@ __all__ = [
     "PROTOCOL_OPENAI_CHAT",
     "PROTOCOL_OPENAI_COMPAT_CAMEL",
     "PROTOCOL_OPENAI_RESPONSES",
+    "PROTOCOL_PI",
     "PROTOCOL_UNKNOWN",
     "PROTOCOLS",
     "RAW_USAGE_LIMIT_BYTES",

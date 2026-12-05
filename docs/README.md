@@ -56,6 +56,7 @@
 | [`hermes-agent.md`](cli/hermes-agent.md) | Hermes：stream-json、HERMES_HOME、技能归属清单、上下文边界 |
 | [`custom-cli.md`](cli/custom-cli.md) | 自定义 CLI：零代码声明命令 / 输出格式 / 会话续接，适合私有内核 |
 | [`qwen-code-cli.md`](cli/qwen-code-cli.md) | Qwen Code CLI：HOME / USERPROFILE 隔离、设备码登录、Auto-Memory、技能与 MCP |
+| [`pi.md`](cli/pi.md) | Pi Coding Agent：JSON 事件流、`--session-id` 续接、隔离家配置、技能 / MCP、原生压缩 |
 | [`minimax-code-cli-plan.md`](cli/minimax-code-cli-plan.md) | MiniMax Code CLI 接入方案（尚未落地）：mcode、数据目录、技能串味与 MCP 缺口 |
 
 ---
@@ -90,6 +91,7 @@
 | [`技能市场多源接入方案.md`](计划任务/技能市场多源接入方案.md) | 技能市场多源（腾讯 SkillHub + ClawHub + GitHub 等）：Provider 抽象、复合身份、游标分页与兼容迁移，待拍板 / 开工 |
 | [`openai-harness-mcp-skills-plan.md`](计划任务/openai-harness-mcp-skills-plan.md) | 进程内 OpenAI 兼容内核接入 MCP 与技能：P1–P4 已实现（2026-11-30），文档保留为设计记录 |
 | [`openai-harness-architecture-upgrade-plan.md`](计划任务/openai-harness-architecture-upgrade-plan.md) | 进程内 OpenAI 兼容内核运行时升级：指令状态机、统一工具引擎、技能激活/执行、MCP 重试，P0–P3 待开工 |
+| [`openclaw-接入方案.md`](计划任务/openclaw-接入方案.md) | OpenClaw 接入：P0 CLI 适配器（隔离家 / 配置合成 / 技能 / MCP）、P1 常驻 Gateway 流式、P2 渠道与反向接入，待评审 |
 | [`统一内容存储设计方案.md`](计划任务/统一内容存储设计方案.md) | 内容库（按 owner 隔离 + 内容寻址）方案，待产品拍板「项目」边界 |
 | [`统一凭据池与轮询层方案.md`](计划任务/统一凭据池与轮询层方案.md) | 内核级账号池 + 网关级密钥池、选号策略、健康冷却与跨内核接入方案，待开工 |
 | [`自更新多源方案.md`](计划任务/自更新多源方案.md) | 平台自更新多源（GitHub + OpenList 公开分享）：硬编码源、并行竞速、签名清单与隐藏配置，待开工 |

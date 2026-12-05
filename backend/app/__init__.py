@@ -1,11 +1,63 @@
 from __future__ import annotations
 
-__version__ = "V0.1.13"
+__version__ = "V0.1.14"
 
 #: 版本记录（最新在前）。版本号只在公开发版时递增，日常提交不动版本号。
 #: 版本号采用「V主.次.修订」三段式：V0.1 是首个公开版本，后续修订顺延。
 #: 此前的 V0.01–V0.43 为内部迭代编号，不再逐条单列。
 VERSION_HISTORY: tuple[dict[str, object], ...] = (
+    {
+        "version": "V0.1.14",
+        "date": "2026-12-05",
+        "title": "微信个人号接入 · Pi / OpenClaw 内核 · 会话号续接修复",
+        "highlights": (
+            "【功能】微信个人号（iLink Bot）接入：扫码登录抽成平台无关通用能力"
+            "（base.py 声明 qr / QrStart / QrPoll 契约，im/onboarding.py 管会话：TTL "
+            "10 分钟、每用户 ≤3、归属校验；im/qr.py 用 segno 渲染 PNG；新增 "
+            "POST / GET /api/im/qr/sessions）。收消息走 getupdates 长轮询（游标、"
+            "去重、peers LRU），语音用上游 ASR 文本，图片 / 文件 / 视频从 CDN 下载后 "
+            "AES-128-ECB 解密成 InboundFile（20MB 上限、域名白名单与扫码 redirect "
+            "共用一张表、失败降级成说明文本不丢消息）；发消息走 sendmessage 带 "
+            "context_token，-14 / -2 去掉 token 重试一次；含会话级凭据的适配器声明 "
+            "runtime_secret，按 {\"enc\": ...} 加密落库。空响应立即返回时固定节流 1 "
+            "秒，避免长轮询退化成同步热循环",
+            "【功能】微信 IM 运行期间的「正在输入」：经 getconfig 取 typing_ticket"
+            "（按用户缓存 24h）后持续 sendtyping 打点；拿不到票据或发送失败都静默"
+            "降级，票据失效清缓存、下个节拍重取。协议字段核对自 "
+            "@tencent-weixin/openclaw-weixin 2.4.10 源码",
+            "【功能】接入 Pi Coding Agent 内核（pi）：JSON 模式、会话续接、隔离家配置、"
+            "技能与 MCP 物化、事件解析；新增 pi_camel 用量协议与真实 usage 样本，npm "
+            "安装支持 --ignore-scripts；补内核图标、接入文档与适配器 / 用量 / 架构守卫测试",
+            "【功能】接入 OpenClaw 内核（openclaw）：openclaw agent --local 一轮一进程，"
+            "--session-id 续接（首轮由隔离家路径派生稳定 id，辅助运行用一次性随机 id），"
+            "--json 收尾解析兼容 payloads / 顶层两种形态与多行美化输出，ok:false 即使 "
+            "exit 0 也报 error。隔离家用 OPENCLAW_HOME / STATE_DIR / CONFIG_PATH + "
+            "HOME / USERPROFILE；openclaw.json 每轮重建（provider 用 "
+            "${CODA_OPENCLAW_API_KEY} 插值，明文不落盘）；提示词走 --message-file "
+            "绕开 ARG_MAX，--timeout 0 把取消 / 超时交给运行层；人格写托管区 SOUL.md / "
+            "AGENTS.md / IDENTITY.md，超长按段落截断；技能 / MCP 严格仅分配（白名单 + "
+            "allowBundled=[]，exec_mode 默认 deny）。附 21 例适配器测试",
+            "【界面】智能体设定页 IM 标签：添加弹窗支持扫码（触屏设备只提示手动填写），"
+            "手动凭据收进「兜底」折叠区；ImPlatformField 增加 required 校验",
+            "【修复】会话号被 MCP 短配置值误擦导致 --resume 失败：MCP 的 env / header / "
+            "URL query 只把像密钥的值纳入擦除名单，CODA_TIMEOUT=60 这类短配置不再参与"
+            "子串替换；session_id / kernel_session_id 是标识符不是凭据，scrub 时直接"
+            "放行；Claude Code 仅在会话号为合法 UUID 时续接，脏号降级为新会话；补对应"
+            "回归测试",
+            "【修复】桌面打包冒烟断言：V0.1.13 起本机模式对 127.0.0.1 的无令牌请求按本机 "
+            "owner 放行，旧断言仍要求匿名 401，导致 Windows / macOS 打包版冒烟双双失败；"
+            "改为带令牌与匿名都必须 200，局域网 401 的边界由后端 test_auth 覆盖，"
+            "同步修正桌面说明",
+            "【文档】新增 Pi / OpenClaw 内核接入文档（docs/cli/pi.md、"
+            "docs/cli/openclaw.md）与 OpenClaw 接入方案核对稿；同步 docs/README、CLI "
+            "索引、用量归一化与内核接入方案相关条目",
+            "【验证】后端 pytest 1476 passed / 1 skipped；前端 tsc --noEmit 与 "
+            "npm run build 通过；桌面端 typecheck 通过；桌面 CI 双平台构建 + 打包版冒烟",
+            "【其他】桌面端与网页 / 后端同版本 0.1.14（desktop/package.json 与 "
+            "package-lock 同步）；安装包由桌面 CI 追加到同一个 v0.1.14 Release，并刷新"
+            "滚动 Release desktop-latest",
+        ),
+    },
     {
         "version": "V0.1.13",
         "date": "2026-12-04",

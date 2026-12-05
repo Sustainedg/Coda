@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  <!-- OpenClaw：抽象龙虾钳（单色遮罩，染色由界面完成） -->
+  <circle cx="12" cy="17" r="3.2"/>
+  <path d="M9.2 14.4 C7.5 12.2 7.2 9.6 8.4 7.4"/>
+  <path d="M14.8 14.4 C16.5 12.2 16.8 9.6 15.6 7.4"/>
+  <path d="M8.4 7.4 C7.8 6.2 8 5 9 4.4 L10.4 6.8"/>
+  <path d="M15.6 7.4 C16.2 6.2 16 5 15 4.4 L13.6 6.8"/>
+  <path d="M10.8 17 h2.4"/>
+</svg>

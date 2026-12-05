@@ -21,6 +21,7 @@
 | [`custom-cli.md`](custom-cli.md) | `custom-cli` | 任意 CLI | 零代码声明式逃生舱；无技能 / MCP |
 | [`qwen-code-cli.md`](qwen-code-cli.md) | `qwen-cli` | CLI `qwen` | HOME / USERPROFILE 双键隔离、设备码登录、Auto-Memory、技能与 MCP；自定义网关写 `settings.json` |
 | [`pi.md`](pi.md) | `pi` | CLI `pi` | JSON 事件流、`--session-id` 续接；隔离家收口 `models.json` / 技能 / MCP；原生压缩 |
+| [`openclaw.md`](openclaw.md) | `openclaw` | CLI `openclaw`（agent --local） | 一轮一进程、`--session-id` 续接、`--json` 收尾；`openclaw.json` 每轮重建，密钥只走 `${VAR}`（真实冒烟待做，见 `docs/计划任务/openclaw-接入方案.md`） |
 | [`minimax-code-cli-plan.md`](minimax-code-cli-plan.md) | — | 方案（未落地） | mcode、数据目录、技能串味与 MCP 缺口 |
 
 ---
@@ -40,6 +41,7 @@
 | 豆包 CLI | `--resume` | 折进 stdin | `HOME`（+ 平台维护 `XDG_DATA_HOME`） |
 | Qwen Code | `--resume` | `--append-system-prompt` / `--system-prompt` | `HOME`（Windows 同时设 `USERPROFILE`） |
 | Pi Coding Agent | `--session-id` | `APPEND_SYSTEM.md` / `SYSTEM.md` | `PI_CODING_AGENT_DIR` |
+| OpenClaw | `--session-id`（首轮由隔离家路径派生） | `SOUL.md` / `AGENTS.md` / `IDENTITY.md`（平台写托管区） | `OPENCLAW_HOME` / `OPENCLAW_STATE_DIR` / `OPENCLAW_CONFIG_PATH` + `HOME` |
 | Hermes | `--resume` | `SOUL.md` 或 `-q` 前置 | `HERMES_HOME` |
 | Custom CLI | 仅 `{session}` 占位符 | 仅不可续接时框架折进 prompt | 无 |
 
@@ -56,6 +58,7 @@
 | 豆包 CLI | ✅ | 无（`AGENTS.md` 会改用户项目，不写） | ❌ | ✅ | ❌ | ❌ | ❌ |
 | Qwen Code | ✅ | Auto-Memory（`memories/`，按对话隔离） | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Pi Coding Agent | ✅ | 无（会话 JSONL 随隔离家） | ✅ | ✅ | ✅ | ✅ | ✅ |
+| OpenClaw | ✅ | 无（`SOUL.md` 每轮按配置重建，不积累） | ✅ | ✅ | ✅ | ❌（P0 无 context 事件） | ❌ |
 | Hermes | ✅ | `SOUL.md`（平台写） | ✅ | ✅ | ✅ | ❌ | ❌ |
 | Custom CLI | ⚠️ 仅不可续接时 | 取决于外部 CLI | ❌ | ❌ | ❌ | ❌ | ❌ |
 
@@ -128,6 +131,7 @@ class SomeAgent(AgentDefinition):
 | DeepSeek Harness | `AGENTS.md` | 平台每轮写入 `$DSH_HOME/AGENTS.md` |
 | Qwen Code | Auto-Memory（`<配置目录>/memories/`） | 不接管；因 `HOME` 按对话隔离，原生记忆默认不跨对话 |
 | Hermes | `SOUL.md` | 平台按配置写入隔离家 |
+| OpenClaw | `SOUL.md` / `IDENTITY.md` | 平台每轮写入隔离家托管区（人格随配置重建，不跨对话积累） |
 | Antigravity / 豆包 / Custom | 无平台接管的原生记忆 | 不接管 |
 | OpenAI Harness | 无 | 不适用 |
 

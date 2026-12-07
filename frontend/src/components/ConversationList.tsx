@@ -11,7 +11,7 @@ import {
 import { formatListTime } from '../lib/datetime'
 import type { Conversation, AgentProfile } from '../lib/types'
 import { sameConversationList, useAutoRefresh } from '../lib/useAutoRefresh'
-import { PencilIcon, TrashIcon } from './Icons'
+import { PencilIcon, PlusIcon, TrashIcon } from './Icons'
 import { AgentAvatar } from './AgentAvatar'
 import { ConversationAvatar } from './ConversationAvatar'
 
@@ -182,6 +182,20 @@ export function ConversationList() {
     <div className="sidebar-conversations">
       <div className="sidebar-section-head">
         <span className="card-section-title">对话</span>
+        {/* 标题右侧常驻一枚「＋」：和协作组的「协作任务」列表同构（collab-new-btn）。
+            0 条对话时聊天页没有顶栏，这枚按钮就是唯一的入口 —— 别让用户卡在死路上。
+            挑智能体的浮层开着时先收起来，免得和浮层里的「选智能体」抢戏。 */}
+        {!pickerOpen && (
+          <button
+            className="sidebar-new-btn"
+            onClick={() => void create()}
+            disabled={creating}
+            title="用默认智能体开一条新对话（智能体与工作目录进去后还能改）"
+            aria-label="新建对话"
+          >
+            <PlusIcon size={15} />
+          </button>
+        )}
       </div>
 
       {error && <div className="banner err">{error}</div>}
@@ -234,9 +248,19 @@ export function ConversationList() {
             正在加载对话…
           </p>
         ) : conversations.length === 0 ? (
-          <p className="dim small" style={{ padding: '8px 8px 4px', lineHeight: 1.6 }}>
-            还没有对话：点顶栏左上角的「新建对话」图标直接用默认智能体开始，进去后还能在输入框上方换智能体与工作目录。
-          </p>
+          <div className="sidebar-empty">
+            <p className="dim small">
+              还没有对话：点下面的按钮用默认智能体开始，进去后还能在输入框上方换智能体与工作目录。
+            </p>
+            <button
+              className="btn sm primary"
+              onClick={() => void create()}
+              disabled={creating}
+              title="用默认智能体开一条新对话（智能体与工作目录进去后还能改）"
+            >
+              ＋ 新建对话
+            </button>
+          </div>
         ) : (
           conversations.map((conversation) => {
             const running = runningIds.has(conversation.id)

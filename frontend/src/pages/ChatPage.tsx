@@ -1385,6 +1385,23 @@ export function ChatPage() {
           <div className="empty" style={{ margin: 'auto' }}>
             <div className="empty-icon">💬</div>
             <p>在左侧选一条对话，或点「＋ 新建对话」开始</p>
+            {/* 0 条对话时顶栏整块都不渲染（顶栏只属于「已打开的对话」），
+                所以这里必须自带一个新建入口 —— 否则用户在空列表前彻底无路可走。 */}
+            <button
+              className="btn primary"
+              style={{ marginTop: 14 }}
+              onClick={() => void startConversation()}
+              disabled={creating}
+            >
+              ＋ 新建对话
+            </button>
+            {/* 错误横幅画在「已打开的对话」那一支里，这里没有对话可画 ——
+                新建失败（比如还没设默认智能体）必须在这里说清楚，不能点完没反应。 */}
+            {error && (
+              <div className="banner err" style={{ marginTop: 14, maxWidth: 520 }}>
+                {error}
+              </div>
+            )}
           </div>
         )}
       </section>

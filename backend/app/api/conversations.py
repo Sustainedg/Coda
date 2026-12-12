@@ -7,7 +7,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import delete, func
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -24,12 +24,15 @@ from ..runtime import titles
 from ..runtime.trace import MAX_PAGE_LIMIT
 from ..runtime.conversations import (
     is_unread,
+    latest_messages_by_conversation,
+    message_counts_by_conversation,
     ordered_participants,
     order_by_recent_activity,
     participant_brief,
     participants_by_conversation,
 )
 from ..runtime.service import (
+    DEFAULT_TITLE,
     ConfigurationError,
     new_conversation,
     pick_default_profile,
@@ -55,6 +58,10 @@ router = APIRouter(prefix="/conversations", tags=["conversations"])
 
 #: 单个附件的上限：手机上多为截图与文档，8 MB 足够，也免得太大的 base64 撑爆请求体。
 MAX_ATTACHMENT_BYTES = attachments.MAX_ATTACHMENT_BYTES
+
+#: 「可复用的空对话」最多给几条候选：前端要排掉「正在打草稿」的那些，
+#: 给太多就白查了，给太少又可能一条都不剩 —— 十几条足够挑了。
+REUSABLE_CANDIDATE_LIMIT = 20
 
 
 async def _related(session: AsyncSession, conversation: Conversation) -> AgentProfile | None:
@@ -121,32 +128,16 @@ async def list_conversations(
     if not include_archived:
         query = query.where(Conversation.archived == False)  # noqa: E712
     rows = (await session.execute(query)).scalars().all()
+    conversation_ids = [c.id for c in rows]
 
-    counts = dict(
-        (await session.execute(select(Message.conversation_id, func.count(Message.id)).group_by(Message.conversation_id))).all()
-    )
+    # 下面三件事都限定在**当前用户的这批对话**内：
+    # 消息条数、最后一条消息、参与者。少一条过滤，代价就是全表扫 + 别人的数据被一起数。
+    counts = await message_counts_by_conversation(session, conversation_ids)
     # 每条对话的最后一条消息：一次批量取回，别为未读判断逐条查（N+1）。
-    # 先按对话求 max(created_at)，再把时间相等的那几行取出来。
-    latest = {}
-    if rows:
-        latest_at = (
-            select(Message.conversation_id, func.max(Message.created_at).label("latest_at"))
-            .where(Message.conversation_id.in_([c.id for c in rows]))
-            .group_by(Message.conversation_id)
-            .subquery()
-        )
-        latest_rows = (
-            await session.execute(
-                select(Message).join(
-                    latest_at,
-                    (Message.conversation_id == latest_at.c.conversation_id)
-                    & (Message.created_at == latest_at.c.latest_at),
-                )
-            )
-        ).scalars().all()
-        latest = {message.conversation_id: message for message in latest_rows}
+    # 只取列表真正用到的几个字段 —— 整行取 Message 会把几十 MB 的 parts 拖进内存。
+    latest = await latest_messages_by_conversation(session, conversation_ids)
     # 每条对话出现过的「客场」智能体（@ 召唤者）：侧栏据此把头像叠成群聊样式。
-    summoned = await participants_by_conversation(session, [c.id for c in rows])
+    summoned = await participants_by_conversation(session, conversation_ids)
     # 智能体批量取一次：逐个 session.get 会让一次列表请求打出 N 条查询。
     # 召唤者的头像也要一起取回来，所以 id 集合要把他们并进去。
     profile_ids = {c.agent_profile_id for c in rows}
@@ -181,6 +172,46 @@ async def list_conversations(
             ).model_dump()
         )
     return {"items": items, "active_runs": active_runs}
+
+
+@router.get("/reusable")
+async def list_reusable_conversations(
+    session: AsyncSession = Depends(get_session),
+    user: Annotated[User, Depends(current_user)] = None,
+) -> dict:
+    """列出「从未被使用」的空对话候选（没有消息、标题还是兜底值），最近活动的在前。
+
+    点「新建对话」时，前端想先复用一条空对话 —— 连点也不会堆出一排「新对话」。
+    以前它靠**拉全量列表**再在内存里筛：对话一多，那一次全量查询就要好几秒，
+    而新建对话本身只要几毫秒，等的全都是这份多余的列表。
+
+    这里直接用一条窄查询回答「有哪些空对话」，不碰消息正文，也不受对话总数拖累。
+    返回的是**候选列表**而不是单条：前端还要排掉「用户正在里面打草稿」的那条，
+    那道判断在本地（草稿存在浏览器里），所以后端得给足候选让它挑。
+    """
+    # 用 ``NOT EXISTS`` 而不是 ``NOT IN (子查询)``：后者会把「用过消息的对话 id」
+    # 整个物化成一张临时表，对话上万时既费内存又慢。前者让数据库逐行判断，走索引。
+    has_message = (
+        select(Message.id)
+        .where(Message.conversation_id == Conversation.id)
+        .limit(1)
+    )
+    query = (
+        _owned_query(select(Conversation), user)
+        .where(
+            Conversation.archived == False,  # noqa: E712
+            Conversation.title == DEFAULT_TITLE,
+        )
+        .where(~has_message.exists())
+        .order_by(Conversation.updated_at.desc())
+        .limit(REUSABLE_CANDIDATE_LIMIT)
+    )
+    rows = (await session.execute(query)).scalars().all()
+    return {
+        "items": [
+            {"id": row.id, "title": row.title, "message_count": 0} for row in rows
+        ]
+    }
 
 
 @router.post("/{conversation_id}/read", status_code=204)

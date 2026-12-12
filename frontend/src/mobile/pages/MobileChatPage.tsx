@@ -719,7 +719,7 @@ export function MobileChatPage() {
     setCreating(true)
     setError(null)
     try {
-      const unused = findUnusedConversation((await api.listConversations()).items)
+      const unused = findUnusedConversation(await api.listReusableConversations())
       if (unused) {
         navigate(`/chat/${unused.id}`)
         return

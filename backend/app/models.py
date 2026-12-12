@@ -587,6 +587,14 @@ class Conversation(SQLModel, table=True):
 class Message(SQLModel, table=True):
     __tablename__ = "messages"
 
+    __table_args__ = (
+        # 复合覆盖索引：对话列表要「每条对话的最后一条消息」（按 conversation_id 分组
+        # 求 max(created_at)），单列索引只能靠回表把整行读出来 —— 而 Message.parts
+        # 存着思考过程与工具调用轨迹，单条能到几 MB。有了这个复合索引，那两步都能
+        # 走索引，不碰正文。
+        Index("ix_messages_conv_created", "conversation_id", "created_at"),
+    )
+
     id: str = Field(default_factory=new_id, primary_key=True)
     conversation_id: str = Field(sa_column=Column(String(64), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True))
     role: str = Field(sa_column=Column(String(16), nullable=False))  # 取值：user / assistant / system

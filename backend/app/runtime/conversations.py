@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from sqlalchemy import func
@@ -15,12 +16,27 @@ from sqlmodel import select
 from ..models import AgentProfile, Conversation, Message
 
 
+@dataclass(frozen=True, slots=True)
+class LatestMessage:
+    """一条对话的**最后一条消息**在列表里用得到的那几个字段。
+
+    为什么不是整个 ``Message``：列表只需要「最后一条是谁说的、说完没有、什么时候说的」
+    （分别用于未读判断与排序）。而 ``Message.parts`` 存着思考过程与工具调用轨迹，
+    单条能到几 MB —— 整行取回等于为了三个字段把几十 MB 的正文搬进内存，
+    再逐条反序列化 JSON。对话一多，列表接口就会从毫秒级掉到秒级。
+    """
+
+    role: str
+    status: str
+    created_at: datetime
+
+
 def as_utc(value: datetime) -> datetime:
     """SQLite 不存时区：比大小前先统一成 UTC，别拿 aware 和 naive 直接比。"""
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def is_unread(conversation: Conversation, last: Message | None) -> bool:
+def is_unread(conversation: Conversation, last: LatestMessage | None) -> bool:
     """「AI 回复完了、但用户还没看」= 最后一条是已完成的助手消息，且晚于最后已读时间。
 
     生成中的 ``streaming`` 占位不算 —— 那时列表行显示的是「正在回复」的动画。
@@ -76,6 +92,67 @@ async def participants_by_conversation(
     return result
 
 
+async def latest_messages_by_conversation(
+    session: AsyncSession, conversation_ids: list[str]
+) -> dict[str, LatestMessage]:
+    """每条对话的最后一条消息（只取列表要用的那几个字段）。
+
+    先按对话求 ``max(created_at)``，再把那几行取回来；**只 select 需要的列**，
+    不整行取 ``Message`` —— ``parts`` 存着思考过程与工具调用轨迹，单条能到几 MB，
+    整行取回等于为了「未读判断 + 排序」把几十 MB 正文搬进内存并逐条反序列化 JSON。
+    对话一多，列表接口就会从毫秒级掉到秒级（实测 430 条对话要 15 秒）。
+
+    ``messages`` 表上有 ``(conversation_id, created_at)`` 复合索引，这两步都能走索引，
+    不会为了排序把正文整表拖一遍。
+    """
+    if not conversation_ids:
+        return {}
+    latest_at = (
+        select(Message.conversation_id, func.max(Message.created_at).label("latest_at"))
+        .where(Message.conversation_id.in_(conversation_ids))
+        .group_by(Message.conversation_id)
+        .subquery()
+    )
+    rows = (
+        await session.execute(
+            select(
+                Message.conversation_id,
+                Message.role,
+                Message.status,
+                Message.created_at,
+            ).join(
+                latest_at,
+                (Message.conversation_id == latest_at.c.conversation_id)
+                & (Message.created_at == latest_at.c.latest_at),
+            )
+        )
+    ).all()
+    return {
+        conversation_id: LatestMessage(role=role, status=status, created_at=created_at)
+        for conversation_id, role, status, created_at in rows
+    }
+
+
+async def message_counts_by_conversation(
+    session: AsyncSession, conversation_ids: list[str]
+) -> dict[str, int]:
+    """每条对话的消息条数（列表行显示「N 条」用）。
+
+    **必须限定在传入的对话 id 内**：不带过滤时这一句会扫全库 ``messages`` 表分组，
+    库越大越慢，而且是别的用户的对话也一起数 —— 既费性能又不该出现在别人的计数里。
+    """
+    if not conversation_ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(Message.conversation_id, func.count(Message.id))
+            .where(Message.conversation_id.in_(conversation_ids))
+            .group_by(Message.conversation_id)
+        )
+    ).all()
+    return {conversation_id: count for conversation_id, count in rows}
+
+
 def ordered_participants(
     conversation: Conversation,
     home: AgentProfile | None,
@@ -93,7 +170,7 @@ def ordered_participants(
 
 def order_by_recent_activity(
     conversations: list[Conversation],
-    latest: Mapping[str, Message],
+    latest: Mapping[str, LatestMessage],
     running_ids: Collection[str] = (),
 ) -> list[Conversation]:
     """先「AI 还在回复」，再「已经回复完」；两组内部都按最近活动倒序。

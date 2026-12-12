@@ -1,6 +1,7 @@
 """异步 SQLite 引擎与会话工具。"""
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 
 from sqlalchemy import event
@@ -8,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlmodel import SQLModel
 
 from .settings import get_settings
+
+logger = logging.getLogger("coda")
 
 #: SQLite 同一时刻只允许一个写者。轨迹采集 / 标题生成 / 运行落库与接口写入各用各的连接，
 #: 撞上瞬时写锁很常见：给一个明确的等待窗口，比默认 5 秒后抛 "database is locked" 稳得多。
@@ -78,20 +81,42 @@ async def init_db() -> None:
         await conn.run_sync(SQLModel.metadata.create_all)
         if _settings.sqlalchemy_url.startswith("sqlite"):
             await conn.run_sync(_add_missing_columns, additive_columns)
-            # 双轨去重键：老库补列后用模型的索引定义建一次（create_all 只对新表建索引）。
-            # checkfirst=True 对已有的新表是 no-op；多个 NULL 的唯一索引在 SQLite 合法。
-            index = next(
-                (
-                    idx
-                    for idx in models.UsageRecord.__table__.indexes
-                    if idx.name == "uq_usage_records_upstream_request_id"
-                ),
-                None,
-            )
-            if index is not None:
-                await conn.run_sync(
-                    lambda sync_conn: index.create(sync_conn, checkfirst=True)
-                )
+            # 老库补索引：create_all 只给**新表**建索引，已经存在的表不会补上模型里
+            # 新声明的索引。checkfirst=True 对新表是 no-op，对老表才是真正的补建。
+            # 这些索引不是可有可无的性能优化 —— 缺了它们，对话列表会退化成全表扫
+            # （见 models.Message 的 ix_messages_conv_created 注释）。
+            await conn.run_sync(_create_missing_indexes)
+
+
+#: 需要在老库上补建的索引：(表, 索引名)。与模型里的定义一一对应，
+#: 改模型时同步改这里 —— 少一条就等于那个索引在老库上永远建不出来。
+_REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
+    # 对话列表取「每条对话的最后一条消息」：没有它就得回表读整行（含几 MB 的 parts）。
+    ("messages", "ix_messages_conv_created"),
+    # 双轨去重键：老库补列后用模型的索引定义建一次（create_all 只对新表建索引）。
+    # 多个 NULL 的唯一索引在 SQLite 合法。
+    ("usage_records", "uq_usage_records_upstream_request_id"),
+)
+
+
+def _create_missing_indexes(connection) -> None:
+    """按模型定义补建缺失的索引（幂等：已存在就跳过）。
+
+    大库上建索引要扫全表（几百 MB 的库可能几秒），期间持有写锁 —— 所以打条日志，
+    别让人对着「服务启动卡住」猜。``checkfirst=True`` 让重复启动是 no-op。
+    """
+    for table_name, index_name in _REQUIRED_INDEXES:
+        table = SQLModel.metadata.tables.get(table_name)
+        if table is None:
+            continue
+        index = next((idx for idx in table.indexes if idx.name == index_name), None)
+        if index is None:
+            continue
+        if connection.dialect.has_index(connection, table_name, index_name):
+            continue
+        logger.info("补建索引：%s.%s（老库缺这个索引，大库上要几秒）", table_name, index_name)
+        index.create(connection, checkfirst=True)
+        logger.info("索引补建完成：%s.%s", table_name, index_name)
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:

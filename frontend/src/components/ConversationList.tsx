@@ -126,7 +126,10 @@ export function ConversationList() {
     setError(null)
     try {
       if (!agentId) {
-        const unused = findUnusedConversation(await load())
+        // 复用空对话：问后端要**候选**，不拉全量列表 —— 对话一多，
+        // 那一次全量查询要好几百毫秒到几秒，而新建本身只要几毫秒。
+        const candidates = await api.listReusableConversations()
+        const unused = findUnusedConversation(candidates)
         if (unused) {
           setNewConversationState({ pickerOpen: false })
           navigate(`/chat/${unused.id}`)

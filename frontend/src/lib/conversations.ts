@@ -6,7 +6,7 @@
  */
 import { useEffect } from 'react'
 import { draftOwnerIds } from './composerDraft'
-import type { Conversation } from './types'
+import type { Conversation, ReusableConversation } from './types'
 
 const EVENT = 'coda:conversations-changed'
 
@@ -49,7 +49,16 @@ export function notifyConversationsChanged(): void {
 }
 
 /**
- * 从列表里挑一条「从未被使用」的空对话：连点「新建对话」时直接跳回它，不再堆出一排
+ * 一条「可复用的空对话」至少要带的字段。
+ *
+ * 候选既可能来自全量列表（``Conversation``），也可能来自轻量接口
+ * ``GET /api/conversations/reusable``（``ReusableConversation``）—— 两者字段一致，
+ * 所以直接复用接口契约那份。
+ */
+export type UnusedConversationCandidate = ReusableConversation
+
+/**
+ * 从候选里挑一条「从未被使用」的空对话：连点「新建对话」时直接跳回它，不再堆出一排
  * 「新对话」。判定标准（须同时满足）：
  *
  * 1. 一条消息都没发过（`message_count` 为 0）；
@@ -58,9 +67,14 @@ export function notifyConversationsChanged(): void {
  * 3. 输入框里**没有**草稿（本地记录）——空对话但打了字，说明用户正在这条里酝酿，
  *    这时再点新建就得真开一条，别把人家打到一半的字「藏」进旧对话里。
  *
- * 多条都符合时取列表里的第一条（后端按最近活动排过序）。没有符合的返回 `null`。
+ * 多条都符合时取第一条（后端按最近活动排过序）。没有符合的返回 `null`。
+ *
+ * 候选最好来自 ``GET /api/conversations/reusable``（后端已按前两条筛过）——
+ * **不必**为此拉全量列表：对话一多那一次全量查询就要好几秒。
  */
-export function findUnusedConversation(items: Conversation[]): Conversation | null {
+export function findUnusedConversation(
+  items: UnusedConversationCandidate[],
+): UnusedConversationCandidate | null {
   const drafted = draftOwnerIds()
   for (const conversation of items) {
     if (conversation.message_count > 0) continue

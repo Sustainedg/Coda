@@ -8,6 +8,7 @@ import type {
   CollabRunDetail, CollabTeam, CollabTeamUpdate, CollabTeamValidateIn, CollabValidation, CollabBudgetPatch, Conversation,
   ContextSettings, ContextUsage,
   ConversationDetail, ConversationListSnapshot, ConversationModelOptions, Credential, Gateway, GatewayList, GatewayProbeResult, McpRescanResult, McpServer,
+  ReusableConversation,
   KernelNetwork,
   McpServerDetail, McpServerPayload, Overview, ProvisionEvent, RuntimeAuth, RuntimeLatest, Skill, UpdateEvent, UpdateStatus,
   MemoryConfigItem,
@@ -594,6 +595,14 @@ export const api = {
 
   /** 列表 + 正在跑的运行：后者让左侧栏知道哪些对话正在回复。 */
   listConversations: () => request<ConversationListSnapshot>('/api/conversations'),
+  /**
+   * 「可复用的空对话」候选（没有消息、标题还是兜底值），最近活动的在前。
+   *
+   * 点「新建对话」时用它决定是复用空对话还是真开一条 —— 不用为此拉全量列表：
+   * 对话一多，全量列表要好几百毫秒到几秒，而新建本身只有几毫秒。
+   */
+  listReusableConversations: () =>
+    request<{ items: ReusableConversation[] }>('/api/conversations/reusable').then((r) => r.items),
   /** 打开 / 正在看某条对话时标为已读（只改 last_read_at，不影响列表排序）。 */
   markConversationRead: (id: string) =>
     request<void>(`/api/conversations/${id}/read`, { method: 'POST' }),

@@ -966,6 +966,19 @@ export interface ConversationListSnapshot {
 }
 
 /**
+ * `GET /conversations/reusable` 的返回项：一条「从未被使用」的空对话。
+ *
+ * 只有「复用空对话」这件事用得上的字段 —— 没有消息、标题还是兜底值，
+ * 所以不必带整条对话的那些字段。
+ */
+export interface ReusableConversation {
+  id: string
+  title: string
+  /** 恒为 0：能被列进来的对话必然一条消息都没发过 */
+  message_count: number
+}
+
+/**
  * 上传到对话工作目录的附件（`POST /api/conversations/{id}/attachments` 的返回）。
  * 发送消息时把 `rel_path` 放进 `attachments`，框架会连同路径一起写进提示词。
  */

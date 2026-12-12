@@ -381,6 +381,10 @@ code, pre, .mono { font-family: var(--mono); }
 .nav-link.active .nav-icon { color: var(--brand); }
 .nav-chevron { margin-left: auto; color: var(--text-dim); }
 .nav-badge { margin-left: auto; font-size: calc(10px * var(--sbs)); padding: 1px calc(7px * var(--sbs)); border-radius: 20px; background: var(--bg-hover); color: var(--text-muted); }
+/* 导航行包一层：让「对话」行尾能挂一枚独立的「＋」（按钮不能塞进 <a> 里）。
+   链接自己占满剩余宽度，箭头依旧贴在最右。 */
+.nav-item { display: flex; align-items: center; gap: calc(2px * var(--sbs)); }
+.nav-item .nav-link { flex: 1; min-width: 0; }
 
 /* 左侧栏下半部分的对话列表（与移动端抽屉同构：导航在上、列表在下） */
 .sidebar-conversations {
@@ -388,7 +392,8 @@ code, pre, .mono { font-family: var(--mono); }
   margin-top: calc(10px * var(--sbs)); padding-top: calc(10px * var(--sbs)); border-top: 1px solid var(--border);
 }
 .sidebar-section-head { display: flex; align-items: center; justify-content: space-between; gap: calc(6px * var(--sbs)); padding: 0 calc(4px * var(--sbs)); }
-/* 标题右侧的「＋」：与协作组的 collab-new-btn 同版式（品牌色小方钮）。 */
+/* 侧栏里的「＋」按钮（对话列表标题右侧那枚、导航「对话」行尾那枚）：品牌色小方钮。
+   两处同一颗按钮，沿用同一个 class —— 别再各写一份样式。 */
 .sidebar-new-btn {
   flex: none; width: 26px; height: 26px;
   display: grid; place-items: center;
@@ -398,6 +403,7 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .sidebar-new-btn:hover { background: var(--brand-soft); color: var(--brand); }
 .sidebar-new-btn:disabled { opacity: 0.5; cursor: default; }
+.sidebar-new-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 /* 0 条对话时的空状态：文字 + 一个能点的「＋ 新建对话」。 */
 .sidebar-empty { display: flex; flex-direction: column; align-items: flex-start; gap: calc(8px * var(--sbs)); padding: calc(8px * var(--sbs)) calc(8px * var(--sbs)) calc(4px * var(--sbs)); line-height: 1.6; }
 .sidebar-scroll { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: calc(4px * var(--sbs)); }
@@ -501,7 +507,8 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .app-shell.collapsed .brand-text,
 .app-shell.collapsed .nav-link .nav-label,
-.app-shell.collapsed .nav-chevron { display: none; }
+.app-shell.collapsed .nav-chevron,
+.app-shell.collapsed .nav-item .sidebar-new-btn { display: none; }
 /* 菜单栏折叠成图标列时，下半部分的对话列表一并收起（68px 放不下）。 */
 .app-shell.collapsed .sidebar-conversations { display: none; }
 /* 折叠态的导航图标：行距放大（呼吸感），图标 hover 弹大一档，名字气泡从右侧滑入。

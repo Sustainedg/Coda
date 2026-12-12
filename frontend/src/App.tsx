@@ -5,10 +5,12 @@ import { UserAvatar } from './components/UserAvatar'
 import {
   NavIcon,
   LogoutIcon,
+  PlusIcon,
   SettingsIcon,
   type NavIconName,
 } from './components/Icons'
 import { api } from './lib/api'
+import { requestNewConversation, useNewConversationState } from './lib/newConversation'
 import {
   readSidebarCollapsed,
   subscribeSidebarCollapsed,
@@ -66,6 +68,8 @@ export default function App() {
   const collapsed = useSyncExternalStore(subscribeSidebarCollapsed, readSidebarCollapsed)
   const [userMenuOpen, setUserMenuOpen] = useState(false)
   const userMenuRef = useRef<HTMLDivElement | null>(null)
+  /** 「新建对话」的共享状态（`lib/newConversation.ts`）：导航行那枚「＋」要跟着它禁用 / 收起。 */
+  const { creating, pickerOpen } = useNewConversationState()
 
   // 账号菜单（仅网页 / 多用户形态）：点外面或按 Esc 收起。
   // 桌面本机模式没有账号，底部直接是齿轮按钮，不会走到这个菜单。
@@ -131,17 +135,34 @@ export default function App() {
         </div>
         <nav className="stack" style={{ gap: 2 }}>
           {NAV.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}
-            >
-              <span className="nav-icon"><NavIcon name={item.icon} size={20} /></span>
-              <span className="nav-label">{item.label}</span>
-              {/* 折叠后只剩图标：hover 时从图标右侧弹出名字气泡（CSS 控制，只在折叠态显示） */}
-              <span className="nav-tip">{item.label}</span>
-              <span className="nav-chevron">›</span>
-            </NavLink>
+            /* 每行包一层：按钮不能塞进 <a> 里，「＋」要跟链接平级地挂在行尾。 */
+            <div key={item.to} className="nav-item">
+              <NavLink
+                to={item.to}
+                className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`}
+              >
+                <span className="nav-icon"><NavIcon name={item.icon} size={20} /></span>
+                <span className="nav-label">{item.label}</span>
+                {/* 折叠后只剩图标：hover 时从图标右侧弹出名字气泡（CSS 控制，只在折叠态显示） */}
+                <span className="nav-tip">{item.label}</span>
+                <span className="nav-chevron">›</span>
+              </NavLink>
+              {/* 「对话」行最右侧的「＋」：新建一条对话。真正干活的只有 ConversationList
+                  一份，这里只是发个请求过去（见 lib/newConversation.ts）。
+                  「选智能体」浮层开着时先收起来，别跟浮层里的按钮抢戏。 */}
+              {item.to === '/chat' && !pickerOpen && (
+                <button
+                  type="button"
+                  className="sidebar-new-btn"
+                  onClick={requestNewConversation}
+                  disabled={creating}
+                  aria-label="新建对话"
+                  title="用默认智能体开一条新对话（智能体与工作目录进去后还能改）"
+                >
+                  <PlusIcon size={14} />
+                </button>
+              )}
+            </div>
           ))}
         </nav>
         {/* 对话列表住在左侧菜单栏下半部分（导航在上、列表在下，与移动端抽屉同构）。 */}

@@ -378,7 +378,10 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
   `components/Composer.tsx` 一份（`queueWhenBusy` 开排队发送，别复制输入框）；外观（深色 / 浅色 /
   跟随系统）只有 `src/lib/theme.ts` 一份实现（新配色先加 CSS 变量、再补浅色值，不写死深色）；
   「要跟文字同色的操作图标」一律用 `components/Icons.tsx` 的线条 SVG，不再用 emoji；附件能力只有
-  `backend/app/attachments.py` 一份。移动端外壳视口 / 安全区 / 键盘的处理与排错记录见
+  `backend/app/attachments.py` 一份。**「新建对话」的入口在主导航「对话」那一行的行尾，两端都在**
+  （桌面端 `App.tsx` 的 `.nav-item` / 移动端抽屉的 `.m-drawer-nav-item`）；**新建的实现各端一份**，
+  桌面端两枚入口共用 `components/ConversationList.tsx` 那一份（另一枚通过 `lib/newConversation.ts`
+  的广播喊过去），别在别处再抄一份。移动端外壳视口 / 安全区 / 键盘的处理与排错记录见
   `docs/架构/architecture.md` §10——**守卫测试是权威**：守卫变红先怀疑自己在违反约定，
   而不是去改测试。
 

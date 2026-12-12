@@ -982,6 +982,36 @@ def test_main_nav_is_the_same_menu_on_both_ends():
 
 
 @needs_frontend
+def test_new_conversation_entry_sits_beside_the_chat_nav_item_on_both_ends():
+    """「新建对话」的入口在**主导航「对话」那一行的行尾**，两端都在。
+
+    桌面端侧栏（`App.tsx`）与移动端抽屉（`MobileDrawer.tsx`）是同一份菜单，
+    「新建对话」这枚按钮也得在同一个位置（`/chat` 那一行行尾）——
+    否则用户在手机上找「＋」会扑空（两端功能对齐，见 AGENTS.md §4.7）。
+
+    **新建的实现仍各端一份**（桌面 `components/ConversationList.tsx`、移动端抽屉），
+    这条只管**入口位置**：两端都在 `/chat` 导航项行尾渲染一枚按钮。
+    """
+    desktop = (FRONTEND / "src" / "App.tsx").read_text(encoding="utf-8")
+    mobile = (MOBILE_SRC / "components" / "MobileDrawer.tsx").read_text(encoding="utf-8")
+
+    for name, source in (("桌面端", desktop), ("移动端", mobile)):
+        # 按钮挂在 `/chat` 那一行（`item.to === '/chat'`）的行尾。
+        assert "item.to === '/chat'" in source, f"{name}的「新建对话」按钮要挂在主导航「对话」那一行"
+        # 按钮本体：真实 <button>（不是塞进 <a> 里的伪链接），带无障碍标签。
+        assert 'aria-label="新建对话"' in source, f"{name}的新建按钮要带 aria-label"
+        assert "PlusIcon" in source, f"{name}的新建按钮用线条 SVG 图标（components/Icons.tsx）"
+
+    # 行尾按钮与链接平级：导航行要包一层容器（<a> 里不能塞 <button>）。
+    assert 'className="nav-item"' in desktop, "桌面端导航行要包一层容器（.nav-item）"
+    assert 'className="m-drawer-nav-item"' in mobile, "移动端导航行要包一层容器（.m-drawer-nav-item）"
+
+    # 两端各自的样式表各写一份（移动端不加载 index.css）。
+    assert ".nav-item" in (FRONTEND / "src" / "index.css").read_text(encoding="utf-8")
+    assert ".m-drawer-nav-item" in (MOBILE_SRC / "mobile.css").read_text(encoding="utf-8")
+
+
+@needs_frontend
 def test_final_only_view_is_one_switch_on_both_ends():
     """「显示工具调用」开关（输入区齿轮菜单）：只有一份实现（lib/finalOnly），两端对话页都接上。
 

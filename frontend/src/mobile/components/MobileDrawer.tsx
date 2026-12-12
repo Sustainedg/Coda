@@ -15,7 +15,7 @@ import { BrandMark } from '../../components/BrandMark'
 import { UserAvatar } from '../../components/UserAvatar'
 import { AgentAvatar } from '../../components/AgentAvatar'
 import { ConversationAvatar } from '../../components/ConversationAvatar'
-import { NavIcon, LogoutIcon, SettingsIcon, type NavIconName } from '../../components/Icons'
+import { NavIcon, LogoutIcon, PlusIcon, SettingsIcon, type NavIconName } from '../../components/Icons'
 
 /**
  * 抽屉上半部分的主导航：对应曾经固定在底部的 Tab（「对话」是回聊天页的入口）。
@@ -176,16 +176,32 @@ export function MobileDrawer({ open, onClose, version }: Props) {
 
         <nav className="m-drawer-nav">
           {NAV.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              className={({ isActive }) => `m-drawer-link${isActive ? ' active' : ''}`}
-              onClick={onClose}
-            >
-              <span className="m-drawer-link-icon"><NavIcon name={item.icon} size={20} /></span>
-              <span>{item.label}</span>
-              <span className="m-drawer-chevron">›</span>
-            </NavLink>
+            /* 每行包一层：按钮不能塞进 <a> 里，「＋」要跟链接平级地挂在行尾。 */
+            <div key={item.to} className="m-drawer-nav-item">
+              <NavLink
+                to={item.to}
+                className={({ isActive }) => `m-drawer-link${isActive ? ' active' : ''}`}
+                onClick={onClose}
+              >
+                <span className="m-drawer-link-icon"><NavIcon name={item.icon} size={20} /></span>
+                <span>{item.label}</span>
+                <span className="m-drawer-chevron">›</span>
+              </NavLink>
+              {/* 「对话」行尾的「＋」：与桌面侧栏同一位置、同一动作（新建一条对话）。
+                  抽屉下半部分还有一枚「＋ 新建」，两处都能开新对话，不冲突。 */}
+              {item.to === '/chat' && (
+                <button
+                  type="button"
+                  className="m-drawer-new-btn"
+                  onClick={() => void start()}
+                  disabled={creating}
+                  aria-label="新建对话"
+                  title="用默认智能体开一条新对话（智能体与工作目录进去后还能改）"
+                >
+                  <PlusIcon size={16} />
+                </button>
+              )}
+            </div>
           ))}
         </nav>
 

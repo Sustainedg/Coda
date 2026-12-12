@@ -391,6 +391,20 @@ code, pre, .mono { font-family: var(--mono); }
 .m-drawer-title { display: flex; align-items: center; gap: calc(6px * var(--sbs)); font-size: calc(15px * var(--sbs)); font-weight: 650; }
 .m-drawer-sub { font-size: calc(11px * var(--sbs)); color: var(--text-dim); }
 .m-drawer-nav { flex: none; display: flex; flex-direction: column; gap: 2px; padding: calc(8px * var(--sbs)) calc(6px * var(--sbs)); }
+/* 导航行包一层：让「对话」行尾能挂一枚独立的「＋」（按钮不能塞进 <a> 里）。
+   链接自己占满剩余宽度，箭头依旧贴在最右。 */
+.m-drawer-nav-item { display: flex; align-items: center; gap: calc(2px * var(--sbs)); }
+.m-drawer-nav-item .m-drawer-link { flex: 1; min-width: 0; }
+/* 行尾的「＋」：与桌面侧栏同一位置、同一动作（新建一条对话），触屏上按得更大一点。 */
+.m-drawer-new-btn {
+  flex: none; width: 34px; height: 34px; border-radius: 10px;
+  display: grid; place-items: center;
+  border: 1px solid transparent; background: none;
+  color: var(--brand); cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.m-drawer-new-btn:active { background: var(--brand-soft); }
+.m-drawer-new-btn:disabled { opacity: 0.4; }
 .m-drawer-link {
   display: flex; align-items: center; gap: calc(10px * var(--sbs));
   padding: calc(10px * var(--sbs)) calc(12px * var(--sbs));

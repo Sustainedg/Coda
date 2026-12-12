@@ -9,6 +9,11 @@ import {
   useConversationsChanged,
 } from '../lib/conversations'
 import { formatListTime } from '../lib/datetime'
+import {
+  setNewConversationState,
+  useNewConversationRequested,
+  useNewConversationState,
+} from '../lib/newConversation'
 import type { Conversation, AgentProfile } from '../lib/types'
 import { sameConversationList, useAutoRefresh } from '../lib/useAutoRefresh'
 import { PencilIcon, PlusIcon, TrashIcon } from './Icons'
@@ -35,6 +40,9 @@ import { ConversationAvatar } from './ConversationAvatar'
  *
  * 列表自己拉数据（4 秒一轮 + 聊天页改动后的广播），不跟聊天页共用一个状态 ——
  * 与移动端抽屉一样的做法，两边谁都不必等对方。
+ *
+ * 「新建对话」的**实现只有这一份**：侧栏导航行「对话」右侧那枚「＋」点过来时，
+ * 通过 `lib/newConversation.ts` 的广播喊一声，由这里的 `create` 统一干活。
  */
 export function ConversationList() {
   const navigate = useNavigate()
@@ -51,9 +59,11 @@ export function ConversationList() {
    *
    * 这只是**兜底**：正常情况下「＋ 新建」直接用默认智能体开一条对话，
    * 只有还没设过默认（且可选智能体不止一个）时才退回来让用户挑一个。
+   *
+   * 这份状态是**跨组件共享**的（`lib/newConversation.ts`）：侧栏导航行右侧那枚「＋」
+   * 也要跟着它收起，别跟浮层里的「选智能体」抢戏。
    */
-  const [pickerOpen, setPickerOpen] = useState(false)
-  const [creating, setCreating] = useState(false)
+  const { creating, pickerOpen } = useNewConversationState()
   /** 正在就地重命名的对话 id（下面那支输入框） */
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
@@ -91,15 +101,15 @@ export function ConversationList() {
   // 本端在聊天页里发消息 / 删对话之后，列表立刻对齐，不用等下一次轮询。
   useConversationsChanged(() => void load())
 
-  const openPicker = async () => {
-    setPickerOpen(true)
+  const openPicker = useCallback(async () => {
+    setNewConversationState({ pickerOpen: true })
     setError(null)
     try {
       setAgents(await api.listAgents())
     } catch (e) {
       setError(describe(e))
     }
-  }
+  }, [])
 
   /**
    * 新建对话。
@@ -111,20 +121,20 @@ export function ConversationList() {
    * 有就直接跳过去，连点也不会堆出一排「新对话」。用户在挑选器里明确点了某个智能体时
    * 跳过这步 —— 人家点名要「跟这个人」开一条新的。
    */
-  const create = async (agentId?: string) => {
-    setCreating(true)
+  const create = useCallback(async (agentId?: string) => {
+    setNewConversationState({ creating: true })
     setError(null)
     try {
       if (!agentId) {
         const unused = findUnusedConversation(await load())
         if (unused) {
-          setPickerOpen(false)
+          setNewConversationState({ pickerOpen: false })
           navigate(`/chat/${unused.id}`)
           return
         }
       }
       const conversation = await api.createConversation({ agent_profile_id: agentId })
-      setPickerOpen(false)
+      setNewConversationState({ pickerOpen: false })
       await load()
       notifyConversationsChanged()
       navigate(`/chat/${conversation.id}`)
@@ -133,9 +143,15 @@ export function ConversationList() {
       setError(describe(e))
       await openPicker()
     } finally {
-      setCreating(false)
+      setNewConversationState({ creating: false })
     }
-  }
+  }, [load, navigate, openPicker])
+
+  // 侧栏导航行「对话」右侧那枚「＋」点过来时，由这里统一新建 —— 实现只有这一份。
+  const startNewConversation = useCallback(() => {
+    void create()
+  }, [create])
+  useNewConversationRequested(startNewConversation)
 
   const startRename = (conversation: Conversation) => {
     cancelRenameRef.current = false
@@ -211,7 +227,7 @@ export function ConversationList() {
               {/* 原来的「取消」靠头部新建按钮切换；入口挪到顶栏后在这里给一条返回 */}
               <button
                 className="chat-item"
-                onClick={() => setPickerOpen(false)}
+                onClick={() => setNewConversationState({ pickerOpen: false })}
                 title="返回对话列表"
               >
                 <span className="chat-item-title">← 返回对话列表</span>

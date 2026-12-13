@@ -803,13 +803,14 @@ agent_credentials(agent_profile_id→agent_profiles, credential_id→credentials
 conversations(id, title, agent_profile_id→agent_profiles, session_id, workspace_dir, model, archived,
               last_read_at, context_summary, context_compacted_count, context_compacted_at,
               context_kernel_compacted_at, context_kernel_window_tokens, owner_id,
-              device_id, device_session_id, created_at, updated_at)
+              device_id, device_session_id, device_agent_profile_id, created_at, updated_at)
               # last_read_at 为空 = 升级前的旧对话，一律当已读
               # context_summary / context_compacted_count 是自动压缩的摘要与已折叠条数（原文仍全在 messages）
               # context_kernel_compacted_at = 内核原生压缩的时刻（让压缩前的窗口快照失效）
               # context_kernel_window_tokens = 内核上报的真实窗口（上限「自动」模式跟随它）
               # device_id = 绑定的执行端（设备 id）：空 = 本机，auto = 自动路由
               # device_session_id = 远端那条对话的 id（转发时带回去续接远端历史）
+              # device_agent_profile_id = 这条对话在**远端**用哪个智能体（对面库里的 id）
 messages(id, conversation_id→conversations, role, content, parts JSON, usage JSON, usage_protocol,
          status, error, agent_profile_id, context_tokens, context_snapshot_at)
                                # usage_protocol = 该 usage 快照的 wire 协议（老行为空 = 按字段兜底）
@@ -860,11 +861,12 @@ agent_mcp_servers(agent_profile_id→agent_profiles, mcp_server_id→mcp_servers
 
 -- 设备域（执行端，见 docs/功能文档/device-entry.md）
 devices(id, owner_id, name, platform, kind(local|remote|client), endpoint,
-        token_hash, token_encrypted, capabilities JSON, workspace_dir, status, last_seen_at,
-        pinned, created_at, updated_at, revoked_at)
+        token_hash, token_encrypted, peer_token_hash, capabilities JSON, workspace_dir,
+        status, last_seen_at, pinned, created_at, updated_at, revoked_at)
         # 本机是固定 id="local"（永远在线、无令牌）；remote = 我能向它转发；
-        # client = 执行方记下的「谁可以向我发起执行」
-        # token_encrypted 是发起方持有的令牌（加密落库）；token_hash 是执行方校验用的哈希
+        # client = 执行方记下的「谁可以向我发起执行」（老式单向配对才有）
+        # remote 行：token_encrypted = **我出示**给对端的令牌（加密落库）；
+        # peer_token_hash = **对端出示**给我的那枚（双向配对才有，只留哈希）
 device_pairing_codes(id, owner_id, code_hash UNIQUE, created_at, expires_at, used_at)
         # 一次性配对码（6 位数字、5 分钟 TTL）；只存哈希
 device_audit_events(id, owner_id, device_id, conversation_id, action, detail, created_at)
@@ -1019,6 +1021,12 @@ im_chats(id, connection_id→im_connections, chat_key, kind(direct|group), title
 - **远程设备**经配对登记：执行方签发 `dev_` 令牌（一次性配对码换，5 分钟 TTL、
   按 IP 限流），发起方加密持有令牌。转发时请求里只有「要干什么」，
   人格 / 网关凭据 / 技能 / MCP 全在执行方自己那边。
+- **配对是双向的**：握手时双方各签一枚令牌（发起方多报自己的地址与一枚自签令牌），
+  两台机器互为执行端 —— 谁发起都行，都能用对方的智能体；每个方向各管各的令牌
+  （`token_encrypted` 我出示的 / `peer_token_hash` 对端出示给我的）。
+- **智能体跟着设备走**：选了远程设备就列**那台设备上的**智能体（对面用设备令牌
+  给出自己的名单，只含归属用户自己的）；对话上记 `device_agent_profile_id`，
+  转发时点名要哪一个。
 - **在线状态靠探活**：后台定期拉对面的 `/api/devices/info`，拉得到就算在线；
   超时按离线算。绑着的设备掉线时**不**退回本机，而是报错并提示转移 —— 强绑定的保证。
 - **转移执行端写审计**（`device_audit_events`），历史消息留在库里不丢。

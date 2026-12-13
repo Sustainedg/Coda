@@ -556,6 +556,8 @@ class ConversationCreate(BaseModel):
     #: 绑定的执行端（设备 id，见 `app/devices/`）。方案 07：新建对话的第一步就是选它。
     #: 不传 = 本机；``"auto"`` = 自动路由（运行时按能力与负载挑一台）。
     device_id: str | None = None
+    #: 选设备的同时挑那台设备上的智能体（远端智能体的 id，属于对面那台机器）。
+    device_agent_profile_id: str | None = None
 
 
 class ConversationDeviceUpdate(BaseModel):
@@ -575,6 +577,9 @@ class ConversationUpdate(BaseModel):
     #: 这条对话单独使用的模型；传 null / 空串表示回到智能体的默认模型。
     #: 与换智能体不同，换模型不清空会话记忆。
     model: str | None = Field(default=None, max_length=160)
+    #: 换**远端**智能体：绑在远程设备上的对话换一个「那边」的智能体来跑。
+    #: 这个 id 属于对面那台机器（本地没有这行），本地只存着转发给对端。
+    device_agent_profile_id: str | None = Field(default=None, max_length=64)
 
 
 class ConversationParticipant(BaseModel):
@@ -615,6 +620,9 @@ class ConversationRead(BaseModel):
     agent_model: str | None = None
     #: 绑定的执行端（设备 id）；为空 = 本机。界面据此显示顶栏的「绑定：…」胶囊。
     device_id: str | None = None
+    #: 这条对话在**远端**用哪个智能体（远端智能体的 id，属于对面那台机器，本地没有这行）；
+    #: 为空 = 按内核类型让对端自己挑一个。
+    device_agent_profile_id: str | None = None
     message_count: int = 0
     #: 最后一条是**已完成**的助手回复、且晚于用户最后一次打开这条对话的时间
     unread: bool = False

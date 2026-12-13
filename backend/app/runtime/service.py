@@ -1125,6 +1125,9 @@ def _remote_stream(prepared: PreparedRun) -> AsyncIterator[AgentEvent]:
         model=prepared.conversation.model,
         workspace_dir=device.workspace_dir,
         conversation_id=prepared.conversation.device_session_id,
+        # 对话里选定的**远端**智能体（远端智能体的 id 属于对面那台机器）。
+        # 没选就留空：远端按内核类型自己挑一个（老行为）。
+        agent_profile_id=prepared.conversation.device_agent_profile_id,
     )
     return device_dispatch.stream_remote_run(
         request,

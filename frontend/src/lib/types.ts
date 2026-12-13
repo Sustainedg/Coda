@@ -935,6 +935,23 @@ export interface ConversationParticipant {
  * `kind`：`local` = 本机（永远在线）；`remote` = 远程设备（配对登记，探活得出在线状态）；
  * `client` = 已授权的客户端（这台机器允许对面来发起执行）。
  */
+/**
+ * 一台设备上的智能体（只读视图）。
+ *
+ * 远端设备上的智能体 id 属于**对面那台机器**的库，本地没有这一行 ——
+ * 所以它不能当本地智能体用，只能作为「转发时告诉对面用哪一个」的凭据。
+ */
+export interface DeviceAgent {
+  id: string
+  name: string
+  /** 内核类型 id（claude-code / codex / …）。 */
+  type_id: string
+  avatar_preset?: string | null
+  avatar_file?: string | null
+  tagline?: string | null
+  model?: string | null
+}
+
 export interface Device {
   id: string
   name: string
@@ -1000,6 +1017,11 @@ export interface Conversation {
   agent_model?: string | null
   /** 绑定的执行端（设备 id）；为空 = 本机。顶栏据此显示「绑定：…」胶囊 */
   device_id?: string | null
+  /**
+   * 这条对话在**远端**用哪个智能体（远端智能体的 id，属于对面那台机器，本地没有这行）；
+   * 为空 = 按内核类型让对端自己挑一个。
+   */
+  device_agent_profile_id?: string | null
   message_count: number
   /** 最后一条是已完成的 AI 回复、且晚于用户最后一次打开它的时间（列表接口算出来） */
   unread?: boolean

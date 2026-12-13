@@ -21,6 +21,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Annotated
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -79,12 +80,15 @@ class PairRequest(BaseModel):
     """用配对码换设备令牌（发给执行方）。"""
 
     code: str
-    #: 来客自报的名字（默认「远程客户端」）。
+    #: 来客自报的名字（默认「远程客户端」）：这是**对端**看到的本机名字。
     name: str = "远程客户端"
     platform: str = "unknown"
     capabilities: dict = Field(default_factory=dict)
-    #: 来客自报的地址（可选，执行方只作展示）。
+    #: 来客自报的地址（可选）：执行方据此反向连回来（双向配对）。
     endpoint: str | None = None
+    #: 来客自签的令牌（可选，双向配对）：执行方拿它向**来客**发起执行。
+    #: 明文只在这一趟里出现一次，执行方加密落库；来客那边只留哈希。
+    callback_token: str | None = None
 
 
 class PairResponse(BaseModel):
@@ -92,6 +96,9 @@ class PairResponse(BaseModel):
 
     token: str
     device: dict
+    #: 执行方（响应方）自己的身份：名字 / 平台 / 能力。
+    #: 发起方靠它把对端登记成「有名字的设备」，而不是两边都叫「本机」。
+    executor: dict = Field(default_factory=dict)
 
 
 class RemoteRegisterRequest(BaseModel):
@@ -101,8 +108,12 @@ class RemoteRegisterRequest(BaseModel):
     endpoint: str
     #: 执行方给的配对码。
     code: str
+    #: 用户给这台设备起的名字（界面上「配对新设备」表单里填的）。
     name: str | None = None
     platform: str | None = None
+    #: 本机在**对端**可被访问的地址（双向配对时对端要靠它连回来）。
+    #: 桌面端填局域网地址，网页端填当前站点的 origin。
+    callback_endpoint: str | None = None
 
 
 class DeviceRunRequest(BaseModel):
@@ -116,6 +127,8 @@ class DeviceRunRequest(BaseModel):
     workspace_dir: str | None = None
     #: 执行方那条对话的 id（续接用）；为空表示在执行方新开一条。
     conversation_id: str | None = None
+    #: 发起方选定的**执行方那边**的智能体 id（空 = 按内核类型挑）。
+    agent_profile_id: str | None = None
 
 
 class DeviceUpdate(BaseModel):
@@ -123,6 +136,8 @@ class DeviceUpdate(BaseModel):
 
     #: 「记住这台设备」：新建对话时默认选中它。
     pinned: bool | None = None
+    #: 设备显示名（用户自己起的）。
+    name: str | None = None
 
 
 # --- 设备令牌鉴权 -----------------------------------------------------------
@@ -155,13 +170,15 @@ async def device_grant(
     token = _bearer(authorization)
     if not token or not token.startswith(device_service.DEVICE_TOKEN_PREFIX):
         raise HTTPException(status_code=401, detail="需要设备令牌")
+    digest = device_service.device_token_hash(token)
     async with SessionLocal() as session:
-        device = await device_service.find_by_token(session, token)
+        device = await device_service.find_grant_device(session, token)
     if device is None or device.revoked_at is not None:
         raise HTTPException(status_code=401, detail="设备令牌无效或已吊销")
-    if device.kind != "client":
-        # 只有「执行方」侧的授权行才能发起执行；发起方自己存的那行是「我要向它转发」，
-        # 拿它来调用属于用错方向，直接拒绝。
+    if device.kind != "client" and device.peer_token_hash != digest:
+        # 「remote」行的 ``token_hash`` 是**我出示**给对端的凭据，拿它来调用属于
+        # 用错方向（自己进自己家门），直接拒绝；只有「对端出示给我」的那枚
+        # （``peer_token_hash``）或老式 ``client`` 行才是入站授权。
         raise HTTPException(status_code=401, detail="这个令牌不能用来发起执行")
     user = await device_service.owner_of_device(device)
     return DeviceGrant(device=device, user=user)
@@ -219,6 +236,11 @@ async def pair_device(
     """用配对码换设备令牌（**执行方**这一侧）。
 
     配对码一次性、5 分钟有效；这里再叠一层按 IP 限流，防 6 位码被暴力猜。
+
+    **双向配对**：来客可以额外带上自己的地址（``endpoint``）与自签的令牌
+    （``callback_token``）。带了就说明「我也想反向连你」—— 执行方于是也给来客登记一行
+    ``kind="remote"``（地址 + 那枚令牌的哈希），两个方向就都能派活了。
+    不带就退回到老行为（单方向：只有来客能派活给执行方）。
     """
     if _too_many(request):
         raise HTTPException(status_code=429, detail="配对尝试过于频繁，请稍后再试")
@@ -227,15 +249,33 @@ async def pair_device(
     except DeviceError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     token, _digest = device_service.issue_device_token()
-    device = await device_service.register_client_grant(
-        session,
-        code_row.owner_id,
-        name=payload.name,
-        token=token,
-        platform=payload.platform,
-        capabilities=payload.capabilities,
-        endpoint=payload.endpoint,
-    )
+    if payload.callback_token and payload.endpoint:
+        # 双向：执行方也登记来客为「可派活的执行端」，凭来客自签的那枚令牌反向连回去。
+        # 本行上两枚令牌各管一个方向：
+        #   * ``token``（来客自签的那枚）= **我出示给来客**的凭据（加密落库）；
+        #   * ``peer_token``（本机刚签的那枚）= **来客出示给我**的凭据（只留哈希）。
+        device = await device_service.register_remote_device(
+            session,
+            code_row.owner_id,
+            name=payload.name,
+            endpoint=payload.endpoint,
+            platform=payload.platform,
+            capabilities=payload.capabilities,
+            token=payload.callback_token,
+            peer_token=token,
+        )
+        # 来客刚找上门来：先记一次在线，界面立刻能选它（否则要等下一轮探活）。
+        await device_service.touch_device(session, device)
+    else:
+        device = await device_service.register_client_grant(
+            session,
+            code_row.owner_id,
+            name=payload.name,
+            token=token,
+            platform=payload.platform,
+            capabilities=payload.capabilities,
+            endpoint=payload.endpoint,
+        )
     await device_service.record_audit(
         session,
         code_row.owner_id,
@@ -243,7 +283,13 @@ async def pair_device(
         device_id=device.id,
         detail=f"配对了「{device.name}」",
     )
-    return PairResponse(token=token, device=device_service.device_view(device))
+    return PairResponse(
+        token=token,
+        device=device_service.device_view(device),
+        # 把**本机**的身份报回去：发起方靠它把对端显示成「NAS」这类认得出的名字，
+        # 而不是把来客自报的名字原样弹回来（那会让两边都显示成「本机」）。
+        executor=await device_service.local_identity(session),
+    )
 
 
 # --- 用户接口 ---------------------------------------------------------------
@@ -288,6 +334,9 @@ async def register_remote_device(
 
     本机代为与对面握手：先探 ``/info`` 确认那确实是 Coda，再用配对码换令牌，
     令牌**加密**落库（转发每一轮都要出示它）。
+
+    **双向配对**：握手时本机额外报上自己的地址与一枚自签的令牌，对面就能反向
+    派活给本机 —— 两台设备从此互为执行端（详见 ``devices.service`` 里两枚令牌的分工）。
     """
     endpoint = payload.endpoint.strip().rstrip("/")
     if not endpoint.startswith(("http://", "https://")):
@@ -297,17 +346,33 @@ async def register_remote_device(
         raise HTTPException(status_code=502, detail=f"连不上设备（{endpoint}），确认它开着没")
     if not info.get("pairing_supported"):
         raise HTTPException(status_code=409, detail="对面这台设备不支持配对，请先升级它")
-    local = await session.get(Device, device_service.LOCAL_DEVICE_ID)
-    capabilities = (local.capabilities if local else {}) or {}
+    #: 本机在**对端**那边显示的名字：主机名（不是「本机」—— 两边都叫「本机」等于没名字）。
+    identity = await device_service.local_identity(session)
+    local_device = await session.get(Device, device_service.LOCAL_DEVICE_ID)
+    local_capabilities = (local_device.capabilities if local_device else {}) or {}
+    #: 本机自签的一枚令牌：给对面拿着反向派活给本机（双向配对）。
+    callback_token, _digest = device_service.issue_device_token()
+    #: 本机在对端可被访问的地址：对端靠它反向连回来；没有就退回老行为（单方向）。
+    callback_endpoint = (payload.callback_endpoint or "").strip().rstrip("/")
+    mutual = bool(
+        callback_endpoint
+        and callback_endpoint.startswith(("http://", "https://"))
+        # 回环地址对端根本连不上（开发模式的前端端口、桌面端的 127.0.0.1）：
+        # 与其登记一个连不上的地址，不如老实退回单方向。
+        and not _is_loopback_url(callback_endpoint)
+    )
     try:
         async with httpx.AsyncClient(timeout=PAIR_TIMEOUT) as client:
             response = await client.post(
                 f"{endpoint}/api/devices/pair",
                 json={
                     "code": payload.code,
-                    "name": local.name if local else "Coda 客户端",
-                    "platform": local.platform if local else "unknown",
-                    "capabilities": capabilities,
+                    "name": identity.get("name") or "Coda 客户端",
+                    "platform": identity.get("platform") or "unknown",
+                    "capabilities": local_capabilities,
+                    # 双向：带上本机的地址与自签令牌，对面才能反向派活。
+                    "endpoint": callback_endpoint if mutual else None,
+                    "callback_token": callback_token if mutual else None,
                 },
             )
     except httpx.HTTPError as exc:
@@ -321,14 +386,26 @@ async def register_remote_device(
     if not isinstance(token, str) or not token:
         raise HTTPException(status_code=502, detail="对面没有返回设备令牌")
     remote_view = data.get("device") or {}
+    #: 对面自报的身份：新版本会回 ``executor``（名字 / 平台 / 能力）；
+    #: 老版本没有这一段，就退回用地址里的主机名（至少不是「本机」）。
+    executor_view = data.get("executor") or {}
+    peer_name = (
+        payload.name
+        or executor_view.get("name")
+        or remote_view.get("name")
+        or urlparse(endpoint).hostname
+        or "远程设备"
+    )
     device = await device_service.register_remote_device(
         session,
         owner_id_for(user),
-        name=payload.name or remote_view.get("name") or "远程设备",
+        name=peer_name,
         endpoint=endpoint,
-        platform=payload.platform or remote_view.get("platform") or "unknown",
-        capabilities=remote_view.get("capabilities") or {},
+        platform=payload.platform or executor_view.get("platform") or "unknown",
+        capabilities=executor_view.get("capabilities") or remote_view.get("capabilities") or {},
         token=token,
+        # 双向：本机自签的那枚留给对面 —— 对面拿它向本机发起执行。
+        peer_token=callback_token if mutual else None,
     )
     # 刚配上就先记一次在线：界面立刻能看到「在线」，而不是等下一轮心跳。
     await device_service.touch_device(session, device)
@@ -349,13 +426,22 @@ async def update_device(
     session: AsyncSession = Depends(get_session),
     user: Annotated[User, Depends(current_user)] = None,
 ) -> dict:
-    """改设备的可配置项：目前只有「记住这台设备」（新建对话时默认选中它）。"""
+    """改设备的可配置项：显示名（用户自己起的）与「记住这台设备」。"""
     device = await session.get(Device, device_id)
     if device is None or device.kind == "local":
         raise HTTPException(status_code=404, detail="设备不存在")
     require_owned(device, user)
+    changed = False
+    if payload.name is not None:
+        # 用户自己起的名字：清一色的「本机」最没用，起个能认出来的。
+        name = payload.name.strip()
+        if name:
+            device.name = name[:120]
+            changed = True
     if payload.pinned is not None:
         device.pinned = bool(payload.pinned)
+        changed = True
+    if changed:
         device.updated_at = datetime.now(timezone.utc)
         session.add(device)
         await session.commit()
@@ -436,7 +522,96 @@ async def device_audit(
     }
 
 
+@router.get("/{device_id}/agents")
+async def list_device_agents(
+    device_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: Annotated[User, Depends(current_user)] = None,
+) -> dict:
+    """读一台设备上的智能体名单。
+
+    绑到远程设备的对话，挑的应该是**那台设备上的**智能体 —— 这里把对面那台机器
+    的名单代理回来（本机就直接读本地库）。
+
+    名单是**只读**的：对面给什么就是什么（那是它的智能体 id，本地没有这行）。
+    """
+    device = await session.get(Device, device_id)
+    if device is None:
+        raise HTTPException(status_code=404, detail="设备不存在")
+    if device.kind == "local":
+        return {"agents": await _owned_agents(session, owner_id_for(user))}
+    require_owned(device, user)
+    if device.kind != "remote":
+        raise HTTPException(status_code=404, detail="设备不存在")
+    token = device_service.device_token(device)
+    if not token:
+        raise HTTPException(status_code=409, detail="这台设备的令牌缺失，请重新配对")
+    endpoint = (device.endpoint or "").rstrip("/")
+    if not endpoint:
+        raise HTTPException(status_code=409, detail="这台设备的地址缺失，请重新配对")
+    try:
+        async with httpx.AsyncClient(timeout=device_service.PROBE_TIMEOUT) as client:
+            response = await client.get(
+                f"{endpoint}/api/devices/agents",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"读不到那台设备的智能体：{exc}") from None
+    if response.status_code >= 400:
+        raise HTTPException(
+            status_code=response.status_code,
+            detail=f"读不到那台设备的智能体：{_response_detail(response)}",
+        )
+    data = response.json()
+    agents = data.get("agents") if isinstance(data, dict) else None
+    return {"agents": agents if isinstance(agents, list) else []}
+
+
 # --- 设备令牌接口（对面向我发起执行） ---------------------------------------
+
+
+@router.get("/agents")
+async def list_grant_agents(
+    grant: Annotated[DeviceGrant, Depends(device_grant)],
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """列出**这台设备上**的智能体（设备令牌鉴权）。
+
+    来客在「新建对话 → 选设备」时挑的应该是**那台设备上的**智能体，
+    而不是本机的 —— 这份名单由执行方自己给。
+
+    只给归属用户自己的智能体：对端不需要知道我这边还有谁在用。
+    """
+    return {"agents": await _owned_agents(session, grant.device.owner_id)}
+
+
+async def _owned_agents(session: AsyncSession, owner_id: str | None) -> list[dict]:
+    """取某个用户在这台机器上可用的智能体（执行方侧与代理侧共用一份口径）。"""
+    rows = (
+        await session.execute(
+            select(AgentProfile)
+            .where(AgentProfile.deleted_at.is_(None))
+            .order_by(AgentProfile.created_at)
+        )
+    ).scalars().all()
+    usable = [row for row in rows if row.enabled]
+    owned = [row for row in usable if row.owner_id == owner_id]
+    if not owned and owner_id is not None:
+        # 归属用户一个都没有：不给看别人的（执行方也不会用别人的智能体跑）。
+        return []
+    picked = owned or usable
+    return [
+        {
+            "id": row.id,
+            "name": row.name,
+            "type_id": row.type_id,
+            "avatar_preset": row.avatar_preset,
+            "avatar_file": row.avatar_file,
+            "tagline": row.tagline,
+            "model": row.model,
+        }
+        for row in picked
+    ]
 
 
 @router.post("/runs")
@@ -451,7 +626,18 @@ async def run_on_device(
     来客只负责发指令，不碰凭据。
     """
     owner_id = grant.device.owner_id
-    profile = await _pick_profile(session, owner_id, payload.agent_type_id)
+    profile = None
+    if payload.agent_profile_id:
+        # 来客点名要哪一个智能体（「对话页选了对应设备的智能体」）：
+        # 只认归属用户自己的、没删掉、还能用的那一个。
+        profile = await _named_profile(session, owner_id, payload.agent_profile_id)
+        if profile is None:
+            raise HTTPException(
+                status_code=404,
+                detail="指定的智能体不在我这边（可能已删除），请重新选一个",
+            )
+    if profile is None:
+        profile = await _pick_profile(session, owner_id, payload.agent_type_id)
     if profile is None:
         raise HTTPException(
             status_code=409,
@@ -511,9 +697,30 @@ def _response_detail(response: httpx.Response) -> str:
     return f"HTTP {response.status_code}"
 
 
+def _is_loopback_url(url: str) -> bool:
+    """这个地址是不是回环（``127.0.0.1`` / ``localhost`` / ``[::1]``）—— 对端连不上。"""
+    host = (urlparse(url).hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1", ""}
+
+
 async def _probe_info(endpoint: str) -> dict | None:
     """探一次对面是不是 Coda；连不上返回 ``None``（实现与后台探活共用一份）。"""
     return await device_service.probe_info(endpoint)
+
+
+async def _named_profile(
+    session: AsyncSession, owner_id: str | None, profile_id: str
+) -> AgentProfile | None:
+    """按 id 取一个**归属用户自己的**智能体；取不到（不存在 / 已删 / 不是他的）返回 ``None``。
+
+    来客可以指定要用执行方那边的哪一个智能体，但不能指定别人的 —— 那是越权。
+    """
+    row = await session.get(AgentProfile, profile_id)
+    if row is None or row.deleted_at is not None or not row.enabled:
+        return None
+    if owner_id is not None and row.owner_id != owner_id:
+        return None
+    return row
 
 
 async def _pick_profile(

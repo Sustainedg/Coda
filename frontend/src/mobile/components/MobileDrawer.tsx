@@ -8,8 +8,8 @@ import {
   sortConversationsByRecent,
 } from '../../lib/conversations'
 import { formatListTime } from '../../lib/datetime'
-import { sameDevice } from '../../lib/devices'
-import type { Conversation, AgentProfile } from '../../lib/types'
+import { AUTO_DEVICE_ID, LOCAL_DEVICE_ID, sameDevice } from '../../lib/devices'
+import type { Conversation, AgentProfile, DeviceAgent } from '../../lib/types'
 import { sameConversationList, useAutoRefresh } from '../../lib/useAutoRefresh'
 import { describeError } from '../util'
 import { BrandMark } from '../../components/BrandMark'
@@ -74,6 +74,8 @@ export function MobileDrawer({ open, onClose, version }: Props) {
   const [deviceSheetOpen, setDeviceSheetOpen] = useState(false)
   /** 已经选好的执行端（选完设备、还要挑智能体时先记着）。 */
   const [pendingDeviceId, setPendingDeviceId] = useState<string | undefined>(undefined)
+  /** 那台**远程**设备上的智能体名单（挑智能体时要列它那边的，不是本机的）。 */
+  const [pendingDeviceAgents, setPendingDeviceAgents] = useState<DeviceAgent[]>([])
   /** 左下角账号菜单：平时只有头像 + 用户名，点开才有「设置 / 退出登录」 */
   const [accountOpen, setAccountOpen] = useState(false)
 
@@ -129,7 +131,7 @@ export function MobileDrawer({ open, onClose, version }: Props) {
    * 方案 07：执行端是**新建的第一步** —— 选完设备才开对话；
    * 空对话的**执行端也要一样**才能复用（绑在别的设备上的空对话不能挪过来）。
    */
-  const start = async (agentId?: string, deviceId?: string) => {
+  const start = async (agentId?: string, deviceId?: string, deviceAgentId?: string | null) => {
     setCreating(true)
     setError(null)
     try {
@@ -138,7 +140,7 @@ export function MobileDrawer({ open, onClose, version }: Props) {
         setDeviceSheetOpen(true)
         return
       }
-      if (!agentId) {
+      if (!agentId && !deviceAgentId) {
         const unused = findUnusedConversation(conversations)
         if (unused && sameDevice(unused.device_id, deviceId)) {
           setPickerOpen(false)
@@ -148,8 +150,10 @@ export function MobileDrawer({ open, onClose, version }: Props) {
         }
       }
       const conversation = await api.createConversation({
-        agent_profile_id: agentId,
+        // 挑的是**远端**智能体时，本机那个只是占位（本地仍要有一个智能体定内核类型）。
+        agent_profile_id: deviceAgentId ? undefined : agentId,
         device_id: deviceId,
+        device_agent_profile_id: deviceAgentId ?? undefined,
       })
       setPickerOpen(false)
       onClose()
@@ -162,6 +166,23 @@ export function MobileDrawer({ open, onClose, version }: Props) {
       setCreating(false)
     }
   }
+
+  /**
+   * 挑智能体时要列的名单：选了**远程**设备就列**那台设备上的**智能体 ——
+   * 本机的智能体在那台机器上不存在，挑了也跑不起来。
+   */
+  const remotePickerAgents = pendingDeviceAgents.map((agent) => ({
+    id: agent.id,
+    name: agent.name,
+    avatar: '',
+    avatar_preset: agent.avatar_preset,
+    avatar_file: agent.avatar_file,
+    type_id: agent.type_id,
+    is_default: false,
+    type_name: agent.type_id,
+    tagline: agent.tagline ?? undefined,
+  }))
+  const pickerAgents = remotePickerAgents.length > 0 ? remotePickerAgents : agents
 
   if (!open) return null
 
@@ -228,19 +249,25 @@ export function MobileDrawer({ open, onClose, version }: Props) {
                 </button>
               </div>
               {error && <div className="banner err">{error}</div>}
-              {agents.length === 0 ? (
+              {pickerAgents.length === 0 ? (
                 <div className="banner info" style={{ margin: '0 12px' }}>
                   还没有智能体。智能体 = 内核 + 网关 + 模型 + 人格设定，请先到「智能体」页创建。
                 </div>
               ) : (
                 <div className="m-drawer-scroll">
                   <div className="m-list">
-                    {agents.map((agent) => (
+                    {pickerAgents.map((agent) => (
                       <button
                         key={agent.id}
                         className="m-item"
                         disabled={creating}
-                        onClick={() => void start(agent.id, pendingDeviceId)}
+                        onClick={() =>
+                          void start(
+                            remotePickerAgents.length > 0 ? undefined : agent.id,
+                            pendingDeviceId,
+                            remotePickerAgents.length > 0 ? agent.id : undefined,
+                          )
+                        }
                       >
                         <AgentAvatar avatar={agent.avatar} avatarPreset={agent.avatar_preset} avatarFile={agent.avatar_file} agentId={agent.id} size={34} />
                         <span className="m-item-main">
@@ -397,9 +424,22 @@ export function MobileDrawer({ open, onClose, version }: Props) {
       {deviceSheetOpen && (
         <MobileDeviceSheet
           mode="create"
-          onConfirm={(deviceId) => {
+          onConfirm={(deviceId, deviceAgentId) => {
             setDeviceSheetOpen(false)
             setPendingDeviceId(deviceId)
+            if (deviceAgentId) {
+              void start(undefined, deviceId, deviceAgentId)
+              return
+            }
+            // 远程设备：先把那边的智能体名单拉回来（挑智能体时要列它）。
+            if (deviceId !== LOCAL_DEVICE_ID && deviceId !== AUTO_DEVICE_ID) {
+              void api
+                .listDeviceAgents(deviceId)
+                .then((data) => setPendingDeviceAgents(data.agents ?? []))
+                .catch(() => setPendingDeviceAgents([]))
+            } else {
+              setPendingDeviceAgents([])
+            }
             void start(undefined, deviceId)
           }}
           onClose={() => setDeviceSheetOpen(false)}

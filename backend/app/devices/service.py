@@ -180,11 +180,30 @@ async def get_device(session: AsyncSession, device_id: str) -> Device | None:
     return await session.get(Device, device_id)
 
 
-async def find_by_token(session: AsyncSession, token: str) -> Device | None:
-    """按令牌哈希找设备（执行方用它校验来客）。"""
+async def find_grant_device(session: AsyncSession, token: str) -> Device | None:
+    """找出「持有这个令牌的设备行」—— 鉴权用（发起执行 / 当登录态）。
+
+    两处来源，对应两种配对形态：
+
+    * **老式单向配对**：来客令牌存在 ``kind="client"`` 行的 ``token_hash`` 上。
+      执行方只留哈希，所以来客拿它来用 —— 这条路天生单向。
+    * **双向配对**：双方各签一枚令牌，**对方持有**的那枚存在 ``peer_token_hash`` 上。
+      我签的那枚在 ``token_hash`` 上，是**我出示**给对方的，不能拿来自己进自己家门
+      （否则一把钥匙就开两扇门）。
+    """
     digest = device_token_hash(token)
+    row = (
+        await session.execute(select(Device).where(Device.peer_token_hash == digest))
+    ).scalars().first()
+    if row is not None:
+        return row
     return (
-        await session.execute(select(Device).where(Device.token_hash == digest))
+        await session.execute(
+            select(Device).where(
+                Device.kind == "client",
+                Device.token_hash == digest,
+            )
+        )
     ).scalars().first()
 
 
@@ -304,11 +323,21 @@ async def register_remote_device(
     platform: str,
     capabilities: dict,
     token: str,
+    peer_token: str | None = None,
     workspace_dir: str | None = None,
 ) -> Device:
-    """在**发起方**登记一台远程执行端（配对成功后调用）。
+    """登记一台远程执行端（配对成功后调用）。
 
-    令牌加密落库（转发每一轮都要出示它），同时留哈希便于按令牌反查。
+    **两边都调它**：发起方用它登记执行方，执行方在双向配对时用它登记来客 ——
+    登记下来之后，两台机器互为执行端，谁发起都能派活。
+
+    这一行上两枚令牌各管一个方向：
+
+    * ``token`` = **我出示给对端**的凭据（加密落库，转发每一轮都要出示它）；
+    * ``peer_token`` = **对端出示给我**的凭据（只留哈希 ``peer_token_hash``）。
+
+    老式的单向配对没有 ``peer_token``：那一列留空 = 只接受单方向的执行请求
+    （老配对就是这么工作的，行为不变）。
 
     同一台地址**只登记一次**：重新配对（换了令牌）时更新那一行，不堆重复设备。
     """
@@ -326,6 +355,9 @@ async def register_remote_device(
         existing.platform = platform or existing.platform
         existing.token_hash = device_token_hash(token)
         existing.token_encrypted = encrypt(token)
+        existing.peer_token_hash = (
+            device_token_hash(peer_token) if peer_token else None
+        )
         existing.capabilities = capabilities or existing.capabilities or {}
         existing.revoked_at = None
         existing.status = "offline"
@@ -342,6 +374,7 @@ async def register_remote_device(
         endpoint=endpoint,
         token_hash=device_token_hash(token),
         token_encrypted=encrypt(token),
+        peer_token_hash=device_token_hash(peer_token) if peer_token else None,
         capabilities=capabilities or {},
         workspace_dir=workspace_dir,
         status="offline",
@@ -365,6 +398,7 @@ async def register_client_grant(
     """在**执行方**登记一条授权（配对成功后调用）：这个客户端可以向我发起执行。
 
     执行方只留令牌的哈希 —— 它不需要出示令牌，只需要校验来客。
+    明文只在配对响应里出现一次，库里不留（与「凭据只经过 security.py」一致）。
     """
     device = Device(
         owner_id=owner_id,
@@ -574,15 +608,18 @@ async def authenticate_device_token(token: str) -> tuple[Device, User] | None:
     直接以配对时那个账号的身份打开（见 ``docs/计划任务/desktop-remote-device.md``）。
     因此这里把 ``last_seen_at`` 的续命做成**节流**更新：每个请求都写库会撑爆 SQLite。
 
+    认两种令牌（见 :func:`find_grant_device`）：老式单向配对的来客令牌（``client`` 行），
+    与双向配对的反向令牌（对端持有、用来向我发起执行）。
+
     ``owner_id`` 为空只可能来自「鉴权关闭时配对」：鉴权一旦打开，这种旧授权不能再
     自动当成系统管理员（那会把临时开放期变成永久提权），一律按失效处理、要求重新配对。
     """
     async with SessionLocal() as session:
-        device = await find_by_token(session, token)
+        device = await find_grant_device(session, token)
         if device is None:
             return None
-        # 远程 UI 只认「被授权的客户端」这一侧；已吊销立刻失效。
-        if device.kind != "client" or device.revoked_at is not None:
+        # 已吊销立刻失效。
+        if device.revoked_at is not None:
             return None
         if not device.owner_id:
             return None
@@ -593,6 +630,36 @@ async def authenticate_device_token(token: str) -> tuple[Device, User] | None:
         if seen is None or _now() - seen > TOKEN_TOUCH_INTERVAL:
             await touch_device(session, device)
         return device, user
+
+
+def local_display_name() -> str:
+    """本机在**对端**那边显示的名字。
+
+    本机设备的显示名是「本机」（对本地用户有意义：就是这台），但对端看到「本机」
+    毫无信息量 —— 两台机器都叫「本机」。所以配对时报给对端的是**主机名**
+    （``kim-mbp`` / ``office-nas``），对端一眼能认出这是哪台机器。
+    """
+    try:
+        host = _platform.node().strip()
+    except Exception:  # noqa: BLE001 - 取不到主机名不该让配对失败
+        host = ""
+    return host or "Coda 客户端"
+
+
+async def local_identity(session: AsyncSession) -> dict:
+    """本机对外的自述：名字 / 平台 / 能力。
+
+    配对时把它报给对端，对端就能把「本机」显示成「kim-mbp」这类能认出来的名字。
+    """
+    device = await session.get(Device, LOCAL_DEVICE_ID)
+    name = device.name if device is not None else ""
+    if not name or name == LOCAL_DEVICE_NAME:
+        name = local_display_name()
+    return {
+        "name": name,
+        "platform": device.platform if device is not None else detect_platform(),
+        "capabilities": (device.capabilities if device is not None else {}) or {},
+    }
 
 
 # --- 探活 -------------------------------------------------------------------

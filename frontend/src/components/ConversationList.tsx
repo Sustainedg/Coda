@@ -9,13 +9,13 @@ import {
   useConversationsChanged,
 } from '../lib/conversations'
 import { formatListTime } from '../lib/datetime'
-import { sameDevice } from '../lib/devices'
+import { AUTO_DEVICE_ID, LOCAL_DEVICE_ID, sameDevice } from '../lib/devices'
 import {
   setNewConversationState,
   useNewConversationRequested,
   useNewConversationState,
 } from '../lib/newConversation'
-import type { Conversation, AgentProfile } from '../lib/types'
+import type { Conversation, AgentProfile, DeviceAgent } from '../lib/types'
 import { sameConversationList, useAutoRefresh } from '../lib/useAutoRefresh'
 import { PencilIcon, PlusIcon, TrashIcon } from './Icons'
 import { AgentAvatar } from './AgentAvatar'
@@ -73,6 +73,8 @@ export function ConversationList() {
   const [devicePickerOpen, setDevicePickerOpen] = useState(false)
   /** 已经选好的执行端（选完设备、还要挑智能体时先记着）。 */
   const [pendingDeviceId, setPendingDeviceId] = useState<string | undefined>(undefined)
+  /** 那台**远程**设备上的智能体名单（挑智能体时要列它那边的，不是本机的）。 */
+  const [pendingDeviceAgents, setPendingDeviceAgents] = useState<DeviceAgent[]>([])
   /** 正在就地重命名的对话 id（下面那支输入框） */
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
@@ -135,11 +137,11 @@ export function ConversationList() {
    * 绑在别的设备上的空对话不能挪过来（那会把「在哪台机器上干活」弄错）。
    */
   const create = useCallback(
-    async (agentId?: string, deviceId?: string) => {
+    async (agentId?: string, deviceId?: string, deviceAgentId?: string | null) => {
       setNewConversationState({ creating: true })
       setError(null)
       try {
-        if (!agentId) {
+        if (!agentId && !deviceAgentId) {
           // 复用空对话：问后端要**候选**，不拉全量列表 —— 对话一多，
           // 那一次全量查询要好几百毫秒到几秒，而新建本身只要几毫秒。
           const candidates = await api.listReusableConversations()
@@ -151,8 +153,10 @@ export function ConversationList() {
           }
         }
         const conversation = await api.createConversation({
-          agent_profile_id: agentId,
+          // 挑的是**远端**智能体时，本机那个只是占位（本地仍要有一个智能体定内核类型）。
+          agent_profile_id: deviceAgentId ? undefined : agentId,
           device_id: deviceId,
+          device_agent_profile_id: deviceAgentId ?? undefined,
         })
         setNewConversationState({ pickerOpen: false })
         await load()
@@ -176,15 +180,53 @@ export function ConversationList() {
   }, [])
   useNewConversationRequested(startNewConversation)
 
-  /** 选好执行端：记下来，然后开对话（没有默认智能体时会退到「挑一个」）。 */
+  /**
+   * 选好执行端：记下来，然后开对话（没有默认智能体时会退到「挑一个」）。
+   *
+   * 选的是**远程**设备时，「挑一个」要列**那台设备上的**智能体 —— 本机的智能体
+   * 在那台机器上不存在，挑了也跑不起来。
+   */
   const confirmDevice = useCallback(
-    async (deviceId: string) => {
+    async (deviceId: string, deviceAgentId?: string | null) => {
       setDevicePickerOpen(false)
       setPendingDeviceId(deviceId)
+      if (deviceAgentId) {
+        await create(undefined, deviceId, deviceAgentId)
+        return
+      }
+      // 远程设备：先把那边的智能体名单拉回来（挑智能体时要列它）。
+      if (deviceId !== LOCAL_DEVICE_ID && deviceId !== AUTO_DEVICE_ID) {
+        try {
+          const data = await api.listDeviceAgents(deviceId)
+          setPendingDeviceAgents(data.agents ?? [])
+        } catch {
+          setPendingDeviceAgents([])
+        }
+      } else {
+        setPendingDeviceAgents([])
+      }
       await create(undefined, deviceId)
     },
     [create],
   )
+
+  /**
+   * 挑智能体时要列的名单。
+   *
+   * 选了**远程**设备就列**那台设备上的**智能体 —— 本机的智能体在那台机器上不存在，
+   * 挑了也跑不起来（这正是「选了设备还显示本机智能体」的毛病）。
+   */
+  const remotePickerAgents = pendingDeviceAgents.map((agent) => ({
+    id: agent.id,
+    name: agent.name,
+    avatar: '',
+    avatar_preset: agent.avatar_preset,
+    avatar_file: agent.avatar_file,
+    type_id: agent.type_id,
+    is_default: false,
+    type_name: agent.type_id,
+  }))
+  const pickerAgents = remotePickerAgents.length > 0 ? remotePickerAgents : agents
 
   const startRename = (conversation: Conversation) => {
     cancelRenameRef.current = false
@@ -251,7 +293,7 @@ export function ConversationList() {
 
       <div className="sidebar-scroll">
         {pickerOpen ? (
-          agents.length === 0 ? (
+          pickerAgents.length === 0 ? (
             <p className="dim small" style={{ padding: '8px 8px 4px', lineHeight: 1.6 }}>
               还没有智能体。先到「智能体」页创建一个：内核 + 网关 + 模型 + 人格设定。
             </p>
@@ -265,12 +307,18 @@ export function ConversationList() {
               >
                 <span className="chat-item-title">← 返回对话列表</span>
               </button>
-              {agents.map((agent) => (
+              {pickerAgents.map((agent) => (
                 <button
                   key={agent.id}
                   className="chat-item"
                   disabled={creating}
-                  onClick={() => void create(agent.id, pendingDeviceId)}
+                  onClick={() =>
+                    void create(
+                      remotePickerAgents.length > 0 ? undefined : agent.id,
+                      pendingDeviceId,
+                      remotePickerAgents.length > 0 ? agent.id : undefined,
+                    )
+                  }
                   title={`与「${agent.name}」开始新对话`}
                 >
                   <span className="chat-item-title">
@@ -401,7 +449,7 @@ export function ConversationList() {
       {devicePickerOpen && (
         <DeviceChooserModal
           mode="create"
-          onConfirm={(deviceId) => void confirmDevice(deviceId)}
+          onConfirm={(deviceId, deviceAgentId) => void confirmDevice(deviceId, deviceAgentId)}
           onClose={() => setDevicePickerOpen(false)}
         />
       )}

@@ -15,6 +15,8 @@
 * ``POST /api/devices/pair``    —— 公开 + 配对码 + 按 IP 限流：换设备令牌
 * ``POST /api/devices/runs``    —— 设备令牌：执行一轮
 * ``POST /api/devices/runs/{id}/cancel`` —— 设备令牌：取消那一轮
+* ``GET  /api/devices/agents``  —— 设备令牌：读这台机器上的智能体名单
+  （「选了设备就选那台设备的智能体」要靠它；名单只含归属用户自己的智能体）
 
 这些接口**自己**还有一层鉴权（配对码 / 设备令牌），本闸门只负责「别的不给碰」。
 
@@ -40,6 +42,7 @@ ALLOWED_PATHS = frozenset(
         "/api/devices/info",
         "/api/devices/pair",
         "/api/devices/runs",
+        "/api/devices/agents",
     }
 )
 

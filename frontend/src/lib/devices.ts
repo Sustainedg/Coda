@@ -9,6 +9,7 @@
  * `components/DevicePill.tsx`（顶栏绑定胶囊）。
  */
 import { api } from './api'
+import { desktopLan } from './desktop'
 import type { Device } from './types'
 
 /** 取设备列表（执行端 + 已授权客户端）。 */
@@ -43,6 +44,25 @@ export function describeDevice(device: Device): string {
   const system = platformLabel(device.platform)
   if (device.kind === 'local') return `${system} · 本机`
   return device.status === 'online' ? `${system} · 在线` : `${system} · 离线`
+}
+
+/**
+ * 本机在**对端**可被访问的地址（双向配对要用）。
+ *
+ * 桌面端取局域网地址（开了「允许局域网访问」才有）；网页端取当前站点 origin。
+ * 桌面端没开局域网访问时返回空串 —— 那就没有对端能访问到的地址，
+ * 与其登记一个连不上的地址，不如退回单方向（界面会提示先开局域网访问）。
+ */
+export async function localCallbackEndpoint(): Promise<string> {
+  const bridge = desktopLan()
+  if (!bridge) return window.location.origin
+  try {
+    const info = await bridge.get()
+    const addresses = 'addresses' in info ? (info.addresses ?? []) : []
+    return addresses[0] ?? ''
+  } catch {
+    return ''
+  }
 }
 
 /** 自动路由这一项在界面上的 id（与后端约定的 "auto" 一致）。 */

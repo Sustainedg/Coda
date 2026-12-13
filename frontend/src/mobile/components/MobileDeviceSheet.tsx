@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../../lib/api'
-import { AUTO_DEVICE_ID, describeDevice, executionDevices } from '../../lib/devices'
-import type { Device } from '../../lib/types'
+import {
+  AUTO_DEVICE_ID,
+  describeDevice,
+  executionDevices,
+  localCallbackEndpoint,
+} from '../../lib/devices'
+import type { Device, DeviceAgent } from '../../lib/types'
 import { MobileSheet } from './MobileSheet'
 import { describeError } from '../util'
 
@@ -17,8 +22,12 @@ interface Props {
   mode: 'create' | 'transfer'
   /** 当前绑定的设备 id（转移时预选它）。 */
   currentDeviceId?: string | null
-  /** 确认：回传设备 id，或 `auto`（自动路由）。 */
-  onConfirm: (deviceId: string) => void
+  /**
+   * 确认：回传设备 id（或 `auto` = 自动路由），顺带回传「那台设备上的智能体 id」。
+   *
+   * 智能体 id 只有选了**远程**设备才有意义：那是对面那台机器的智能体。
+   */
+  onConfirm: (deviceId: string, deviceAgentProfileId?: string | null) => void
   onClose: () => void
 }
 
@@ -30,7 +39,11 @@ export function MobileDeviceSheet({ mode, currentDeviceId, onConfirm, onClose }:
   const [pairing, setPairing] = useState(false)
   const [endpoint, setEndpoint] = useState('')
   const [code, setCode] = useState('')
+  const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
+  /** 选中那台设备上的智能体（远程设备才有）。 */
+  const [deviceAgents, setDeviceAgents] = useState<DeviceAgent[]>([])
+  const [pickedAgent, setPickedAgent] = useState('')
 
   const load = useCallback(async () => {
     try {
@@ -59,10 +72,18 @@ export function MobileDeviceSheet({ mode, currentDeviceId, onConfirm, onClose }:
     setBusy(true)
     setError(null)
     try {
-      const device = await api.registerRemoteDevice({ endpoint: endpoint.trim(), code: code.trim() })
+      // 本机在对端可被访问的地址：带上它就是**双向**配对，对端也能反向派活给本机。
+      const callback = await localCallbackEndpoint()
+      const device = await api.registerRemoteDevice({
+        endpoint: endpoint.trim(),
+        code: code.trim(),
+        name: name.trim() || undefined,
+        callback_endpoint: callback || undefined,
+      })
       setPairing(false)
       setEndpoint('')
       setCode('')
+      setName('')
       await load()
       setPicked(device.id)
     } catch (e) {
@@ -70,7 +91,33 @@ export function MobileDeviceSheet({ mode, currentDeviceId, onConfirm, onClose }:
     } finally {
       setBusy(false)
     }
-  }, [code, endpoint, load])
+  }, [code, endpoint, load, name])
+
+  // 选了远程设备就把**那台设备上的**智能体拉出来：本地智能体在那台机器上根本不存在。
+  useEffect(() => {
+    const device = devices.find((item) => item.id === picked)
+    if (!device || device.kind !== 'remote') {
+      setDeviceAgents([])
+      setPickedAgent('')
+      return
+    }
+    let alive = true
+    api
+      .listDeviceAgents(device.id)
+      .then((data) => {
+        if (!alive) return
+        setDeviceAgents(data.agents ?? [])
+        setPickedAgent((prev) =>
+          prev && data.agents?.some((a) => a.id === prev) ? prev : data.agents?.[0]?.id ?? '',
+        )
+      })
+      .catch(() => {
+        if (alive) setDeviceAgents([])
+      })
+    return () => {
+      alive = false
+    }
+  }, [devices, picked])
 
   const title = mode === 'create' ? '要在哪台设备上干活？' : '把这条对话交给哪台设备？'
 
@@ -83,7 +130,11 @@ export function MobileDeviceSheet({ mode, currentDeviceId, onConfirm, onClose }:
           <button className="btn ghost" onClick={onClose}>
             取消
           </button>
-          <button className="btn primary" onClick={() => onConfirm(picked)} disabled={loading}>
+          <button
+            className="btn primary"
+            onClick={() => onConfirm(picked, pickedAgent || null)}
+            disabled={loading}
+          >
             {mode === 'create' ? '开始对话' : '转移并继续'}
           </button>
         </>
@@ -119,6 +170,24 @@ export function MobileDeviceSheet({ mode, currentDeviceId, onConfirm, onClose }:
         </div>
       )}
 
+      {deviceAgents.length > 0 && (
+        <div className="m-device-options">
+          <p className="dim">这台设备上的智能体</p>
+          {deviceAgents.map((agent) => (
+            <button
+              key={agent.id}
+              className={`m-device-option${pickedAgent === agent.id ? ' selected' : ''}`}
+              onClick={() => setPickedAgent(agent.id)}
+            >
+              <span className="m-device-main">
+                <b>{agent.name}</b>
+                <small>{agent.tagline || agent.type_id}</small>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+
       {!pairing ? (
         <button className="btn ghost m-device-pair-entry" onClick={() => setPairing(true)}>
           ＋ 配对新设备
@@ -145,7 +214,20 @@ export function MobileDeviceSheet({ mode, currentDeviceId, onConfirm, onClose }:
               autoComplete="off"
             />
           </label>
-          <p className="dim">在那台机器上打开「设置 → 设备 → 生成配对码」，把地址和码填到这里。</p>
+          <label>
+            <span>设备名称</span>
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="书房 NAS（不填就用它的主机名）"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </label>
+          <p className="dim">
+            在那台机器上打开「设置 → 设备 → 生成配对码」，把地址和码填到这里。
+            配上之后两台机器互为执行端：谁发起都行，都能用对方的智能体。
+          </p>
           <button
             className="btn primary"
             onClick={() => void pair()}

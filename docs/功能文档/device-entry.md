@@ -64,9 +64,9 @@
 执行方 Q（真正干活的那台）                发起方 P（用户平时在用的这台）
   设置 → 设备 → 生成配对码
   （6 位数字，5 分钟有效，一次性）
-                                        填 Q 的地址 + 配对码
+                                        填 Q 的地址 + 配对码 + 给它起个名字
                                         └─ P 调 Q 的 POST /api/devices/pair
-  校验配对码 → 签发设备令牌 dev_…
+  校验配对码 → 签发设备令牌 dev_Q…
   → 返回给 P，自己只留令牌哈希
                                         令牌加密落库（转发每一轮都要出示它）
 ```
@@ -79,6 +79,40 @@
   （接口返回 403）。这样令牌被盗时不给横向续命的口子。
 - 远端 UI 每个请求都带设备令牌；`last_seen_at` 按 5 分钟节流更新，不是每请求写库。
 - 吊销客户端后，旧令牌立刻 401，桌面显示「设备连接已失效」。
+
+### 3.0 双向：谁发起都能用对方的智能体
+
+配对**不是**「谁扫了谁的码谁就能派活」——那样只有单向能用。握手时双方**各签一枚令牌**，
+两个方向各管各的：
+
+| 令牌 | 谁签的 | 谁出示 | 存在哪 |
+| --- | --- | --- | --- |
+| `dev_Q` | 执行方 Q | 发起方 P 向 Q 派活 | P：`token_encrypted`（加密）；Q：`peer_token_hash`（哈希） |
+| `dev_P` | 发起方 P | 执行方 Q 向 P 派活 | Q：`token_encrypted`（加密）；P：`peer_token_hash`（哈希） |
+
+于是**两台机器互为执行端**：
+
+- P 那边把 Q 登记成 `kind="remote"`（有地址、有可出示的令牌）；
+- Q 那边也把 P 登记成 `kind="remote"` —— 所以 Q 也能在「新建对话 → 选设备」里挑 P，
+  用 P 的智能体跑。
+
+握手报文里带两个字段就够了：
+
+- `endpoint`：P 在 Q 那边可被访问的地址（桌面端取局域网地址，网页端取当前站点 origin）；
+- `callback_token`：P 自签的那枚令牌（Q 拿它反向派活给 P）。
+
+**不带这两个字段就是老行为**（单方向），老版本对面也不受影响 —— 双向是「加了更完整」，
+不是「换了协议」。
+
+> 桌面端要双向，先开「允许局域网访问」（§3.1）：不开的话对面连不到本机，
+> 配对界面会明说「这次只能它用你」。
+
+### 3.0.1 名字：不能清一色显示「本机」
+
+- **用户给的名字**（配对表单里填的「设备名称」）是**本机**列表里显示的名字；
+- **本机在对面显示的名字**是**主机名**（`kim-mbp` / `office-nas`）——
+  两边都叫「本机」等于没名字，谁也认不出谁；
+- 不填名字时，对面回传自己的身份（`executor.name`），拿不到就退回地址里的主机名。
 
 ### 3.1 桌面端作为「被连接方」：允许局域网访问
 
@@ -125,6 +159,19 @@ P（发起方）                                   Q（执行方）
 - **协议不用翻译**：对面吐的就是平台自己的事件字典，收到什么还原成什么。
 - **历史续接**：远端那条对话的 id 记在 `conversations.device_session_id`，下一轮带回去即可续上。
 - **换设备即作废**：转移执行端时清掉 `device_session_id`（它属于另一台机器）。
+
+### 4.1 智能体跟着设备走
+
+选了哪台设备，就只能挑**那台设备上的**智能体 —— 本机的智能体在那台机器上根本不存在，
+挑了也跑不起来。
+
+- **列名单**：`GET /api/devices/{id}/agents` —— 本机设备直接读本地库；远程设备由本机
+  拿设备令牌去问对面（对面只给归属用户自己的智能体，不泄露别人在用什么）。
+- **点名要哪一个**：对话上记 `conversations.device_agent_profile_id`（**对面**的智能体 id，
+  本地没有这一行），转发时随请求带过去；对面校验它是不是自己的、归不归它，
+  然后就用它跑。换了远端智能体 = 换执行者，远端那条对话随之新开（记忆重来）。
+- 界面上：新建对话时选了远程设备，弹层里直接列那台设备的智能体；聊天页「换智能体」
+  面板在绑了远程设备时列的也是那台设备的智能体。
 - **附件不跟着走**：附件落在本机工作目录，远端读不到 —— 提示词里会明说这件事。
 
 ---
@@ -133,10 +180,10 @@ P（发起方）                                   Q（执行方）
 
 | 表 | 关键列 | 说明 |
 | --- | --- | --- |
-| `devices` | `id, owner_id, name, platform, kind(local\|remote\|client), endpoint, token_hash, token_encrypted, capabilities, workspace_dir, status, last_seen_at, pinned, revoked_at` | 一台设备。本机是固定 id `local`；`client` 是执行方记下的「谁可以向我发起执行」 |
+| `devices` | `id, owner_id, name, platform, kind(local\|remote\|client), endpoint, token_hash, token_encrypted, peer_token_hash, capabilities, workspace_dir, status, last_seen_at, pinned, revoked_at` | 一台设备。本机是固定 id `local`；`client` 是执行方记下的「谁可以向我发起执行」；`remote` 行上 `token_hash` / `token_encrypted` 是**我出示**的凭据、`peer_token_hash` 是**对端出示**给我的那枚（双向配对才有） |
 | `device_pairing_codes` | `owner_id, code_hash, expires_at, used_at` | 一次性配对码（只存哈希） |
 | `device_audit_events` | `owner_id, device_id, conversation_id, action, detail, created_at` | 绑定 / 转移 / 吊销 / 配对的流水 |
-| `conversations` | `device_id, device_session_id` | 对话绑在哪台设备上；远端那条对话的 id |
+| `conversations` | `device_id, device_session_id, device_agent_profile_id` | 对话绑在哪台设备上；远端那条对话的 id；远端用哪个智能体 |
 
 `conversations.device_id` 的取值：空 = 本机（升级前的对话一律按本机处理）、
 `auto` = 自动路由、其余 = 设备 id。
@@ -157,9 +204,11 @@ P（发起方）                                   Q（执行方）
 | `POST /api/devices/{id}/probe` | 用户 | 探一次活（界面上的「连接」） |
 | `DELETE /api/devices/{id}` | 用户 | 吊销设备（令牌立刻失效） |
 | `GET /api/devices/{id}/audit` | 用户 | 读审计流水 |
+| `GET /api/devices/{id}/agents` | 用户 | 读这台设备上的智能体名单（远程设备由本机代理过去） |
 | `GET /api/devices/info` | 公开 | 确认对面确实是 Coda |
 | `POST /api/devices/pair` | 公开 + 配对码 + 限流 | 换设备令牌 |
-| `POST /api/devices/runs` | 设备令牌 | 在执行方跑一轮（SSE） |
+| `POST /api/devices/runs` | 设备令牌 | 在执行方跑一轮（SSE）；`agent_profile_id` 可点名要哪一个智能体 |
+| `GET /api/devices/agents` | 设备令牌 | 读这台机器上的智能体名单 |
 | `POST /api/devices/runs/{run_id}/cancel` | 设备令牌 | 取消那一轮 |
 | `POST /api/conversations/{id}/device` | 用户 | 转移执行端（写审计） |
 
@@ -186,6 +235,7 @@ api/devices.py ──→ runtime/service.py ──→ devices/dispatch.py（转�
 
 - **远程设备上要有对应的智能体**：转发过去时按内核类型在执行方挑一个启用中的智能体；
   没有就报「这边没有可用的『xxx』智能体」，不会偷偷用别的内核跑。
+  （点名要某一个时，对面没有 / 不归它就报 404，不会偷跑别的智能体。）
 - **附件不跨机器**：附件留在本机工作目录。
 - **附件 / 图片产物**：远端产出的文件留在远端，本机只拿到文本与工具调用。
 - **一台执行方只能服务于一个平台地址**：设备令牌绑定的是「发起方」这一侧，

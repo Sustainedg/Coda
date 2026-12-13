@@ -99,6 +99,7 @@ def _conversation_read(
         agent_type_id=profile.type_id if profile else None,
         agent_model=profile.model if profile else None,
         device_id=conversation.device_id,
+        device_agent_profile_id=conversation.device_agent_profile_id,
         message_count=count,
         unread=unread,
         participants=[participant_brief(p) for p in (participants or [])],
@@ -277,6 +278,9 @@ async def create_conversation(
         except DeviceError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         conversation.device_id = choice.device_id
+    #: 选设备时顺带挑的那台设备上的智能体（远端智能体的 id，属于对面那台机器）。
+    if payload.device_agent_profile_id:
+        conversation.device_agent_profile_id = payload.device_agent_profile_id
     session.add(conversation)
     await session.commit()
     await session.refresh(conversation)
@@ -421,6 +425,16 @@ async def update_conversation(
         conversation.agent_profile_id = profile.id
         scope_changed = True
         agent_changed = True
+    if "device_agent_profile_id" in data:
+        # 换**远端**智能体：这个 id 属于对面那台机器（本地没有这行），
+        # 本地只存着转发给对端 —— 对端会自己校验它是不是自己的、归不归它。
+        remote_agent = (data.pop("device_agent_profile_id") or "").strip() or None
+        if remote_agent != conversation.device_agent_profile_id:
+            # 远端那条对话的智能体是**建的时候**定死的：换了人就得在对端新开一条，
+            # 否则还是老智能体在答（会话记忆也随之重来，与换智能体一致）。
+            conversation.device_session_id = None
+            scope_changed = True
+        conversation.device_agent_profile_id = remote_agent
     if "workspace_dir" in data:
         workspace = (data.pop("workspace_dir") or "").strip()
         if workspace != (conversation.workspace_dir or ""):
@@ -489,8 +503,10 @@ async def transfer_device(
         raise HTTPException(status_code=409, detail=str(exc)) from None
     target = choice.device_id
     if target != previous:
-        # 换设备 = 换执行环境：远端那条对话的 id 属于另一台机器，不能再续接。
+        # 换设备 = 换执行环境：远端那条对话的 id 属于另一台机器，不能再续接；
+        # 远端智能体同理（那是「那边」的 id，换台机器就不认了）。
         conversation.device_session_id = None
+        conversation.device_agent_profile_id = None
     conversation.device_id = target
     conversation.updated_at = datetime.now(timezone.utc)
     session.add(conversation)

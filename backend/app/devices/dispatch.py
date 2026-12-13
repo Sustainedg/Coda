@@ -75,6 +75,9 @@ class RemoteRequest:
     workspace_dir: str | None = None
     #: 远端对话 id（续接用）；为空表示在远端新开一条。
     conversation_id: str | None = None
+    #: 远端那边要用的**那一个**智能体 id（来客在「选设备」时挑的）；
+    #: 为空 = 按内核类型让远端自己挑一个（老行为）。
+    agent_profile_id: str | None = None
 
 
 def _event_from_dict(data: dict[str, Any]) -> AgentEvent | None:
@@ -129,6 +132,7 @@ async def stream_remote_run(
         "title": request.title,
         "workspace_dir": request.workspace_dir,
         "conversation_id": request.conversation_id,
+        "agent_profile_id": request.agent_profile_id,
     }
     deadline = (
         None if not timeout_seconds or timeout_seconds <= 0

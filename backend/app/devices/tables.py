@@ -34,6 +34,9 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         "pinned": "BOOLEAN NOT NULL DEFAULT 0",
         # 「发起方持有的令牌」是后加的：老行留空（= 没有令牌，只能校验不能出示）。
         "token_encrypted": "TEXT",
+        # 「对端持有的令牌哈希」是后加的（双向配对）：老行留空 = 只接受单方向的执行请求
+        # （老配对就是这么工作的，行为不变）。
+        "peer_token_hash": "VARCHAR(64)",
     },
 }
 
@@ -70,9 +73,14 @@ class Device(SQLModel, table=True):
     endpoint: str | None = Field(default=None, sa_column=Column(String(300)))
     #: 设备令牌的 sha256（唯一索引）：执行方用它校验来客，发起方用它反查。
     token_hash: str | None = Field(default=None, sa_column=Column(String(64), index=True))
-    #: 发起方持有的设备令牌（**加密**落库）：转发每一轮都要出示它。
-    #: 执行方那一侧没有这一列（它只需校验，不需要出示）。
+    #: **我出示给对端**的设备令牌（**加密**落库）：转发每一轮都要出示它。
+    #: 双向配对时执行方那一侧也有这一列（它要凭来客自签的那枚反向连回去）。
     token_encrypted: str | None = Field(default=None, sa_column=Column(Text))
+    #: **入站**令牌哈希：双向配对时对端出示它向我发起执行。
+    #: 只在「双向配对」建立的行上有值；老行为空 = 只接受单方向的执行请求
+    #: （老配对就是这么工作的，行为不变）。设备表很小（每台机器个位数行），
+    #: 不建索引 —— 老库补列也补不出索引，两边保持一致。
+    peer_token_hash: str | None = Field(default=None, sa_column=Column(String(64)))
     #: 设备自报的能力（心跳带来）：``{"kernels": ["claude-code"], "shell": true, …}``。
     #: 「自动路由」按它挑设备；界面也拿它提示「这台机器没有某个内核」。
     capabilities: dict[str, Any] = Field(

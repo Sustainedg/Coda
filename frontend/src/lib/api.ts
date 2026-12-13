@@ -8,7 +8,7 @@ import type {
   CollabRunDetail, CollabTeam, CollabTeamUpdate, CollabTeamValidateIn, CollabValidation, CollabBudgetPatch, Conversation,
   ContextSettings, ContextUsage,
   ConversationDetail, ConversationListSnapshot, ConversationModelOptions, Credential,
-  Device, DeviceAuditEvent, DeviceList, DevicePairingCode,
+  Device, DeviceAgent, DeviceAuditEvent, DeviceList, DevicePairingCode,
   Gateway, GatewayList, GatewayProbeResult, McpRescanResult, McpServer,
   ReusableConversation,
   KernelNetwork,
@@ -606,8 +606,14 @@ export const api = {
   /** 打开 / 正在看某条对话时标为已读（只改 last_read_at，不影响列表排序）。 */
   markConversationRead: (id: string) =>
     request<void>(`/api/conversations/${id}/read`, { method: 'POST' }),
-  createConversation: (body: unknown) =>
-    request<Conversation>('/api/conversations', { method: 'POST', body: JSON.stringify(body) }),
+  /** 新建对话：`device_id` 选执行端，`device_agent_profile_id` 选那台设备上的智能体。 */
+  createConversation: (body: {
+    title?: string
+    agent_profile_id?: string
+    workspace_dir?: string
+    device_id?: string
+    device_agent_profile_id?: string
+  }) => request<Conversation>('/api/conversations', { method: 'POST', body: JSON.stringify(body) }),
   /** 转移执行端：把这条对话交给另一台设备（写审计）。 */
   transferConversationDevice: (id: string, deviceId: string) =>
     request<Conversation>(`/api/conversations/${id}/device`, {
@@ -629,14 +635,25 @@ export const api = {
   /** 生成一次性配对码（这台机器让别人来连我）。明文只在这一次响应里。 */
   createDevicePairingCode: () =>
     request<DevicePairingCode>('/api/devices/pairing-codes', { method: 'POST' }),
-  /** 登记一台远程执行端：填它的地址 + 它给的配对码。 */
-  registerRemoteDevice: (body: { endpoint: string; code: string; name?: string }) =>
-    request<Device>('/api/devices/remote', { method: 'POST', body: JSON.stringify(body) }),
+  /**
+   * 登记一台远程执行端：填它的地址 + 它给的配对码 + 给它起个名字。
+   *
+   * `callback_endpoint` 是**本机**在对端可被访问的地址：带上它就是双向配对，
+   * 对端也能反向把活派给本机。
+   */
+  registerRemoteDevice: (body: {
+    endpoint: string
+    code: string
+    name?: string
+    callback_endpoint?: string
+  }) => request<Device>('/api/devices/remote', { method: 'POST', body: JSON.stringify(body) }),
+  /** 读一台设备上的智能体名单（选了设备就选那台设备上的智能体）。 */
+  listDeviceAgents: (id: string) => request<{ agents: DeviceAgent[] }>(`/api/devices/${id}/agents`),
   /** 探一次远程设备（界面上「连接」按钮走这里）。 */
   probeDevice: (id: string) =>
     request<Device>(`/api/devices/${id}/probe`, { method: 'POST' }),
-  /** 「记住这台设备」：新建对话时默认选中它。 */
-  updateDevice: (id: string, body: { pinned?: boolean }) =>
+  /** 改设备：显示名（用户自己起的）与「记住这台设备」。 */
+  updateDevice: (id: string, body: { pinned?: boolean; name?: string }) =>
     request<Device>(`/api/devices/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   /** 吊销设备：令牌立刻失效。 */
   revokeDevice: (id: string) => request<{ ok: boolean }>(`/api/devices/${id}`, { method: 'DELETE' }),

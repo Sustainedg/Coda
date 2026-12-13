@@ -3645,6 +3645,10 @@ code, pre, .mono { font-family: var(--mono); }
 .device-pair-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .device-pair-tip { font-size: 11px; margin: 0; }
 
+/* 「这台设备上的智能体」：选了远程设备之后列它那边的智能体（不是本机的）。 */
+.device-agent-list { display: flex; flex-direction: column; gap: 8px; }
+.device-agent-title { font-size: 11.5px; color: var(--text-muted); }
+
 /* ---- 设置 → 设备 / 连接远程设备 -------------------------------------- */
 .device-pairing-code {
   margin-top: 10px;

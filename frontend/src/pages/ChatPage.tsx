@@ -29,7 +29,7 @@ import { api, ApiError, conversationFileUrl, isNetworkError, streamGet, streamPo
 import { useComposerDraft } from '../lib/composerDraft'
 import { contextRefreshKey, useContextMeter } from '../lib/contextUsage'
 import { notifyConversationsChanged, findUnusedConversation } from '../lib/conversations'
-import { sameDevice } from '../lib/devices'
+import { AUTO_DEVICE_ID, LOCAL_DEVICE_ID, sameDevice } from '../lib/devices'
 import { formatListTime } from '../lib/datetime'
 import { MediaUrlProvider, composeWithAttachments } from '../lib/media'
 import { shortPath } from '../lib/paths'
@@ -52,6 +52,7 @@ import type {
   AgentEvent,
   AgentProfile,
   AttachmentRef,
+  DeviceAgent,
   Conversation,
   ConversationDetail,
   ConversationModelOptions,
@@ -150,6 +151,18 @@ export function ChatPage() {
   /** 输入框上方那几个小图标打开的面板：工作目录 / 智能体 / 模型 */
   const [scopePanel, setScopePanel] = useState<'workspace' | 'agent' | 'model' | null>(null)
   const [scopeAgents, setScopeAgents] = useState<AgentProfile[]>([])
+  /**
+   * 「换智能体」面板里的**远端**智能体名单。
+   *
+   * 这条对话绑在远程设备上时，能挑的只能是**那台设备上的**智能体 ——
+   * 本机的智能体在那台机器上根本不存在，挑了也跑不起来。
+   */
+  const [scopeDeviceAgents, setScopeDeviceAgents] = useState<DeviceAgent[]>([])
+  const [scopeDeviceName, setScopeDeviceName] = useState('')
+  /** 「换智能体」面板是不是在列**远端**设备上的智能体。 */
+  const [scopeRemote, setScopeRemote] = useState(false)
+  /** 绑定的远程设备上的智能体名单（用来显示「那边在用哪个智能体」）。 */
+  const [remoteAgents, setRemoteAgents] = useState<DeviceAgent[]>([])
   /** 面板里最近用过的几个工作目录（从对话列表里挑，省得手打长路径） */
   const [scopeRecent, setScopeRecent] = useState<string[]>([])
   const [workspaceDraft, setWorkspaceDraft] = useState('')
@@ -725,7 +738,7 @@ export function ChatPage() {
    *
    * 空对话的**执行端也要一样**才能复用（绑在别的设备上的空对话不能挪过来）。
    */
-  const startConversation = async (deviceId?: string) => {
+  const startConversation = async (deviceId?: string, deviceAgentProfileId?: string | null) => {
     if (creating) return
     if (!deviceId) {
       // 还没选执行端：先弹设备选择（新建对话的第一步）。
@@ -740,7 +753,11 @@ export function ChatPage() {
         navigate(`/chat/${unused.id}`)
         return
       }
-      const conversation = await api.createConversation({ device_id: deviceId })
+      const conversation = await api.createConversation({
+        device_id: deviceId,
+        // 选了远程设备就顺带把它那边的智能体带上（本机智能体在那边跑不起来）。
+        device_agent_profile_id: deviceAgentProfileId ?? undefined,
+      })
       navigate(`/chat/${conversation.id}`)
     } catch (e) {
       setError(describe(e))
@@ -849,12 +866,67 @@ export function ChatPage() {
     hideRecentWorkspace(path)
   }
 
+  /** 这条对话绑的是不是一台远程设备。 */
+  const boundDeviceId = active?.device_id ?? null
+  const remoteBound = Boolean(
+    boundDeviceId && boundDeviceId !== LOCAL_DEVICE_ID && boundDeviceId !== AUTO_DEVICE_ID,
+  )
+
+  // 绑了远程设备就把**那台设备上的**智能体名单拉回来：顶栏要显示那边在用哪一个。
+  useEffect(() => {
+    if (!remoteBound || !boundDeviceId) {
+      setRemoteAgents([])
+      return
+    }
+    let alive = true
+    void api
+      .listDeviceAgents(boundDeviceId)
+      .then((data) => {
+        if (alive) setRemoteAgents(data.agents ?? [])
+      })
+      .catch(() => {
+        if (alive) setRemoteAgents([])
+      })
+    return () => {
+      alive = false
+    }
+  }, [boundDeviceId, remoteBound])
+
+  /** 这条对话「实际在答」的智能体名：绑了远程设备就显示那边那个。 */
+  const agentLabel =
+    (remoteBound
+      ? remoteAgents.find((item) => item.id === active?.device_agent_profile_id)?.name
+      : undefined) ?? active?.agent_name ?? '智能体'
+
+  /**
+   * 打开「换智能体」面板。
+   *
+   * 这条对话绑在**远程设备**上时，面板里列的是**那台设备上的**智能体：
+   * 本机的智能体在那台机器上不存在，挑了也跑不起来（这正是用户看到的那个毛病）。
+   */
   const openAgentPanel = () => {
     setScopePanel('agent')
     setAgentQuery('')
-    void api
-      .listAgents()
-      .then(setScopeAgents)
+    const deviceId = active?.device_id ?? null
+    const remote = deviceId && deviceId !== LOCAL_DEVICE_ID && deviceId !== AUTO_DEVICE_ID
+    setScopeRemote(Boolean(remote))
+    if (!remote) {
+      setScopeDeviceAgents([])
+      setScopeDeviceName('')
+      void api
+        .listAgents()
+        .then(setScopeAgents)
+        .catch((e) => setError(describe(e)))
+      return
+    }
+    setScopeAgents([])
+    void Promise.all([api.listDeviceAgents(deviceId), api.listDevices()])
+      .then(([agentData, deviceData]) => {
+        setScopeDeviceAgents(agentData.agents ?? [])
+        setScopeDeviceName(
+          deviceData.devices.find((device) => device.id === deviceId)?.name ?? deviceId,
+        )
+      })
       .catch((e) => setError(describe(e)))
   }
 
@@ -864,12 +936,19 @@ export function ChatPage() {
    * 两件事都在后端会清空会话记忆（内核的会话是绑在智能体 + 工作目录上的），所以：
    * 点中的就是当前值 → 什么都不做，免得白丢一次记忆。
    */
-  const applyScope = async (patch: { workspace_dir?: string; agent_profile_id?: string }) => {
+  const applyScope = async (patch: {
+    workspace_dir?: string
+    agent_profile_id?: string
+    device_agent_profile_id?: string
+  }) => {
     if (!active) return
     const sameAgent = patch.agent_profile_id === undefined || patch.agent_profile_id === active.agent_profile_id
+    const sameRemoteAgent =
+      patch.device_agent_profile_id === undefined ||
+      patch.device_agent_profile_id === (active.device_agent_profile_id ?? '')
     const sameWorkspace =
       patch.workspace_dir === undefined || patch.workspace_dir === (active.workspace_dir ?? '')
-    if (sameAgent && sameWorkspace) {
+    if (sameAgent && sameRemoteAgent && sameWorkspace) {
       setScopePanel(null)
       return
     }
@@ -1198,9 +1277,9 @@ export function ChatPage() {
                       avatarPreset={active.agent_avatar_preset}
                       avatarFile={active.agent_avatar_file}
                       agentId={active.agent_profile_id}
-                      agentName={active.agent_name}
+                      agentName={agentLabel}
                     />
-                    <p style={{ marginTop: 14 }}>与「{active.agent_name}」的对话已就绪</p>
+                    <p style={{ marginTop: 14 }}>与「{agentLabel}」的对话已就绪</p>
                     <p className="dim small" style={{ marginTop: 6 }}>
                       内核：{active.agent_type_id ?? '智能体'} · 工作目录：{active.workspace_dir ?? '默认'}
                     </p>
@@ -1250,7 +1329,7 @@ export function ChatPage() {
                   onNotice={setError}
                   // 输入 @ 时弹智能体选择浮层（@ 召唤）
                   onMentionChange={setMentionQuery}
-                  inputLabel={`发消息给 ${active.agent_name}`}
+                  inputLabel={`发消息给 ${agentLabel}`}
                   // 框底左侧（齿轮旁）：上下文用量条从框上方挪下来，去掉「上下文」字样。
                   leftActions={
                     <ContextMeter
@@ -1298,10 +1377,10 @@ export function ChatPage() {
                           type="button"
                           className="composer-scope-btn"
                           onClick={openAgentPanel}
-                          title={`智能体：${active.agent_name ?? '未知'}（点一下换）`}
+                          title={`智能体：${agentLabel}（点一下换）`}
                         >
                           <AgentIcon size={15} />
-                          <span>{active.agent_name}</span>
+                          <span>{agentLabel}</span>
                         </button>
                       </div>
                       {activeQueue.length > 0 && (
@@ -1465,9 +1544,9 @@ export function ChatPage() {
       {devicePickerOpen && (
         <DeviceChooserModal
           mode="create"
-          onConfirm={(deviceId) => {
+          onConfirm={(deviceId, deviceAgentProfileId) => {
             setDevicePickerOpen(false)
-            void startConversation(deviceId)
+            void startConversation(deviceId, deviceAgentProfileId)
           }}
           onClose={() => setDevicePickerOpen(false)}
         />
@@ -1559,6 +1638,50 @@ export function ChatPage() {
             <p className="field-help">
               换智能体会重置这条对话的记忆：不同内核的会话不通用，换了就从头开始。
             </p>
+            {scopeRemote ? (
+              /* 远端模式：列的是**那台设备上的**智能体（本地智能体在那台机器上不存在）。 */
+              <div className="stack" style={{ gap: 6 }}>
+                <p className="field-help">
+                  这条对话跑在「{scopeDeviceName || '远程设备'}」上，能挑的只有那台设备上的智能体。
+                  换一个同样会重置这条对话在远端的记忆。
+                </p>
+                {scopeDeviceAgents.length === 0 && (
+                  <p className="dim small">
+                    正在加载智能体…（那台设备上一个都没有的话，先在它上面建一个）
+                  </p>
+                )}
+                <div className="agent-pick-list">
+                  {scopeDeviceAgents.map((agent) => {
+                    const current = agent.id === active.device_agent_profile_id
+                    return (
+                      <button
+                        key={agent.id}
+                        type="button"
+                        className={`agent-pick${current ? ' active' : ''}`}
+                        disabled={scopeSaving}
+                        onClick={() => void applyScope({ device_agent_profile_id: agent.id })}
+                      >
+                        <AgentAvatar
+                          avatar=""
+                          avatarPreset={agent.avatar_preset}
+                          avatarFile={agent.avatar_file}
+                          agentId={agent.id}
+                          size={30}
+                        />
+                        <span className="agent-pick-main">
+                          <span className="agent-pick-name">{agent.name}</span>
+                          <span className="card-sub">
+                            {agent.type_id} · {agent.model ?? '默认模型'}
+                          </span>
+                        </span>
+                        {current && <span className="pill ok">当前</span>}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            ) : (
+              <>
             {scopeAgents.length === 0 && (
               <p className="dim small">正在加载智能体…（一个都没有的话，先到「智能体」页创建）</p>
             )}
@@ -1627,6 +1750,8 @@ export function ChatPage() {
                 </>
               )
             })()}
+              </>
+            )}
           </div>
         </Modal>
       )}

@@ -65,6 +65,20 @@ export function DeviceSettingsPanel() {
     }
   }
 
+  /** 改显示名：配对时填的名字之外，这里还能随时改（认机器全靠它）。 */
+  const rename = async (device: Device) => {
+    const input = window.prompt(`给「${device.name}」起个名字`, device.name)
+    const name = input?.trim()
+    if (!name) return
+    setError(null)
+    try {
+      await api.updateDevice(device.id, { name })
+      await load()
+    } catch (e) {
+      setError(describe(e))
+    }
+  }
+
   const revoke = async (device: Device) => {
     if (!window.confirm(`吊销「${device.name}」？它的设备令牌会立刻失效。`)) return
     setError(null)
@@ -193,6 +207,9 @@ export function DeviceSettingsPanel() {
                 </div>
                 {!remotePage && (
                   <div className="device-conn-actions">
+                    <button className="btn ghost sm" onClick={() => void rename(device)}>
+                      改名
+                    </button>
                     <button className="btn ghost sm" onClick={() => void revoke(device)}>
                       移除
                     </button>

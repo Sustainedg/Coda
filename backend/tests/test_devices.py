@@ -22,6 +22,7 @@ import pytest
 import pytest_asyncio
 from sqlmodel import select
 
+from app.api import devices as api_devices
 from app.db import SessionLocal
 from app.devices import service as device_service
 from app.devices.tables import Device, DeviceAuditEvent, DevicePairingCode
@@ -35,6 +36,9 @@ from helpers import cli_options, make_profile
 @pytest_asyncio.fixture
 async def client():
     await reset_database()
+    # 配对接口有「按 IP 每分钟 10 次」的限流（防 6 位码被暴力猜）：测试里全是
+    # 同一个来源 IP，攒够次数就会被 429 拒掉。清掉计数，各测各的。
+    api_devices._pair_attempts.clear()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
         yield c
 

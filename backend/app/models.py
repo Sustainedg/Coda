@@ -96,6 +96,9 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         "device_id": "VARCHAR(64)",
         # 「远端那条对话的 id」是后加的：老行留空 = 没在远端跑过。
         "device_session_id": "VARCHAR(64)",
+        # 「这条对话在**远端**用哪个智能体」：远端智能体的 id 属于**对面**的库，
+        # 本地不存在，所以单独存一列（老行为留空 = 按内核类型让对端自己挑）。
+        "device_agent_profile_id": "VARCHAR(64)",
     },
     # 会话令牌版本：改口令 / 管理员重置口令时 +1，让旧令牌立即失效（无状态 JWT 的吊销机制）。
     # 头像文件名是后加的：老行留空，界面回退到「显示名首字母」的渐变圆。
@@ -592,6 +595,9 @@ class Conversation(SQLModel, table=True):
     #: 远端设备上那条对话的 id：远程执行时用它续接远端的历史与内核会话。
     #: 本机对话不用这一列（内核会话 id 记在 ``session_id``）。
     device_session_id: str | None = Field(default=None, sa_column=Column(String(64)))
+    #: 这条对话在**远端**用哪个智能体（远端智能体的 id，属于对面的库，本地没有这行）。
+    #: 为空 = 老行为：按内核类型让对端自己挑一个。
+    device_agent_profile_id: str | None = Field(default=None, sa_column=Column(String(64)))
 
 
 class Message(SQLModel, table=True):

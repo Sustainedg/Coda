@@ -51,3 +51,7 @@ npm-debug.log*
 /.git-tmp/
 # 调试脚本、发布脚本与本机证据（含本地凭据），绝不进仓库
 /.coco-scratch/
+
+# 交互原型沙盘（device-hub / device-entry-design 等）：本地演示用的独立服务，
+# 不参与主工程构建与发布，留在本机即可
+/demo/

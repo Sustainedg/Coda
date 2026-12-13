@@ -5,13 +5,19 @@
 允许依赖的层里（与 ``models`` / ``db`` / ``settings`` 同层）。
 
 用户管理接口（登录 / 注册 / 用户 CRUD）仍在 ``app/api/auth.py``，那才是 ``api`` 层；
-这里只提供「取当前用户」「要求管理员」「检查归属」三个依赖项与虚拟管理员。
+这里只提供「取当前用户」「要求管理员」「检查归属」「拒绝设备令牌发新凭据」四个
+依赖项与虚拟管理员。
 
-令牌有两类（都走 Authorization Bearer 头，按前缀区分）：
+令牌有三类（都走 Authorization Bearer 头，按前缀区分）：
 
 * 会话 JWT（登录 / 注册时签发，7 天过期，界面用）——吊销走 ``token_version`` 比对；
 * 个人访问令牌 PAT（``pat_`` 前缀，长效不过期，MCP 服务器等程序化调用用，
-  在「设置 → 账号」生成与吊销）——吊销就是清空 ``pat_hash``，按哈希查不到即 401。
+  在「设置 → 账号」生成与吊销）——吊销就是清空 ``pat_hash``，按哈希查不到即 401；
+* 设备令牌（``dev_`` 前缀，配对时签发，**远程桌面直接加载远端 UI** 时当登录态用）——
+  按哈希查 ``devices`` 表，命中即返回配对时那个归属用户；吊销 / 归属用户被禁用即 401。
+
+设备令牌能当登录态用，但**不能**再造设备令牌 / 配对码 / PAT（见
+:func:`require_user_token`）：令牌被盗时不给横向续命的口子。
 """
 from __future__ import annotations
 
@@ -24,6 +30,7 @@ from sqlmodel import select
 
 from .auth import PAT_PREFIX, TokenError, parse_token, pat_hash
 from .db import SessionLocal
+from .devices import service as device_service
 from .models import User
 from .settings import get_settings
 
@@ -85,6 +92,15 @@ async def current_user(
         )
     ):
         return await _load_desktop_owner(request)
+    if token.startswith(device_service.DEVICE_TOKEN_PREFIX):
+        # 远程桌面把配对换来的设备令牌注入远端页面，远端 UI 的每个请求都带它。
+        resolved = await device_service.authenticate_device_token(token)
+        if resolved is None:
+            raise HTTPException(status_code=401, detail="设备连接已失效，请重新配对")
+        _device, device_user = resolved
+        request.state.token_kind = "device"
+        return device_user
+    request.state.token_kind = "user"
     async with SessionLocal() as session:
         if token.startswith(PAT_PREFIX):
             # 长效个人访问令牌：库里按哈希找用户（256 位随机熵，哈希即唯一键），
@@ -137,6 +153,25 @@ async def require_admin(user: Annotated[User, Depends(current_user)]) -> User:
     return user
 
 
+def require_user_token(authorization: Annotated[str | None, Header()] = None) -> None:
+    """拒绝「设备令牌」做会发新凭据的操作（配对码 / 登记远程设备 / PAT / 改口令 / 用户管理）。
+
+    设备令牌本身就是一把长效凭据：如果它能再造出新的配对码或 PAT，令牌一旦泄露
+    就能横向续命、把临时盗用变成长期控制。普通业务接口不受影响 —— 远程 UI 要能正常用。
+
+    这里直接看请求头前缀，而不是 ``request.state.token_kind``：FastAPI 的
+    路由级 ``dependencies`` 会先于 ``current_user`` 求值，依赖它设置的状态会踩空。
+    """
+    # 鉴权关闭时本来所有请求都按管理员处理，没有「设备令牌」这层身份可谈。
+    if not get_settings().auth_enabled:
+        return
+    if authorization and authorization.startswith(f"Bearer {device_service.DEVICE_TOKEN_PREFIX}"):
+        raise HTTPException(
+            status_code=403,
+            detail="设备连接令牌不能执行这个操作，请在远端用自己的账号登录后再试",
+        )
+
+
 def owner_id_for(user: User) -> str | None:
     """写入资产时该记的 ``owner_id``：鉴权关闭时记空（老库语义），不要写虚拟管理员 id。
 
@@ -171,6 +206,7 @@ def require_owned_strict(row: Any, user: User) -> None:
 __all__ = [
     "current_user",
     "require_admin",
+    "require_user_token",
     "require_owned",
     "require_owned_strict",
     "owner_id_for",

@@ -37,6 +37,7 @@ from ..auth_deps import (
     require_admin,
     require_owned,
     require_owned_strict,
+    require_user_token,
 )
 from ..db import SessionLocal
 from ..models import User
@@ -230,7 +231,7 @@ async def me(user: Annotated[User, Depends(current_user)]) -> UserRead:
     return _to_read(user)
 
 
-@router.put("/me/password")
+@router.put("/me/password", dependencies=[Depends(require_user_token)])
 async def change_password(
     payload: ChangePasswordRequest, user: Annotated[User, Depends(current_user)]
 ) -> dict:
@@ -288,7 +289,7 @@ async def update_me(
 # --- 个人访问令牌（PAT）------------------------------------------------------
 
 
-@router.post("/me/pat")
+@router.post("/me/pat", dependencies=[Depends(require_user_token)])
 async def issue_my_pat(user: Annotated[User, Depends(current_user)]) -> dict:
     """生成（或重新生成）自己的个人访问令牌。
 
@@ -335,7 +336,7 @@ async def my_pat_status(user: Annotated[User, Depends(current_user)]) -> dict:
         }
 
 
-@router.delete("/me/pat")
+@router.delete("/me/pat", dependencies=[Depends(require_user_token)])
 async def revoke_my_pat(user: Annotated[User, Depends(current_user)]) -> dict:
     """吊销自己的个人访问令牌（清空哈希即失效，正在用它的 MCP 服务器会开始收到 401）。"""
     if user.id == _SYSTEM_USER.id:
@@ -440,7 +441,7 @@ async def list_users(admin: Annotated[User, Depends(require_admin)]) -> dict:
     return {"items": [_to_read(row).model_dump() for row in rows]}
 
 
-@router.post("/users", status_code=201)
+@router.post("/users", status_code=201, dependencies=[Depends(require_user_token)])
 async def admin_create_user(
     payload: RegisterRequest, admin: Annotated[User, Depends(require_admin)]
 ) -> UserRead:
@@ -471,7 +472,7 @@ async def admin_create_user(
     return _to_read(user)
 
 
-@router.patch("/users/{user_id}")
+@router.patch("/users/{user_id}", dependencies=[Depends(require_user_token)])
 async def admin_update_user(
     user_id: str,
     payload: UpdateUserRequest,
@@ -514,7 +515,7 @@ async def admin_update_user(
     return _to_read(row)
 
 
-@router.post("/users/{user_id}/reset-password")
+@router.post("/users/{user_id}/reset-password", dependencies=[Depends(require_user_token)])
 async def admin_reset_password(
     user_id: str,
     payload: ChangePasswordRequest,

@@ -33,9 +33,20 @@ import {
 } from './paths';
 import {
   createLocalSessionToken,
+  isTrustedAppSender,
   isTrustedLocalSender,
   registerSessionIpc,
 } from './session';
+import {
+  activateProfile,
+  connectionState,
+  deactivateProfile,
+  originOf,
+  registerConnectionIpc,
+  restoreActiveProfile,
+  tokenForOrigin,
+  type ConnectionProfile,
+} from './connections';
 import { bundledNodeBinDir, bundledNodeVersion } from './runtimeEnv';
 import {
   checkForUpdatesManually,
@@ -194,6 +205,13 @@ body.coda-desktop .main { padding-top: ${TITLEBAR_HEIGHT}px; }
   -webkit-app-region: drag; z-index: 20; background: transparent;
   display: flex; align-items: stretch; justify-content: flex-end;
 }
+/* 「设备」入口：打开连接管理器（远程模式下也能从这里切回本机） */
+.coda-device-btn {
+  -webkit-app-region: no-drag; height: 100%; padding: 0 12px; margin-right: 2px;
+  border: 0; background: transparent; color: var(--text-dim, #9aa0b0);
+  font: inherit; font-size: 12px; cursor: pointer; letter-spacing: 0.02em;
+}
+.coda-device-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--text, #e8eaf0); }
 /* Windows 自绘窗口按钮：颜色跟随页面主题变量，不再有系统浅色条 */
 .coda-win-controls { display: flex; height: 100%; -webkit-app-region: no-drag; }
 /* 可交互元素显式 no-drag（防御性声明）：品牌标 / 折叠按钮在 36px 拖拽带之下正常碰不到
@@ -237,6 +255,14 @@ function desktopChromeScript(): string {
   const bar = document.createElement('div');
   bar.id = 'coda-titlebar';
   bar.setAttribute('aria-hidden', 'true');
+  // 「设备」按钮：本机 / 远程两种模式下都能打开连接管理器（远程时也用来切回本机）。
+  const deviceButton = document.createElement('button');
+  deviceButton.type = 'button';
+  deviceButton.className = 'coda-device-btn';
+  deviceButton.textContent = '设备';
+  deviceButton.title = '连接远程设备 / 切回本机';
+  deviceButton.addEventListener('click', () => window.codaDesktop?.connection?.openManager?.());
+  bar.appendChild(deviceButton);
   ${controls ? `
   const icons = {
     minimize: '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1 5h8" stroke="currentColor" stroke-width="1"/></svg>',
@@ -420,6 +446,10 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let backend: BackendHandle | null = null;
 let backendPort: number | null = null;
+/** 连接管理器窗口（本机 `/connect` 页面；远程模式下主窗口是远端 UI，管理入口不能占它）。 */
+let connectWindow: BrowserWindow | null = null;
+/** 当前激活的远程连接；null = 本机模式。 */
+let activeProfile: ConnectionProfile | null = null;
 /** 启动失败时显示错误，不再自动重启循环（避免用户面对无限弹窗）。 */
 let startupError: string | null = null;
 /** execv 自更新看门狗（退出时清掉，防止句柄挂住进程）。 */
@@ -608,10 +638,19 @@ async function main(): Promise<void> {
   await app.whenReady();
   registerWindowControls();
   // 本机免登录：令牌每次启动重新生成；preload 用同步 IPC 取它并写进 localStorage。
+  // 远程模式下，远端 origin 取的是配对换来的设备令牌（按 origin 严格比对）。
   const localSessionToken = createLocalSessionToken();
-  registerSessionIpc(() => backendPort);
+  registerSessionIpc(() => backendPort, (origin) => tokenForOrigin(origin));
   // 「设置 → 桌面 → 数据目录」的 IPC：读取 / 打开 / 迁移并重启。
   registerDataDirIpc();
+  registerConnectionIpc({
+    isLocalSender: (event) => isTrustedLocalSender(event, backendPort),
+    isAppSender: (event) =>
+      isTrustedAppSender(event, backendPort, activeProfile ? originOf(activeProfile.endpoint) : null),
+    openManager: openConnectionManager,
+    onConnect: connectToProfile,
+    onSwitchLocal: switchToLocal,
+  });
   // 「设置 → 关于」的更新入口：与托盘菜单共用 electron-updater（下载完整安装包）
   registerUpdateIpc();
 
@@ -723,15 +762,24 @@ async function main(): Promise<void> {
     }
     // ⑤ 托盘（关窗=隐藏到托盘的前提；图标缺失时降级跳过）
     createTray();
-    // ⑥ 加载主界面
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      await mainWindow.loadURL(`http://127.0.0.1:${backendPort}/`);
+    // ⑥ 加载主界面：上次是远程且可达就继续远程，否则本机（R5：断网时不卡在错误页）
+    const restored = await restoreActiveProfile();
+    if (restored) {
+      activeProfile = restored;
+      await loadRemoteApp(restored);
+    } else {
+      await switchToLocal();
     }
-    // ⑦ execv 看门狗：界面里点「安装更新」后，后端同 PID 换血，这里负责刷新页面
+    // ⑦ execv 看门狗：界面里点「安装更新」后，后端同 PID 换血，这里负责刷新页面。
+    // 远程模式下**不**刷新窗口：远端 UI 与本地后端自更新无关，刷新会把用户踢回远端首页。
     restartWatcher = watchBackendRestart(backendPort, version, () => {
+      if (activeProfile) {
+        process.stdout.write('[desktop] 后端已自更新（远程模式，不刷新窗口）\n');
+        return;
+      }
       process.stdout.write(`[desktop] 后端已自更新 → 刷新窗口\n`);
       if (mainWindow && !mainWindow.isDestroyed()) {
-        void mainWindow.loadURL(`http://127.0.0.1:${backendPort}/`);
+        void mainWindow.loadURL(localAppUrl());
       }
     });
     // ⑧ 壳自身更新（electron-updater）：启动 20 秒后自动检查一次，之后每 6 小时一次
@@ -751,6 +799,135 @@ async function main(): Promise<void> {
     backend = null;
     showFatal(`启动失败：${startupError}`);
   }
+}
+
+/** 本机后端的根地址（端口为空时返回 127.0.0.1:8010 仅为兜底）。 */
+function localAppUrl(): string {
+  return `http://127.0.0.1:${backendPort ?? 8010}/`;
+}
+
+/** 当前允许在壳内导航的 origin：本机后端 + 当前激活的远程设备。 */
+function isAllowedNavigation(url: string): boolean {
+  if (!backendPort) return false;
+  try {
+    const parsed = new URL(url);
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
+      parsed.port === String(backendPort)
+    ) {
+      return true;
+    }
+    const remote = activeProfile ? originOf(activeProfile.endpoint) : null;
+    return Boolean(remote && parsed.origin === remote);
+  } catch {
+    return false;
+  }
+}
+
+/** 把连接状态推给主窗口与连接管理器（AuthGate 据此显示「连接已失效」）。 */
+function broadcastConnectionState(): void {
+  const full = connectionState();
+  // 远程主窗口只拿「当前是哪台」，本机保存的其它配置不外泄（与 IPC state 同口径）。
+  const remoteSafe = { ...full, profiles: [] };
+  const targets: Array<[BrowserWindow | null, typeof full]> = [
+    [mainWindow, activeProfile ? remoteSafe : full],
+    [connectWindow, full],
+  ];
+  for (const [win, state] of targets) {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('desktop-connection-state', state);
+    }
+  }
+}
+
+/** 主窗口加载本机 UI。 */
+async function loadLocalApp(): Promise<void> {
+  activeProfile = null;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    await mainWindow.loadURL(localAppUrl());
+  }
+  rebuildTrayMenu();
+  broadcastConnectionState();
+}
+
+/** 主窗口加载远端 UI；失败就显式提示并切回本机（不把用户留在错误页）。 */
+async function loadRemoteApp(profile: ConnectionProfile): Promise<void> {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  activeProfile = profile;
+  try {
+    await mainWindow.loadURL(`${profile.endpoint}/`);
+  } catch (err) {
+    process.stdout.write(`[desktop] 加载远程设备失败：${(err as Error).message}\n`);
+    deactivateProfile();
+    activeProfile = null;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      await mainWindow.loadURL(localAppUrl());
+    }
+    await dialog.showMessageBox({
+      type: 'warning',
+      title: '连接远程设备失败',
+      message: `连不上「${profile.name}」，已切回本机。`,
+      detail: (err as Error).message,
+    });
+  }
+  rebuildTrayMenu();
+  broadcastConnectionState();
+}
+
+/** 切到某条远程配置：先探活，再加载远端 UI（失败时留在本机）。 */
+async function connectToProfile(id: string): Promise<{ ok: boolean; error?: string }> {
+  const result = await activateProfile(id);
+  if (!result.ok) return result;
+  const profile = connectionState().profile;
+  if (!profile) return { ok: false, error: '找不到这条连接配置' };
+  if (connectWindow && !connectWindow.isDestroyed()) connectWindow.close();
+  await loadRemoteApp(profile);
+  return { ok: true };
+}
+
+/** 切回本机。 */
+async function switchToLocal(): Promise<{ ok: boolean; error?: string }> {
+  deactivateProfile();
+  if (connectWindow && !connectWindow.isDestroyed()) connectWindow.close();
+  await loadLocalApp();
+  return { ok: true };
+}
+
+/**
+ * 打开「连接远程设备」管理器。
+ *
+ * 独立窗口而不是复用主窗口：远程模式下主窗口正在显示远端 UI，把它导航到本机的
+ * `/connect` 会把远端页面整个踢掉。连接管理器始终由**本机后端**提供。
+ */
+function openConnectionManager(): void {
+  if (!backendPort) return;
+  if (connectWindow && !connectWindow.isDestroyed()) {
+    connectWindow.show();
+    connectWindow.focus();
+    return;
+  }
+  connectWindow = new BrowserWindow({
+    width: 820,
+    height: 780,
+    minWidth: 640,
+    minHeight: 520,
+    title: '连接远程设备',
+    show: false,
+    autoHideMenuBar: true,
+    backgroundColor: windowBackgroundColor(),
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      preload: path.join(__dirname, '..', 'dist-preload', 'index.js'),
+    },
+  });
+  connectWindow.once('ready-to-show', () => connectWindow?.show());
+  connectWindow.on('closed', () => {
+    connectWindow = null;
+  });
+  void connectWindow.loadURL(`${localAppUrl()}connect`);
 }
 
 /** 选端口：8010 被占（很可能是残留进程）则随机；两者都失败则报错。 */
@@ -991,6 +1168,34 @@ function quitApp(): void {
   app.quit();
 }
 
+/** 托盘菜单：当前模式 + 连接远程设备 / 切回本机。每次右键重建（Windows 路径）。 */
+function buildTrayMenu(): Menu {
+  const mode = activeProfile ? `远程：${activeProfile.name}` : '本机';
+  return Menu.buildFromTemplate([
+    { label: `Coda ${app.getVersion()}（${mode}）`, enabled: false },
+    { label: '打开主界面', click: () => showMainWindow() },
+    { type: 'separator' },
+    { label: '连接远程设备…', click: () => openConnectionManager() },
+    {
+      label: '切回本机',
+      enabled: Boolean(activeProfile),
+      click: () => void switchToLocal(),
+    },
+    { type: 'separator' },
+    { label: '检查桌面端更新…', click: () => void checkForUpdatesManually() },
+    { type: 'separator' },
+    { label: '退出', click: () => quitApp() },
+  ]);
+}
+
+/** 模式变化后刷新托盘（macOS / Linux 的常驻菜单；Windows 右键时重建）。 */
+function rebuildTrayMenu(): void {
+  if (!tray) return;
+  const mode = activeProfile ? activeProfile.name : '本机';
+  tray.setToolTip(`Coda 正在运行 · ${mode}（桌面端 ${app.getVersion()}）`);
+  if (process.platform !== 'win32') tray.setContextMenu(buildTrayMenu());
+}
+
 function createTray(): void {
   // 与网页同源的品牌图：macOS 模板图 / Windows 全彩 / Linux 品牌色剪影（见 trayIconPath）
   const iconPath = trayIconPath();
@@ -1002,14 +1207,6 @@ function createTray(): void {
   const trayIcon = new Tray(iconPath);
   tray = trayIcon;
   trayIcon.setToolTip(`Coda 正在运行（桌面端 ${app.getVersion()}）`);
-  const menu = Menu.buildFromTemplate([
-    { label: `Coda ${app.getVersion()}`, enabled: false },
-    { label: '打开主界面', click: () => showMainWindow() },
-    { type: 'separator' },
-    { label: '检查桌面端更新…', click: () => void checkForUpdatesManually() },
-    { type: 'separator' },
-    { label: '退出', click: () => quitApp() },
-  ]);
 
   if (process.platform === 'win32') {
     // Windows：左键单击 = 唤回/聚焦主窗口（最小化还原、隐藏显示、聚焦置前），绝不退出；
@@ -1027,11 +1224,11 @@ function createTray(): void {
       const now = Date.now();
       if (now - menuShownAt < 250) return;
       menuShownAt = now;
-      trayIcon.popUpContextMenu(menu);
+      trayIcon.popUpContextMenu(buildTrayMenu());
     });
     trayIcon.on('click', () => showMainWindow());
   } else {
-    trayIcon.setContextMenu(menu);
+    trayIcon.setContextMenu(buildTrayMenu());
     trayIcon.on('click', () => showMainWindow());
   }
 }
@@ -1070,11 +1267,17 @@ app.on('web-contents-created', (_e, contents) => {
   });
 });
 
-// 外部链接交给系统浏览器（不在壳内导航走）
+// 导航守卫：壳内只允许本机后端与当前激活的远程 origin，其余一律交给系统浏览器。
+// 远程 UI 由远端服务器提供自己的前端；壳不代理、不改路径，但也不让任意页面把窗口带走。
 app.on('web-contents-created', (_e, contents) => {
   contents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http://127.0.0.1')) return { action: 'allow' };
+    if (isAllowedNavigation(url)) return { action: 'allow' };
     void shell.openExternal(url);
     return { action: 'deny' };
+  });
+  contents.on('will-navigate', (event, url) => {
+    if (isAllowedNavigation(url)) return;
+    event.preventDefault();
+    void shell.openExternal(url);
   });
 });

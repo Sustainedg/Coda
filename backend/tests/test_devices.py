@@ -135,8 +135,10 @@ async def test_pairing_code_expires(client: httpx.AsyncClient):
     assert "过期" in response.json()["detail"]
 
 
-async def test_device_token_cannot_open_user_endpoints(member_client: httpx.AsyncClient):
-    """设备令牌只用来发起执行，不能当用户令牌用（横向续命的口子要堵住）。"""
+async def test_device_token_logs_in_but_cannot_mint_credentials(
+    member_client: httpx.AsyncClient,
+):
+    """设备令牌可以当远程桌面的登录态，但不能再造配对码 / PAT（横向续命的口子要堵住）。"""
     await _register(member_client, "alice")
     login = await member_client.post(
         "/api/auth/login", json={"username": "alice", "password": "pass-123456"}
@@ -147,10 +149,72 @@ async def test_device_token_cannot_open_user_endpoints(member_client: httpx.Asyn
     )
     code = created.json()["code"]
     token = (await member_client.post("/api/devices/pair", json={"code": code})).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 远端 UI 首屏会问「我是谁」：设备令牌必须能正常登录成配对时那个用户。
+    me = await member_client.get("/api/auth/me", headers=headers)
+    assert me.status_code == 200, me.text
+    assert me.json()["username"] == "alice"
+
+    # 但配对码 / PAT 这类「发新凭据」的操作一律拒绝。
+    response = await member_client.post("/api/devices/pairing-codes", headers=headers)
+    assert response.status_code == 403, response.text
+    response = await member_client.post("/api/auth/me/pat", headers=headers)
+    assert response.status_code == 403, response.text
     response = await member_client.post(
-        "/api/devices/pairing-codes", headers={"Authorization": f"Bearer {token}"}
+        "/api/devices/remote",
+        headers=headers,
+        json={"endpoint": "http://127.0.0.1:9", "code": "123456"},
     )
-    assert response.status_code == 401, response.text
+    assert response.status_code == 403, response.text
+
+
+async def test_revoked_device_token_stops_logging_in(member_client: httpx.AsyncClient):
+    """远端吊销设备后，桌面拿着旧令牌再请求必须 401 —— 界面据此提示「连接已失效」。"""
+    await _register(member_client, "alice")
+    login = await member_client.post(
+        "/api/auth/login", json={"username": "alice", "password": "pass-123456"}
+    )
+    user_token = login.json()["access_token"]
+    headers = {"Authorization": f"Bearer {user_token}"}
+    created = await member_client.post("/api/devices/pairing-codes", headers=headers)
+    code = created.json()["code"]
+    paired = (await member_client.post("/api/devices/pair", json={"code": code})).json()
+    device_id = paired["device"]["id"]
+    token = paired["token"]
+
+    revoked = await member_client.delete(f"/api/devices/{device_id}", headers=headers)
+    assert revoked.status_code == 200, revoked.text
+    me = await member_client.get(
+        "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert me.status_code == 401, me.text
+    assert "失效" in me.json()["detail"]
+
+
+async def test_ownerless_device_token_is_rejected_when_auth_is_on(
+    member_client: httpx.AsyncClient,
+):
+    """鉴权关闭时配对出来的旧授权（owner_id 为空）不能在打开鉴权后当成管理员。"""
+    await _register(member_client, "alice")
+    async with SessionLocal() as session:
+        token, _digest = device_service.issue_device_token()
+        await device_service.register_client_grant(session, None, name="旧客户端", token=token)
+    me = await member_client.get(
+        "/api/auth/me", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert me.status_code == 401, me.text
+
+
+async def test_device_info_tells_desktop_whether_auth_is_on(member_client: httpx.AsyncClient):
+    """桌面在配对前先探 /info：要知道对面是不是 Coda、开没开鉴权。"""
+    response = await member_client.get("/api/devices/info")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["app"] == "coda"
+    assert payload["pairing_supported"] is True
+    assert payload["remote_ui_supported"] is True
+    assert payload["auth_enabled"] is True
 
 
 # --- 强绑定 -----------------------------------------------------------------

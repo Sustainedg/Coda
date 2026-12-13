@@ -6,7 +6,11 @@
  * 「设置 → 关于」不再走后端的 `coda.tar.gz` 一键更新（那是 Docker / 网页部署的通道），
  * 而是与托盘「检查桌面端更新…」共用同一个 electron-updater 状态机。
  */
-import type { DesktopDataDirBridge, DesktopUpdateBridge } from './types'
+import type {
+  DesktopConnectionBridge,
+  DesktopDataDirBridge,
+  DesktopUpdateBridge,
+} from './types'
 
 declare global {
   interface Window {
@@ -14,6 +18,7 @@ declare global {
       isDesktop?: boolean
       updates?: DesktopUpdateBridge
       dataDir?: DesktopDataDirBridge
+      connection?: DesktopConnectionBridge
       window?: {
         run?: (action: string) => void
         onMaximized?: (callback: (maximized: boolean) => void) => void
@@ -30,4 +35,9 @@ export function desktopUpdates(): DesktopUpdateBridge | undefined {
 /** 桌面壳数据目录桥；浏览器 / 移动端返回 undefined。 */
 export function desktopDataDir(): DesktopDataDirBridge | undefined {
   return window.codaDesktop?.dataDir
+}
+
+/** 桌面壳「连接远程设备」桥；浏览器 / 移动端返回 undefined。 */
+export function desktopConnections(): DesktopConnectionBridge | undefined {
+  return window.codaDesktop?.connection
 }

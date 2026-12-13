@@ -52,6 +52,10 @@ LOCAL_DEVICE_NAME = "本机"
 #: 远程设备多久没心跳就算离线（秒）。设备端按这个节奏续命。
 OFFLINE_AFTER = timedelta(seconds=90)
 
+#: 设备令牌当登录态用时，``last_seen_at`` 的最小写库间隔。
+#: 远程 UI 每个请求都带令牌，不能每次都写库（SQLite 只有一个写者）。
+TOKEN_TOUCH_INTERVAL = timedelta(minutes=5)
+
 #: 配对码有效期（秒）与长度：短 TTL、单次使用。
 PAIRING_CODE_TTL = timedelta(minutes=5)
 PAIRING_CODE_LENGTH = 6
@@ -561,6 +565,34 @@ async def owner_of_device(device: Device) -> User | None:
         return None
     async with SessionLocal() as session:
         return await session.get(User, device.owner_id)
+
+
+async def authenticate_device_token(token: str) -> tuple[Device, User] | None:
+    """把设备令牌换成「哪个来客、归谁」；无效 / 已吊销 / 归属用户被禁用返回 ``None``。
+
+    远程桌面的主路径会把这个 ``dev_`` 令牌注入远端页面的 localStorage，让远端 UI
+    直接以配对时那个账号的身份打开（见 ``docs/计划任务/desktop-remote-device.md``）。
+    因此这里把 ``last_seen_at`` 的续命做成**节流**更新：每个请求都写库会撑爆 SQLite。
+
+    ``owner_id`` 为空只可能来自「鉴权关闭时配对」：鉴权一旦打开，这种旧授权不能再
+    自动当成系统管理员（那会把临时开放期变成永久提权），一律按失效处理、要求重新配对。
+    """
+    async with SessionLocal() as session:
+        device = await find_by_token(session, token)
+        if device is None:
+            return None
+        # 远程 UI 只认「被授权的客户端」这一侧；已吊销立刻失效。
+        if device.kind != "client" or device.revoked_at is not None:
+            return None
+        if not device.owner_id:
+            return None
+        user = await session.get(User, device.owner_id)
+        if user is None or not user.is_active:
+            return None
+        seen = _as_utc(device.last_seen_at)
+        if seen is None or _now() - seen > TOKEN_TOUCH_INTERVAL:
+            await touch_device(session, device)
+        return device, user
 
 
 # --- 探活 -------------------------------------------------------------------

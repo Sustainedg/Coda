@@ -38,6 +38,11 @@ function isLocalAppUrl(url: string, port: number | null): boolean {
   }
 }
 
+/** 取发起 IPC 的页面 URL（不同 Electron 版本里 senderFrame 可能为空）。 */
+function senderUrl(event: IpcMainEvent | IpcMainInvokeEvent): string {
+  return event.senderFrame?.url ?? event.sender.getURL();
+}
+
 /** 判断 IPC 是否来自本机后端页面；远程页面 / splash / 其他回环端口一律拒绝。 */
 export function isTrustedLocalSender(
   event: IpcMainEvent | IpcMainInvokeEvent,
@@ -45,17 +50,59 @@ export function isTrustedLocalSender(
 ): boolean {
   // 只按 origin + 端口判断：Electron 不同版本里 senderFrame 与 mainFrame 的对象身份
   // 不保证可比较，硬比会误伤正常页面。
-  return isLocalAppUrl(event.senderFrame?.url ?? event.sender.getURL(), port);
+  return isLocalAppUrl(senderUrl(event), port);
+}
+
+/** 判断 IPC 是否来自当前**激活的远程页面**（导航守卫 / 连接管理入口用）。 */
+export function isTrustedRemoteSender(
+  event: IpcMainEvent | IpcMainInvokeEvent,
+  remoteOrigin: string | null,
+): boolean {
+  if (!remoteOrigin) return false;
+  try {
+    return new URL(senderUrl(event)).origin === remoteOrigin;
+  } catch {
+    return false;
+  }
+}
+
+/** 判断 IPC 是否来自本机页面或当前远程页面。 */
+export function isTrustedAppSender(
+  event: IpcMainEvent | IpcMainInvokeEvent,
+  port: number | null,
+  remoteOrigin: string | null,
+): boolean {
+  return isTrustedLocalSender(event, port) || isTrustedRemoteSender(event, remoteOrigin);
 }
 
 /**
- * 注册本机令牌 IPC。
+ * 注册会话令牌 IPC。
+ *
+ * 两种页面各拿各的令牌：
+ * - 本机页面 → 本次启动的一次性会话令牌；
+ * - 当前激活的远程页面 → 配对换来的设备令牌（其它 origin 一律 null）。
  *
  * 用 `sendSync` 而不是异步：preload 需要在页面脚本执行前把令牌写进 localStorage，
  * AuthGate 首屏才会直接拿到登录态，不会闪一下登录页。
  */
-export function registerSessionIpc(currentPort: () => number | null): void {
+export function registerSessionIpc(
+  currentPort: () => number | null,
+  remoteTokenForOrigin?: (origin: string) => string | null,
+): void {
   ipcMain.on('desktop-session:token', (event) => {
-    event.returnValue = isTrustedLocalSender(event, currentPort()) ? localSessionToken : null;
+    const url = senderUrl(event);
+    if (isLocalAppUrl(url, currentPort())) {
+      event.returnValue = localSessionToken;
+      return;
+    }
+    if (remoteTokenForOrigin) {
+      try {
+        event.returnValue = remoteTokenForOrigin(new URL(url).origin);
+        return;
+      } catch {
+        // 畸形 URL：当不可信页面处理。
+      }
+    }
+    event.returnValue = null;
   });
 }

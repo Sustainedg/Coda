@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom'
 import { AccountPanel } from '../components/AccountPanel'
 import { BackupPanel } from '../components/BackupPanel'
 import { DesktopSettingsPanel } from '../components/DesktopSettingsPanel'
+import { DeviceSettingsPanel } from '../components/DeviceSettingsPanel'
 import { UserAdminPanel } from '../components/UserAdminPanel'
 import { CredentialVault } from '../components/CredentialVault'
 import { ExternalApiPanel } from '../components/ExternalApiPanel'
@@ -33,6 +34,8 @@ const ALL_TABS = [
   { id: 'system', label: '系统' },
   // 桌面本机专属：数据目录（C 盘满了可以换到其他磁盘）。
   { id: 'desktop', label: '桌面' },
+  // 设备：本机被配对 + 桌面壳连接远程设备（两条链路互补，收在同一页）。
+  { id: 'devices', label: '设备' },
   { id: 'account', label: '账号' },
   { id: 'users', label: '用户' },
   { id: 'chat', label: '对话' },
@@ -224,6 +227,8 @@ export function SettingsPage() {
         )}
 
         {tab === 'desktop' && <DesktopSettingsPanel />}
+
+        {tab === 'devices' && <DeviceSettingsPanel />}
 
         {tab === 'account' && <AccountPanel />}
 

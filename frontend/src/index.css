@@ -3644,3 +3644,39 @@ code, pre, .mono { font-family: var(--mono); }
 .device-pair-form input:focus { outline: none; border-color: var(--brand); }
 .device-pair-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .device-pair-tip { font-size: 11px; margin: 0; }
+
+/* ---- 设置 → 设备 / 连接远程设备 -------------------------------------- */
+.device-pairing-code {
+  margin-top: 10px;
+  padding: 12px; border-radius: 12px;
+  border: 1px dashed var(--border-strong); background: var(--bg-input);
+}
+.device-pairing-value {
+  font-size: 26px; font-weight: 700; letter-spacing: 0.28em;
+  padding: 6px 12px; border-radius: 10px;
+  background: var(--bg-elevated); border: 1px solid var(--border); color: var(--brand);
+}
+.device-conn-list { display: flex; flex-direction: column; gap: 8px; }
+.device-conn-item {
+  display: flex; align-items: center; gap: 12px;
+  padding: 10px 12px; border-radius: 12px;
+  border: 1px solid var(--border); background: var(--bg-input);
+}
+.device-conn-item.active { border-color: var(--brand); background: var(--brand-soft); }
+.device-conn-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.device-conn-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.device-conn-name b { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-conn-name .status-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--text-dim); }
+.device-conn-name .status-dot.online { background: var(--ok); }
+.device-conn-name .status-dot.offline { background: var(--warn); }
+.device-conn-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+
+/* 独立的连接管理器窗口（/connect）：不进主壳，给足留白。 */
+.connect-page {
+  max-width: 860px; margin: 0 auto; padding: 28px 24px 40px;
+  display: flex; flex-direction: column; gap: 16px;
+}
+.connect-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.connect-brand { display: flex; align-items: center; gap: 14px; }
+.connect-brand h1 { margin: 0; font-size: 19px; }
+.connect-brand p { margin: 4px 0 0; }

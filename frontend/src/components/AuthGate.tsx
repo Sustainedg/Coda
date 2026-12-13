@@ -9,6 +9,7 @@ import {
 } from 'react'
 import { api, ApiError } from '../lib/api'
 import { clearSession, getAccessToken, getStoredUser, UNAUTHORIZED_EVENT } from '../lib/auth'
+import { desktopConnections } from '../lib/desktop'
 import type { AuthConfig, AuthSession, AuthUser } from '../lib/types'
 import { LoginScreen } from './LoginScreen'
 
@@ -132,6 +133,34 @@ export function AuthGate({ children, mobile }: { children: ReactNode; mobile?: b
     return (
       <div className={`auth-screen${mobile ? ' auth-mobile' : ''}`}>
         <div className="auth-loading">正在连接 Coda…</div>
+      </div>
+    )
+  }
+
+  // 远程模式（桌面壳加载远端 UI）：401 / 连不上都不该出现登录页 —— 用户没有远端
+  // 账号密码，只能重新配对或切回本机。这是方案里「设备连接已失效」的落点。
+  const connection = desktopConnections()
+  if (connection?.isRemote && (status === 'error' || status === 'anon')) {
+    return (
+      <div className={`auth-screen${mobile ? ' auth-mobile' : ''}`}>
+        <div className="auth-card">
+          <div className="auth-heading">
+            <h1>设备连接已失效</h1>
+            <p className="dim small">
+              {status === 'error'
+                ? `连不上这台远程设备：${error ?? '网络不可达'}`
+                : '远端已经吊销了这个设备的令牌，或配对已经过期。重新配对后即可继续。'}
+            </p>
+          </div>
+          <div className="row">
+            <button className="btn primary" onClick={() => connection.openManager()}>
+              重新配对
+            </button>
+            <button className="btn" onClick={() => void connection.switchLocal()}>
+              切回本机
+            </button>
+          </div>
+        </div>
       </div>
     )
   }

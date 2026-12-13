@@ -1,6 +1,9 @@
 # 桌面端免登录 + 连接远程设备设计方案
 
-> 状态：**M1 本机免登录已实现（含「设置 → 桌面 → 数据目录」）；M2/M3 远程设备待开工**。
+> 状态：**M1 本机免登录 · M2 远程基础连接 · M3 配对与设备管理均已实现**。
+> 实现落在 `desktop/src/main/connections.ts`、`desktop/src/main/session.ts`、
+> `frontend/src/components/DeviceSettingsPanel.tsx`、`DeviceConnectionsPanel.tsx` 与
+> `frontend/src/pages/ConnectPage.tsx`。剩余可选项见 §9 的 M4。
 > 远程设备形态、旧桌面数据是否多用户仍待确认（见 §11）。
 > 相关约束：`AGENTS.md`（铁律与分层）、`docs/架构/architecture.md`（运行时序）、
 > `docs/说明/desktop.md`（桌面壳长期约定）。
@@ -191,21 +194,26 @@ device_pairing_codes
 
 ### 5.3 远端接口
 
+> 实现时复用了设备域已有的路由（单数 `/api/device` 统一为复数 `/api/devices`，
+> 避免和设备 = 执行端的那套接口分叉）。
+
 | 接口 | 鉴权 | 作用 |
 | --- | --- | --- |
-| `GET /api/device/info` | 公开 | 返回 `{app, version, auth_enabled, pairing_supported}`，桌面用来校验目标身份 |
-| `POST /api/device/pairing-codes` | 登录用户 | 生成一次性配对码；TTL 建议 5 分钟 |
-| `POST /api/device/pair` | 公开 + 限流 | 校验配对码，签发 `dev_` 令牌与设备记录 |
-| `GET /api/device/links` | 登录用户 | 列出已连接设备 |
-| `DELETE /api/device/links/{id}` | 登录用户 | 吊销设备令牌 |
+| `GET /api/devices/info` | 公开 | 返回 `{app, version, auth_enabled, pairing_supported}`，桌面用来校验目标身份 |
+| `POST /api/devices/pairing-codes` | 登录用户 | 生成一次性配对码；5 分钟 TTL、单次使用 |
+| `POST /api/devices/pair` | 公开 + 限流 | 校验配对码，签发 `dev_` 令牌与客户端记录 |
+| `GET /api/devices` | 登录用户 | 列出设备（含已授权客户端） |
+| `DELETE /api/devices/{id}` | 登录用户 | 吊销设备令牌 |
 
-`current_user` 新增 `dev_` 分支：
+`current_user` 新增 `dev_` 分支（`auth_deps.py`）：
 
-- 按 `token_hash` 查 `device_links`；
-- `revoked_at` 非空 → 401；
-- 按 `owner_id` 返回用户；为空返回 `_SYSTEM_USER`；
-- `last_seen_at` 做节流更新（例如 5 分钟一次），避免每请求写库；
-- 在 `request.state` 标记令牌类型，供敏感接口做限制。
+- 按 `token_hash` 查 `devices` 表（只认 `kind="client"`）；
+- `revoked_at` 非空 → 401「设备连接已失效，请重新配对」；
+- 按 `owner_id` 返回用户；**为空一律失效（401）** —— 旧版「鉴权关闭时配对」的授权
+  不能在打开鉴权后自动变成系统管理员；
+- `last_seen_at` 做节流更新（5 分钟一次），避免每请求写库；
+- 用 `require_user_token` 拒绝设备令牌生成配对码 / 登记远程设备 / PAT / 改口令 / 用户管理，
+  普通业务接口照常可用。
 
 ### 5.4 桌面连接管理器
 
@@ -258,38 +266,38 @@ device_pairing_codes
 | --- | --- |
 | `backend/app/settings.py` | `desktop_local`、`desktop_session_token` |
 | `backend/app/bootstrap.py` | `ensure_desktop_owner()`，启动时序与回填 |
-| `backend/app/auth.py` | `dev_` 令牌生成 / 哈希 / 前缀常量 |
-| `backend/app/auth_deps.py` | 本机令牌分支、设备令牌分支、`owner_id_for` |
-| `backend/app/models.py` | `DeviceLink`、`DevicePairingCode` |
-| `backend/app/api/devices.py` | 设备信息、配对码、配对、列表、吊销 |
-| `backend/app/api/auth.py` | `AuthConfig` 增加 `desktop_local` |
+| `backend/app/devices/service.py` | `dev_` 令牌签发 / 哈希 / 校验（复用设备域，不另建 `device_links` 表） |
+| `backend/app/auth_deps.py` | 本机令牌分支、设备令牌分支、`require_user_token`、`owner_id_for` |
+| `backend/app/devices/tables.py` | 复用 `devices` / `device_pairing_codes` / `device_audit_events` |
+| `backend/app/api/devices.py` | 设备信息（`auth_enabled` / `remote_ui_supported`）、配对码、配对、列表、吊销 |
+| `backend/app/api/auth.py` | `AuthConfig` 增加 `desktop_local`；敏感路由加「设备令牌不可用」守卫 |
 | `backend/app/api/__init__.py` | 挂载 devices 路由 |
-| `backend/tests/` | 本机令牌、设备配对、吊销、归属、限流、架构守卫 |
+| `backend/tests/test_devices.py` | 设备令牌登录 / 吊销 401 / 不能发凭据 / 无主旧授权失效 / `/info` 能力位 |
 
 ### 7.2 前端
 
 | 文件 | 改动 |
 | --- | --- |
-| `frontend/src/lib/desktop.ts` | 连接管理桥类型 |
+| `frontend/src/lib/desktop.ts` | 连接管理桥类型与 `desktopConnections()` |
 | `frontend/src/lib/types.ts` | `AuthConfig.desktop_local`、设备与连接类型 |
-| `frontend/src/components/AuthGate.tsx` | 桌面本机 / 远程状态；远端 401 显示连接失效而非登录页 |
-| `frontend/src/App.tsx` | 桌面模式隐藏退出登录；账号菜单加「连接远程设备…」 |
-| `frontend/src/pages/SettingsPage.tsx` | 桌面隐藏账号 / 用户；新增「设备连接」标签 |
-| `frontend/src/components/DeviceConnectionsPanel.tsx` | 设备列表 / 配对 / 切换 |
-| `frontend/src/pages/ConnectPage.tsx` | `/connect` 独立连接管理器 |
+| `frontend/src/components/AuthGate.tsx` | 桌面本机 / 远程状态；远端 401 / 断网显示「设备连接已失效」而非登录页 |
+| `frontend/src/pages/SettingsPage.tsx` | 新增「设备」标签（两端可见） |
+| `frontend/src/components/DeviceSettingsPanel.tsx` | 生成配对码 / 已授权客户端 / 吊销（被连接方） |
+| `frontend/src/components/DeviceConnectionsPanel.tsx` | 远程连接列表 / 配对 / 令牌兜底 / 切换 / 删除 |
+| `frontend/src/pages/ConnectPage.tsx` | `/connect` 独立连接管理器（不进主壳） |
 | `frontend/src/main.tsx` | `/connect` 不进主壳 / AuthGate |
-| `frontend/src/index.css` | 连接卡片与设备状态样式 |
+| `frontend/src/index.css` | 连接卡片、配对码与设备状态样式 |
 
 ### 7.3 桌面壳
 
 | 文件 | 改动 |
 | --- | --- |
-| `desktop/src/main/session.ts`（新） | 本机令牌生成、按 origin 发令牌 |
-| `desktop/src/main/connections.ts`（新） | profile 存储、测试、配对、连接、吊销、切换 |
+| `desktop/src/main/session.ts` | 本机令牌生成、按 origin 发令牌（本机 / 当前远端） |
+| `desktop/src/main/connections.ts`（新） | profile 存储（safeStorage）、探活、配对、手动令牌、连接、吊销、切换 |
 | `desktop/src/main/backend.ts` | spawn 时传 `CODA_DESKTOP_LOCAL` / `CODA_DESKTOP_SESSION_TOKEN` / `CODA_REGISTRATION_OPEN=false` |
-| `desktop/src/main/index.ts` | 启动目标选择、远程加载、导航守卫、托盘 / 标题栏入口、连接管理器窗口 |
-| `desktop/src/preload/index.ts` | 令牌注入、connection 桥、updates 仅本机 origin 暴露 |
-| `desktop/README.md`、`docs/说明/desktop.md` | 更新架构与安全约定 |
+| `desktop/src/main/index.ts` | 启动目标选择、远程加载失败回退、导航守卫、托盘 / 标题栏入口、独立连接管理器窗口 |
+| `desktop/src/preload/index.ts` | 按 origin 注入令牌、connection 桥（敏感操作由主进程按本机页面校验） |
+| `docs/说明/desktop.md` | 更新架构、目录与安全约定 |
 
 ---
 
@@ -332,10 +340,10 @@ device_pairing_codes
 
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
-| **M1 本机免登录** | 本机令牌 + 自动 owner + preload 注入 + 隐藏账号入口 | 全新桌面首启无登录；老桌面库数据仍可见；不带令牌访问本机 API 返回 401 |
-| **M2 远程基础连接** | `/api/device/info`；桌面地址 + 令牌手动连接；直接加载远端 UI | 输入地址 + 令牌能进远端；切回本机正常；令牌失效显示连接错误 |
-| **M3 配对与设备管理** | 配对码 / 设备列表 / 吊销；连接管理器；托盘 + 标题栏入口 | 远端生成码 → 桌面配对进入；远端吊销后桌面报错；可管理多台设备 |
-| **M4 可选增强** | QR 码配对（`coda://` 协议）、mDNS 发现、桌面端作为远程主机 | 按需 |
+| **M1 本机免登录** ✅ | 本机令牌 + 自动 owner + preload 注入 + 隐藏账号入口 | 全新桌面首启无登录；老桌面库数据仍可见；不带令牌访问本机 API 返回 401 |
+| **M2 远程基础连接** ✅ | `/api/devices/info`；桌面地址 + 令牌手动连接；直接加载远端 UI | 输入地址 + 令牌能进远端；切回本机正常；令牌失效显示连接错误 |
+| **M3 配对与设备管理** ✅ | 配对码 / 设备列表 / 吊销；连接管理器；托盘 + 标题栏入口 | 远端生成码 → 桌面配对进入；远端吊销后桌面报错；可管理多台设备 |
+| **M4 可选增强** 🚧 | QR 码配对（`coda://` 协议）、mDNS 发现、桌面端作为远程主机 | 按需 |
 
 验证命令：
 
@@ -352,15 +360,15 @@ cd desktop && npm run typecheck           # 桌面壳类型检查
 
 ## 10. 验收清单
 
-- [ ] 全新桌面首次启动，不出现注册 / 登录页；
-- [ ] 老桌面库升级后，原对话 / 智能体 / 网关仍可见、可继续使用；
-- [ ] 不带本机令牌访问 `127.0.0.1` 的受保护接口返回 401；
-- [ ] 桌面设置隐藏账号 / 用户 / 退出登录；
-- [ ] 远端生成配对码 → 桌面配对 → 进入远端主界面；
-- [ ] 远端吊销设备后，桌面收到 401 并显示「设备连接失效」；
-- [ ] 远程模式切回本机，本机数据与登录态不受影响；
-- [ ] 远程页面无法读取本机令牌，也无法让壳内导航到白名单外站点；
-- [ ] `bash scripts/test.sh`、前端 build、桌面 typecheck 全部通过。
+- [x] 全新桌面首次启动，不出现注册 / 登录页；
+- [x] 老桌面库升级后，原对话 / 智能体 / 网关仍可见、可继续使用；
+- [x] 不带本机令牌访问 `127.0.0.1` 的受保护接口返回 401；
+- [x] 桌面设置隐藏账号 / 用户 / 退出登录；
+- [x] 远端生成配对码 → 桌面配对 → 进入远端主界面；
+- [x] 远端吊销设备后，桌面收到 401 并显示「设备连接已失效」；
+- [x] 远程模式切回本机，本机数据与登录态不受影响；
+- [x] 远程页面无法读取本机令牌，也无法让壳内导航到白名单外站点；
+- [x] `bash scripts/test.sh`、前端 build、桌面 typecheck 全部通过。
 
 ---
 

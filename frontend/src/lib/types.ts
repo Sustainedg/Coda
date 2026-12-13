@@ -1361,6 +1361,69 @@ export interface DesktopDataDirBridge {
   change: () => Promise<DesktopDataDirChangeResult>
 }
 
+/* ============================================================
+   桌面壳「连接远程设备」——与 desktop/src/main/connections.ts 同形
+   ============================================================ */
+
+/** 一条已保存的远程连接（令牌不出现在这个形状里）。 */
+export interface DesktopConnectionProfile {
+  id: string
+  name: string
+  endpoint: string
+  platform: string
+  version: string
+  /** 远端 `devices` 表里这条客户端授权的 id（删除时远端会顺手吊销）。 */
+  device_id: string
+  created_at: string
+  last_connected_at: string | null
+}
+
+/** 连接管理器当前状态：本机 / 远程 + 全部配置。 */
+export interface DesktopConnectionState {
+  mode: 'local' | 'remote'
+  profile: DesktopConnectionProfile | null
+  profiles: DesktopConnectionProfile[]
+  /** 令牌保存方式：safe = 系统密钥环加密；plain = 无密钥环时降级明文（0600）。 */
+  encryption: 'safe' | 'plain'
+}
+
+/** 远端 `/api/devices/info` 的返回（配对前先确认「这确实是个 Coda」）。 */
+export interface RemoteDeviceInfo {
+  app: string
+  version: string
+  auth_enabled: boolean
+  pairing_supported: boolean
+  /** 远端支持把设备令牌当登录态（桌面直接加载远端 UI 的前提）。 */
+  remote_ui_supported?: boolean
+  device?: { id?: string; name?: string; platform?: string }
+}
+
+export type DesktopConnectionTestResult =
+  | { ok: true; info: RemoteDeviceInfo }
+  | { ok: false; error: string }
+
+export type DesktopConnectionPairResult =
+  | { ok: true; profile: DesktopConnectionProfile }
+  | { ok: false; error: string }
+
+/** preload 暴露的连接管理桥（`window.codaDesktop.connection`）。 */
+export interface DesktopConnectionBridge {
+  /** 当前页面是不是远端 UI（决定 401 时显示登录页还是「连接已失效」）。 */
+  isRemote: boolean
+  state: () => Promise<DesktopConnectionState>
+  test: (endpoint: string) => Promise<DesktopConnectionTestResult>
+  pair: (input: { endpoint: string; code: string; name?: string }) =>
+    Promise<DesktopConnectionPairResult>
+  /** 高级兜底：直接粘贴远端生成的设备令牌（dev_ 开头）。 */
+  manual: (input: { endpoint: string; token: string; name?: string }) =>
+    Promise<DesktopConnectionPairResult>
+  connect: (id: string) => Promise<{ ok: boolean; error?: string }>
+  switchLocal: () => Promise<{ ok: boolean; error?: string }>
+  remove: (id: string) => Promise<{ ok: boolean; error?: string }>
+  openManager: () => void
+  onState: (callback: (state: DesktopConnectionState) => void) => () => void
+}
+
 export interface TestResult {
   ok: boolean
   message: string

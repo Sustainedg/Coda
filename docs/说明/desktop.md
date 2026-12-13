@@ -18,10 +18,12 @@ Electron 主进程（薄壳）
  │   （pythonRuntime.ts，方案 A + C）
  ├─ Node 运行时：内嵌 Node + npm，全局前缀钉在 userData（runtimeEnv.ts，M4）
  ├─ spawn 后端：uvicorn --host 127.0.0.1 --app-dir releases/current/backend
- ├─ 健康检查门控 → loadURL(127.0.0.1:<port>)
- ├─ execv 看门狗：后端同 PID 换血后刷新窗口（兼容旧版 / 直接调用自更新 API）
+ ├─ 健康检查门控 → 加载目标：本机 UI 或**上次连接的远程 Coda**（connections.ts）
+ ├─ 连接远程设备：地址 + 配对码 → 设备令牌加密落盘 → 主窗口直接 loadURL(远端)
+ │   导航守卫只放行本机 origin 与当前远端 origin；令牌按 origin 由 preload 注入
+ ├─ execv 看门狗：后端同 PID 换血后刷新窗口（**远程模式不刷新**，避免踢掉远端 UI）
  ├─ 壳自更新：electron-updater + 滚动 Release（updater.ts；托盘与「设置 → 关于」共用）
- └─ 托盘常驻：关窗 = 隐藏，后端继续跑（IM / 协作 / 生成不中断）
+ └─ 托盘常驻：关窗 = 隐藏，后端继续跑（IM / 协作 / 生成不中断）；托盘 / 标题栏「设备」入口可切换本机与远程
 ```
 
 ### 目录布局（userData，与 Docker 卷设计对齐）
@@ -30,6 +32,7 @@ Electron 主进程（薄壳）
 | --- | --- | --- |
 | `data/` | `CODA_DATA_DIR`：SQLite、工作区、`secret.key`、内核隔离配置。可在「设置 → 桌面 → 数据目录」改到其他磁盘 | ⚠️ 数据全丢 |
 | `desktop-settings.json` | 壳自己的本机设置（目前只有自定义数据目录路径） | 回到默认数据目录，不丢对话 |
+| `desktop-connections.json` | 远程连接配置（地址 / 名称 / 远端设备 id）；设备令牌用 `safeStorage` 加密，无密钥环时降级明文并保持 0600 | 需要重新配对远程设备，不影响本机数据 |
 | `python/` | **仅兜底路径**：内嵌解释器副本 + venv（正常安装走内置运行时，这里可能不存在） | 下次启动自动重建（离线 wheelhouse 装着；实在没有才联网） |
 | `node/global/` | npm 全局安装前缀（内核 CLI 装在这里）+ `node/cache/` | 内核需要重装，不影响对话数据 |
 | `releases/` | 后端版本目录 + `current` 指针（复用主项目自更新机制）；版本目录内包含 `backend/`、`frontend/dist/` 与 **`scripts/mcp/`**（内置 MCP 脚本） | 回滚历史丢失，不影响运行 |
@@ -74,6 +77,27 @@ Electron 主进程（薄壳）
 > 单色剪影缩放后辨识度差）、Linux 品牌色剪影 `tray.png`。母版位图在 `assets/brand/`。
 
 > 安装包卸载时 `deleteAppDataOnUninstall: false`：对话数据与内核安装都在 userData，卸载应用不该带走。
+
+### 1.0 连接远程设备（桌面壳）
+
+与「设备 = 执行端」（`docs/功能文档/device-entry.md`）是两条互补链路：
+
+| 链路 | 桌面壳做什么 | 数据在哪 |
+| --- | --- | --- |
+| **执行端** | 新建对话时选一台远程码机，把**这一轮**转发过去 | 对话仍在本机 |
+| **连接远程设备** | 配对后主窗口**整体加载远端 Web UI** | 数据全在远端 |
+
+实现约定：
+
+- 配置与令牌在 `connections.ts`；设备令牌用 Electron `safeStorage` 加密，系统没有密钥环时
+  降级 0600 明文并在设置页明确提示。
+- **不做 API 代理**：远端 UI 同源加载，SSE / 附件 / 图片 / 下载天然可用；壳只负责导航守卫。
+- `session.ts` 按 `senderFrame.url` 的 origin 发令牌：本机页面给一次性会话令牌，当前激活的
+  远端 origin 给设备令牌，其它 origin 一律 `null`。
+- 连接管理器是独立窗口（本机后端的 `/connect`），远程模式下主窗口不被导航走。
+- 远端页面能用 `openManager` / `switchLocal` 看状态并切回本机；读配置、配对、切换远程
+  只接受**本机页面** IPC。
+- 远端吊销设备后，远端接口返回 401，AuthGate 显示「设备连接已失效」，可重新配对或切回本机。
 
 ### 1.1 Windows 安装向导的品牌化
 

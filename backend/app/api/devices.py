@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from .. import __version__
+from ..auth_deps import require_user_token
 from ..db import SessionLocal, get_session
 from ..devices import service as device_service
 from ..devices.service import DeviceError
@@ -38,6 +39,7 @@ from ..models import AgentProfile, Conversation, User
 from ..runtime import registry
 from ..runtime.service import new_conversation, prepare_run, start_run
 from ..schemas import SendMessage
+from ..settings import get_settings
 from ..transport.sse import sse_stream
 from .auth import current_user, owner_id_for, require_owned
 
@@ -67,7 +69,10 @@ class PairingCodeResponse(BaseModel):
     code: str
     expires_at: datetime
     #: 话术直接带回来，省得前端自己拼。
-    hint: str = "在另一台机器上打开「配对新设备」，填入本机地址与这个配对码"
+    hint: str = (
+        "在另一台机器打开「设置 → 设备」或桌面端「连接远程设备」，"
+        "填入本机地址与这个配对码"
+    )
 
 
 class PairRequest(BaseModel):
@@ -188,7 +193,11 @@ async def device_info() -> dict:
     return {
         "app": "coda",
         "version": __version__,
+        "auth_enabled": get_settings().auth_enabled,
         "pairing_supported": True,
+        # 桌面壳「连接远程设备」要直接加载远端 UI，需要远端把 dev_ 令牌当登录态。
+        # 旧版本（只有执行端转发）没有这个能力，桌面据此给出明确升级提示。
+        "remote_ui_supported": True,
         "device": device_service.device_view(
             Device(
                 id=device_service.LOCAL_DEVICE_ID,
@@ -253,7 +262,7 @@ async def list_devices(
     }
 
 
-@router.post("/pairing-codes", status_code=201)
+@router.post("/pairing-codes", status_code=201, dependencies=[Depends(require_user_token)])
 async def create_pairing_code(
     session: AsyncSession = Depends(get_session),
     user: Annotated[User, Depends(current_user)] = None,
@@ -269,7 +278,7 @@ async def create_pairing_code(
     )
 
 
-@router.post("/remote", status_code=201)
+@router.post("/remote", status_code=201, dependencies=[Depends(require_user_token)])
 async def register_remote_device(
     payload: RemoteRegisterRequest,
     session: AsyncSession = Depends(get_session),
@@ -354,7 +363,7 @@ async def update_device(
     return device_service.device_view(device)
 
 
-@router.delete("/{device_id}")
+@router.delete("/{device_id}", dependencies=[Depends(require_user_token)])
 async def revoke_device(
     device_id: str,
     session: AsyncSession = Depends(get_session),

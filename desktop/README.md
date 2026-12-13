@@ -20,7 +20,9 @@ Electron 主进程（薄壳，TypeScript）
  ├─ ②' Node 运行时：embedded Node + npm，全局前缀 / 缓存在 userData（runtimeEnv.ts，M4）
  ├─ ③ spawn 后端：uvicorn --host 127.0.0.1 --app-dir releases/current/backend（backend.ts，只听本机）
  ├─ ④ 健康检查门控：轮询 /api/health（health.ts）
- ├─ ⑤ BrowserWindow.loadURL(127.0.0.1:<port>)（index.ts）
+ ├─ ⑤ BrowserWindow.loadURL(本机 127.0.0.1:<port> 或上次连接的远程 Coda)
+ │    连接远程设备见 connections.ts：地址 + 配对码 → 设备令牌（safeStorage 加密）
+ │    → 主窗口直接加载远端 UI；托盘 / 标题栏「设备」入口可随时切换（index.ts）
  ├─ ⑥ 托盘常驻 + 单实例锁（关窗 = 隐藏，后端继续跑）
  ├─ ⑦ execv 看门狗：后端同 PID 换血后自动刷新窗口（backend.ts:watchBackendRestart）
  └─ ⑧ 壳自更新：electron-updater + 滚动 Release `desktop-latest`（updater.ts）；

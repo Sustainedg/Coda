@@ -9,13 +9,18 @@ import {
   useConversationsChanged,
 } from '../lib/conversations'
 import { formatListTime } from '../lib/datetime'
-import { AUTO_DEVICE_ID, LOCAL_DEVICE_ID, sameDevice } from '../lib/devices'
+import {
+  AUTO_DEVICE_ID,
+  LOCAL_DEVICE_ID,
+  sameDevice,
+  toPickerAgents,
+} from '../lib/devices'
 import {
   setNewConversationState,
   useNewConversationRequested,
   useNewConversationState,
 } from '../lib/newConversation'
-import type { Conversation, AgentProfile, DeviceAgent } from '../lib/types'
+import type { Conversation, AgentProfile, DeviceAgent, PickerAgent } from '../lib/types'
 import { sameConversationList, useAutoRefresh } from '../lib/useAutoRefresh'
 import { PencilIcon, PlusIcon, TrashIcon } from './Icons'
 import { AgentAvatar } from './AgentAvatar'
@@ -216,17 +221,9 @@ export function ConversationList() {
    * 选了**远程**设备就列**那台设备上的**智能体 —— 本机的智能体在那台机器上不存在，
    * 挑了也跑不起来（这正是「选了设备还显示本机智能体」的毛病）。
    */
-  const remotePickerAgents = pendingDeviceAgents.map((agent) => ({
-    id: agent.id,
-    name: agent.name,
-    avatar: '',
-    avatar_preset: agent.avatar_preset,
-    avatar_file: agent.avatar_file,
-    type_id: agent.type_id,
-    is_default: false,
-    type_name: agent.type_id,
-  }))
-  const pickerAgents = remotePickerAgents.length > 0 ? remotePickerAgents : agents
+  const remotePickerAgents = toPickerAgents(pendingDeviceAgents)
+  const pickerAgents: PickerAgent[] =
+    remotePickerAgents.length > 0 ? remotePickerAgents : agents
 
   const startRename = (conversation: Conversation) => {
     cancelRenameRef.current = false

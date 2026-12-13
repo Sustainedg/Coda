@@ -952,6 +952,24 @@ export interface DeviceAgent {
   model?: string | null
 }
 
+/**
+ * 挑选器里的智能体条目（本地智能体与**远端**设备上的智能体共用一个形状）。
+ *
+ * 远端设备上的智能体 id 属于对面那台机器（本地没有那一行），但挑选器只关心
+ * 「显示哪个名字、画哪个头像」，所以两边能共用这一份最小字段。
+ */
+export interface PickerAgent {
+  id: string
+  name: string
+  avatar?: string
+  avatar_preset?: string | null
+  avatar_file?: string | null
+  tagline?: string | null
+  type_id: string
+  type_name?: string | null
+  is_default?: boolean
+}
+
 export interface Device {
   id: string
   name: string

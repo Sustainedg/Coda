@@ -10,7 +10,7 @@
  */
 import { api } from './api'
 import { desktopLan } from './desktop'
-import type { Device } from './types'
+import type { Device, DeviceAgent, PickerAgent } from './types'
 
 /** 取设备列表（执行端 + 已授权客户端）。 */
 export function fetchDevices(): Promise<{ devices: Device[]; local_id: string }> {
@@ -65,6 +65,25 @@ export async function localCallbackEndpoint(): Promise<string> {
   } catch {
     return ''
   }
+}
+
+/**
+ * 远端设备上的智能体 → 挑选器条目。
+ *
+ * 选了远程设备之后，挑选器要列的是**那台设备上的**智能体；它们的 id 属于对面
+ * 那台机器，但挑选器只用到名字与头像，所以转成与本地智能体同形的条目即可。
+ */
+export function toPickerAgents(agents: DeviceAgent[]): PickerAgent[] {
+  return agents.map((agent) => ({
+    id: agent.id,
+    name: agent.name,
+    avatar_preset: agent.avatar_preset,
+    avatar_file: agent.avatar_file,
+    tagline: agent.tagline,
+    type_id: agent.type_id,
+    type_name: agent.type_id,
+    is_default: false,
+  }))
 }
 
 /** 自动路由这一项在界面上的 id（与后端约定的 "auto" 一致）。 */

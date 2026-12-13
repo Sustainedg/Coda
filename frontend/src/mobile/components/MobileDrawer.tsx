@@ -8,8 +8,13 @@ import {
   sortConversationsByRecent,
 } from '../../lib/conversations'
 import { formatListTime } from '../../lib/datetime'
-import { AUTO_DEVICE_ID, LOCAL_DEVICE_ID, sameDevice } from '../../lib/devices'
-import type { Conversation, AgentProfile, DeviceAgent } from '../../lib/types'
+import {
+  AUTO_DEVICE_ID,
+  LOCAL_DEVICE_ID,
+  sameDevice,
+  toPickerAgents,
+} from '../../lib/devices'
+import type { Conversation, AgentProfile, DeviceAgent, PickerAgent } from '../../lib/types'
 import { sameConversationList, useAutoRefresh } from '../../lib/useAutoRefresh'
 import { describeError } from '../util'
 import { BrandMark } from '../../components/BrandMark'
@@ -171,18 +176,9 @@ export function MobileDrawer({ open, onClose, version }: Props) {
    * 挑智能体时要列的名单：选了**远程**设备就列**那台设备上的**智能体 ——
    * 本机的智能体在那台机器上不存在，挑了也跑不起来。
    */
-  const remotePickerAgents = pendingDeviceAgents.map((agent) => ({
-    id: agent.id,
-    name: agent.name,
-    avatar: '',
-    avatar_preset: agent.avatar_preset,
-    avatar_file: agent.avatar_file,
-    type_id: agent.type_id,
-    is_default: false,
-    type_name: agent.type_id,
-    tagline: agent.tagline ?? undefined,
-  }))
-  const pickerAgents = remotePickerAgents.length > 0 ? remotePickerAgents : agents
+  const remotePickerAgents = toPickerAgents(pendingDeviceAgents)
+  const pickerAgents: PickerAgent[] =
+    remotePickerAgents.length > 0 ? remotePickerAgents : agents
 
   if (!open) return null
 

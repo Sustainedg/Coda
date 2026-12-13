@@ -553,6 +553,16 @@ class ConversationCreate(BaseModel):
     #: 不传就用「默认智能体」（见 `runtime.service.pick_default_profile`）
     agent_profile_id: str | None = None
     workspace_dir: str | None = None
+    #: 绑定的执行端（设备 id，见 `app/devices/`）。方案 07：新建对话的第一步就是选它。
+    #: 不传 = 本机；``"auto"`` = 自动路由（运行时按能力与负载挑一台）。
+    device_id: str | None = None
+
+
+class ConversationDeviceUpdate(BaseModel):
+    """转移执行端：把这条对话交给哪台设备（方案 07 的「转移」动作）。"""
+
+    #: 目标设备 id；``"auto"`` = 自动路由（运行时按能力与负载挑一台）。
+    device_id: str = Field(min_length=1, max_length=64)
 
 
 class ConversationUpdate(BaseModel):
@@ -603,6 +613,8 @@ class ConversationRead(BaseModel):
     agent_type_id: str | None = None
     #: 智能体配置的默认模型（对话未单独指定时，输入框上显示它 + 「默认」标签）
     agent_model: str | None = None
+    #: 绑定的执行端（设备 id）；为空 = 本机。界面据此显示顶栏的「绑定：…」胶囊。
+    device_id: str | None = None
     message_count: int = 0
     #: 最后一条是**已完成**的助手回复、且晚于用户最后一次打开这条对话的时间
     unread: bool = False

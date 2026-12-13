@@ -92,6 +92,10 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         # 「这条对话单独的上下文配置」是后加的：JSON 文本（与用户级配置同形状），
         # 为空 = 跟随用户级配置（默认 auto 跟随内核窗口）。
         "context_settings_json": "TEXT",
+        # 「绑定的执行端」是后加的：老行留空 = 本机（行为与升级前一致）。
+        "device_id": "VARCHAR(64)",
+        # 「远端那条对话的 id」是后加的：老行留空 = 没在远端跑过。
+        "device_session_id": "VARCHAR(64)",
     },
     # 会话令牌版本：改口令 / 管理员重置口令时 +1，让旧令牌立即失效（无状态 JWT 的吊销机制）。
     # 头像文件名是后加的：老行留空，界面回退到「显示名首字母」的渐变圆。
@@ -582,6 +586,12 @@ class Conversation(SQLModel, table=True):
     context_settings_json: str | None = Field(default=None, sa_column=Column(Text))
     #: 所属用户 id；老库由 bootstrap 回填给首任管理员。
     owner_id: str | None = Field(default=None, sa_column=Column(String(64), index=True))
+    #: 这条对话绑定的**执行端**（设备 id，见 ``app/devices/``）。
+    #: 为空 = 本机（升级前的对话一律按本机处理，行为与升级前完全一致）。
+    device_id: str | None = Field(default=None, sa_column=Column(String(64), index=True))
+    #: 远端设备上那条对话的 id：远程执行时用它续接远端的历史与内核会话。
+    #: 本机对话不用这一列（内核会话 id 记在 ``session_id``）。
+    device_session_id: str | None = Field(default=None, sa_column=Column(String(64)))
 
 
 class Message(SQLModel, table=True):

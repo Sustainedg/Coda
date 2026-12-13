@@ -7,6 +7,7 @@ import { api, ApiError, conversationFileUrl, isNetworkError, streamGet, streamPo
 import { useComposerDraft } from '../../lib/composerDraft'
 import { contextRefreshKey, useContextMeter } from '../../lib/contextUsage'
 import { findUnusedConversation } from '../../lib/conversations'
+import { LOCAL_DEVICE_ID, sameDevice } from '../../lib/devices'
 import { formatListTime } from '../../lib/datetime'
 import { MediaUrlProvider, composeWithAttachments } from '../../lib/media'
 import { shortPath } from '../../lib/paths'
@@ -37,7 +38,7 @@ import type {
 } from '../../lib/types'
 import { sameMessageList, sameTaskCard, useAutoRefresh } from '../../lib/useAutoRefresh'
 import { summarizeUsage } from '../../lib/usage'
-import { AgentIcon, FolderIcon, ModelIcon, PencilIcon, PlusIcon, ShareIcon, SpeakerIcon } from '../../components/Icons'
+import { AgentIcon, FolderIcon, ModelIcon, PencilIcon, PlugIcon, PlusIcon, ShareIcon, SpeakerIcon } from '../../components/Icons'
 import { useAuth } from '../../components/AuthGate'
 import { AgentAvatar } from '../../components/AgentAvatar'
 import { MascotStage } from '../../components/MascotStage'
@@ -46,6 +47,7 @@ import { ContextMeter } from '../../components/ContextMeter'
 import { ModelPicker } from '../../components/ModelPicker'
 import { MobileMenuButton, useMobileMenu } from '../components/MobileMenuButton'
 import { MobileSheet } from '../components/MobileSheet'
+import { MobileDeviceSheet } from '../components/MobileDeviceSheet'
 import { ConversationExportForm } from '../../components/ConversationExportForm'
 import { MobileTopBar } from '../components/MobileTopBar'
 import { describeError, short } from '../util'
@@ -132,6 +134,12 @@ export function MobileChatPage() {
   const [exportError, setExportError] = useState<string | null>(null)
   /** 顶栏「新建对话」正在创建（期间按钮置灰，避免连点开出两条） */
   const [creating, setCreating] = useState(false)
+  /** 方案 07：选执行端的弹层（新建对话第一步 / 转移执行端）。 */
+  const [deviceSheetOpen, setDeviceSheetOpen] = useState(false)
+  /** 弹层是「新建」还是「转移」：顶栏的「＋」是新建，顶栏那颗绑定胶囊才是转移。 */
+  const [deviceSheetMode, setDeviceSheetMode] = useState<'create' | 'transfer'>('create')
+  /** 这条对话绑定的设备名（顶栏那一颗小胶囊；读不到就不显示）。 */
+  const [deviceName, setDeviceName] = useState<string | null>(null)
   /** 输入框上方那几个小图标打开的面板：工作目录 / 智能体 / 模型 */
   const [scopePanel, setScopePanel] = useState<'workspace' | 'agent' | 'model' | null>(null)
   const [scopeAgents, setScopeAgents] = useState<AgentProfile[]>([])
@@ -284,6 +292,31 @@ export function MobileChatPage() {
     },
     [applyDetail, navigate],
   )
+
+  useEffect(() => {
+    // 顶栏那颗「绑在哪台设备上」的小胶囊：设备名从设备列表里取，
+    // 读不到就不显示（设备服务出错不该挡住聊天页）。
+    if (!active) {
+      setDeviceName(null)
+      return
+    }
+    let alive = true
+    void (async () => {
+      try {
+        const snapshot = await api.listDevices()
+        if (!alive) return
+        const bound = snapshot.devices.find(
+          (device) => device.id === (active.device_id ?? LOCAL_DEVICE_ID),
+        )
+        setDeviceName(bound ? bound.name : '本机')
+      } catch {
+        if (alive) setDeviceName(null)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [active?.id, active?.device_id])
 
   useEffect(() => {
     // 回到 `/chat` 时先重新解析默认对话，避免刚删掉的那条留下一个空状态闪一下。
@@ -708,23 +741,31 @@ export function MobileChatPage() {
   }
 
   /**
-   * 顶栏的「新建对话」：与抽屉里「＋ 新建」同一条路 —— 用默认智能体开一条新对话，
-   * 工作目录留空（进去后随时改）；还没设过默认智能体时打开抽屉让用户挑一个。
+   * 顶栏的「新建对话」：与抽屉里「＋ 新建」同一条路 —— 方案 07：先选执行端，
+   * 再用默认智能体开一条新对话；工作目录留空（进去后随时改）。
+   * 还没设过默认智能体时打开抽屉让用户挑一个。
    *
    * 先找「从未被使用」的空对话（没发过消息、标题没动过、输入框没草稿）：有就直接跳
    * 过去，连点也不会堆出一排「新对话」；确实没有才真开一条新的。
+   * 空对话的**执行端也要一样**才能复用：绑在别的设备上的空对话不能挪过来。
    */
-  const startConversation = async () => {
+  const startConversation = async (deviceId?: string) => {
     if (creating) return
     setCreating(true)
     setError(null)
     try {
+      if (!deviceId) {
+        // 还没选执行端：先弹设备选择（新建对话的第一步）。
+        setDeviceSheetMode('create')
+        setDeviceSheetOpen(true)
+        return
+      }
       const unused = findUnusedConversation(await api.listReusableConversations())
-      if (unused) {
+      if (unused && sameDevice(unused.device_id, deviceId)) {
         navigate(`/chat/${unused.id}`)
         return
       }
-      const conversation = await api.createConversation({})
+      const conversation = await api.createConversation({ device_id: deviceId })
       navigate(`/chat/${conversation.id}`)
     } catch (e) {
       // 抽屉的「选智能体新建」就是为这个兜底准备的：把用户送去那儿挑一个。
@@ -732,6 +773,19 @@ export function MobileChatPage() {
       openMenu()
     } finally {
       setCreating(false)
+    }
+  }
+
+  /** 转移执行端（方案 07）：把这条对话交给另一台设备（后端写审计）。 */
+  const transferDevice = async (deviceId: string) => {
+    if (!active) return
+    setDeviceSheetOpen(false)
+    try {
+      const updated = await api.transferConversationDevice(active.id, deviceId)
+      setActive(updated)
+      setNotice('执行端已转移')
+    } catch (e) {
+      setError(describeError(e))
     }
   }
 
@@ -1016,6 +1070,21 @@ export function MobileChatPage() {
             >
               <PlusIcon size={19} />
             </button>
+            {/* 方案 07：顶栏常显「这条对话绑在哪台设备上」，点它可转移执行端。 */}
+            {active && (
+              <button
+                className="m-device-chip"
+                onClick={() => {
+                  setDeviceSheetMode('transfer')
+                  setDeviceSheetOpen(true)
+                }}
+                aria-label="转移执行端"
+                title={`绑在「${deviceName ?? '本机'}」上，点一下可转移`}
+              >
+                <PlugIcon size={13} />
+                <span>{deviceName ?? '本机'}</span>
+              </button>
+            )}
           </>
         }
         actions={
@@ -1340,6 +1409,18 @@ export function MobileChatPage() {
             onExport={(choice) => void exportChat(choice)}
           />
         </MobileSheet>
+      )}
+      {/* 方案 07：选执行端（新建对话的第一步 / 转移执行端）。 */}
+      {deviceSheetOpen && (
+        <MobileDeviceSheet
+          mode={deviceSheetMode}
+          currentDeviceId={active?.device_id ?? null}
+          onConfirm={(deviceId) => {
+            if (deviceSheetMode === 'transfer') void transferDevice(deviceId)
+            else void startConversation(deviceId)
+          }}
+          onClose={() => setDeviceSheetOpen(false)}
+        />
       )}
 
       {menuOpen && active && (

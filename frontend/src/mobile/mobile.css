@@ -2816,3 +2816,42 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .tabs-scroll::-webkit-scrollbar { display: none; }
 .tabs-scroll .tab { flex: none; }
+
+/* ---------- 设备（执行端）----------
+   方案 07：新建对话第一步先选执行端，聊天页顶栏常显「绑在哪台设备上」。
+   桌面端的同款交互在 `components/DeviceChooserModal.tsx`，样式各写一份
+   （移动端不加载 index.css）。 */
+.m-device-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  min-height: 30px; padding: 4px 10px; border-radius: 16px;
+  border: 1px solid var(--border); background: var(--bg-panel);
+  color: var(--text-muted); font-size: 11.5px; font-weight: 550;
+}
+.m-device-chip:active { background: var(--bg-hover); color: var(--text); }
+
+.m-device-options { display: flex; flex-direction: column; gap: 8px; }
+.m-device-option {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  min-height: 52px; padding: 10px 12px; border-radius: 12px;
+  border: 1px solid var(--border); background: var(--bg-panel);
+  color: var(--text); text-align: left;
+}
+.m-device-option.selected { border-color: var(--brand); background: var(--brand-soft); }
+.m-device-main { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.m-device-main b { font-size: 14px; font-weight: 600; }
+.m-device-main small { color: var(--text-muted); font-size: 12px; }
+.m-device-dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--text-dim); }
+.m-device-dot.online { background: var(--ok); }
+.m-device-dot.offline { background: var(--warn); }
+.m-device-pair-entry { margin-top: 10px; }
+.m-device-pair {
+  display: flex; flex-direction: column; gap: 10px; margin-top: 12px;
+  padding: 12px; border-radius: 12px;
+  border: 1px dashed var(--border-strong); background: var(--bg-panel);
+}
+.m-device-pair label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text-muted); }
+.m-device-pair input {
+  min-height: 42px; padding: 8px 10px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--bg-input); color: var(--text);
+  font-size: 16px; /* iOS 聚焦小字号会强制放大页面：输入框字号必须 >= 16px */
+}

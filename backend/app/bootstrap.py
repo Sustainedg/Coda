@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from .auth import hash_password
+from .devices import service as device_service
 from .knowledge_base import SHARED_PROJECTS
 from .models import (
     AgentMcpServer,
@@ -255,6 +256,18 @@ async def ensure_desktop_owner(session: AsyncSession) -> User | None:
     await session.commit()
     await session.refresh(owner)
     return owner
+
+
+async def ensure_local_device(session: AsyncSession, kernels: Sequence[str]) -> None:
+    """登记本机设备（执行端）：对话默认跑在它上面。
+
+    幂等：每次启动都跑一遍，刷新能力清单（装好的内核变了要能看出来）。
+    ``kernels`` 由入口组合根传入（与 :func:`seed_if_empty` 同一口径 ——
+    bootstrap 不在运行期依赖适配器注册表）。
+    """
+    await device_service.ensure_local_device(
+        session, device_service.local_capabilities(list(kernels))
+    )
 
 
 async def migrate_legacy_runtime_ids(

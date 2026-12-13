@@ -9,6 +9,7 @@ import {
   useConversationsChanged,
 } from '../lib/conversations'
 import { formatListTime } from '../lib/datetime'
+import { sameDevice } from '../lib/devices'
 import {
   setNewConversationState,
   useNewConversationRequested,
@@ -19,6 +20,7 @@ import { sameConversationList, useAutoRefresh } from '../lib/useAutoRefresh'
 import { PencilIcon, PlusIcon, TrashIcon } from './Icons'
 import { AgentAvatar } from './AgentAvatar'
 import { ConversationAvatar } from './ConversationAvatar'
+import { DeviceChooserModal } from './DeviceChooserModal'
 
 /**
  * 左侧栏下半部分的对话列表（桌面端）：与移动端抽屉里那份同构 —— 导航在上、列表在下。
@@ -64,6 +66,13 @@ export function ConversationList() {
    * 也要跟着它收起，别跟浮层里的「选智能体」抢戏。
    */
   const { creating, pickerOpen } = useNewConversationState()
+  /**
+   * 方案 07：新建对话的**第一步**是选执行端。弹层开着时侧栏的「＋」收起来，
+   * 别跟弹层里的设备列表抢戏。
+   */
+  const [devicePickerOpen, setDevicePickerOpen] = useState(false)
+  /** 已经选好的执行端（选完设备、还要挑智能体时先记着）。 */
+  const [pendingDeviceId, setPendingDeviceId] = useState<string | undefined>(undefined)
   /** 正在就地重命名的对话 id（下面那支输入框） */
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
@@ -117,44 +126,65 @@ export function ConversationList() {
    * 不带智能体 = 用「默认智能体」（智能体卡片右上角那颗五角星），工作目录也先留空
    * （进去后在输入框上方那两个小图标里随时改）—— 所以点一下「＋ 新建」就能直接说话。
    *
+   * 方案 07：执行端是**新建的第一步**（``deviceId``）—— 选了哪台设备，这条对话
+   * 就只在那台设备上跑。
+   *
    * 真开新对话之前先找一条「从未被使用」的空对话（没发过消息、标题没动过、输入框没草稿）：
    * 有就直接跳过去，连点也不会堆出一排「新对话」。用户在挑选器里明确点了某个智能体时
-   * 跳过这步 —— 人家点名要「跟这个人」开一条新的。
+   * 跳过这步 —— 人家点名要「跟这个人」开一条新的。空对话**执行端一致**才能复用：
+   * 绑在别的设备上的空对话不能挪过来（那会把「在哪台机器上干活」弄错）。
    */
-  const create = useCallback(async (agentId?: string) => {
-    setNewConversationState({ creating: true })
-    setError(null)
-    try {
-      if (!agentId) {
-        // 复用空对话：问后端要**候选**，不拉全量列表 —— 对话一多，
-        // 那一次全量查询要好几百毫秒到几秒，而新建本身只要几毫秒。
-        const candidates = await api.listReusableConversations()
-        const unused = findUnusedConversation(candidates)
-        if (unused) {
-          setNewConversationState({ pickerOpen: false })
-          navigate(`/chat/${unused.id}`)
-          return
+  const create = useCallback(
+    async (agentId?: string, deviceId?: string) => {
+      setNewConversationState({ creating: true })
+      setError(null)
+      try {
+        if (!agentId) {
+          // 复用空对话：问后端要**候选**，不拉全量列表 —— 对话一多，
+          // 那一次全量查询要好几百毫秒到几秒，而新建本身只要几毫秒。
+          const candidates = await api.listReusableConversations()
+          const unused = findUnusedConversation(candidates)
+          if (unused && sameDevice(unused.device_id, deviceId)) {
+            setNewConversationState({ pickerOpen: false })
+            navigate(`/chat/${unused.id}`)
+            return
+          }
         }
+        const conversation = await api.createConversation({
+          agent_profile_id: agentId,
+          device_id: deviceId,
+        })
+        setNewConversationState({ pickerOpen: false })
+        await load()
+        notifyConversationsChanged()
+        navigate(`/chat/${conversation.id}`)
+      } catch (e) {
+        // 还没设过默认智能体（或者一个智能体都没有）：退回「挑一个」的老路径，并把原因说清楚。
+        setError(describe(e))
+        await openPicker()
+      } finally {
+        setNewConversationState({ creating: false })
       }
-      const conversation = await api.createConversation({ agent_profile_id: agentId })
-      setNewConversationState({ pickerOpen: false })
-      await load()
-      notifyConversationsChanged()
-      navigate(`/chat/${conversation.id}`)
-    } catch (e) {
-      // 还没设过默认智能体（或者一个智能体都没有）：退回「挑一个」的老路径，并把原因说清楚。
-      setError(describe(e))
-      await openPicker()
-    } finally {
-      setNewConversationState({ creating: false })
-    }
-  }, [load, navigate, openPicker])
+    },
+    [load, navigate, openPicker],
+  )
 
   // 侧栏导航行「对话」右侧那枚「＋」点过来时，由这里统一新建 —— 实现只有这一份。
+  // 方案 07：先选执行端，选完才开对话；弹层里取消 = 这次不新建（不偷偷按本机开一条）。
   const startNewConversation = useCallback(() => {
-    void create()
-  }, [create])
+    setDevicePickerOpen(true)
+  }, [])
   useNewConversationRequested(startNewConversation)
+
+  /** 选好执行端：记下来，然后开对话（没有默认智能体时会退到「挑一个」）。 */
+  const confirmDevice = useCallback(
+    async (deviceId: string) => {
+      setDevicePickerOpen(false)
+      setPendingDeviceId(deviceId)
+      await create(undefined, deviceId)
+    },
+    [create],
+  )
 
   const startRename = (conversation: Conversation) => {
     cancelRenameRef.current = false
@@ -240,7 +270,7 @@ export function ConversationList() {
                   key={agent.id}
                   className="chat-item"
                   disabled={creating}
-                  onClick={() => void create(agent.id)}
+                  onClick={() => void create(agent.id, pendingDeviceId)}
                   title={`与「${agent.name}」开始新对话`}
                 >
                   <span className="chat-item-title">
@@ -273,9 +303,9 @@ export function ConversationList() {
             </p>
             <button
               className="btn sm primary"
-              onClick={() => void create()}
+              onClick={startNewConversation}
               disabled={creating}
-              title="用默认智能体开一条新对话（智能体与工作目录进去后还能改）"
+              title="选一台执行端，用它开一条新对话"
             >
               ＋ 新建对话
             </button>
@@ -367,6 +397,14 @@ export function ConversationList() {
           })
         )}
       </div>
+      {/* 方案 07：新建对话的第一步 —— 选执行端。取消它就还按老路新建。 */}
+      {devicePickerOpen && (
+        <DeviceChooserModal
+          mode="create"
+          onConfirm={(deviceId) => void confirmDevice(deviceId)}
+          onClose={() => setDevicePickerOpen(false)}
+        />
+      )}
     </div>
   )
 }

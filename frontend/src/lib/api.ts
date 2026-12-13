@@ -7,7 +7,9 @@ import type {
   CollabRun,
   CollabRunDetail, CollabTeam, CollabTeamUpdate, CollabTeamValidateIn, CollabValidation, CollabBudgetPatch, Conversation,
   ContextSettings, ContextUsage,
-  ConversationDetail, ConversationListSnapshot, ConversationModelOptions, Credential, Gateway, GatewayList, GatewayProbeResult, McpRescanResult, McpServer,
+  ConversationDetail, ConversationListSnapshot, ConversationModelOptions, Credential,
+  Device, DeviceAuditEvent, DeviceList, DevicePairingCode,
+  Gateway, GatewayList, GatewayProbeResult, McpRescanResult, McpServer,
   ReusableConversation,
   KernelNetwork,
   McpServerDetail, McpServerPayload, Overview, ProvisionEvent, RuntimeAuth, RuntimeLatest, Skill, UpdateEvent, UpdateStatus,
@@ -23,8 +25,7 @@ import type {
   MarketKernel,
   MarketSkillList,
   MessagePart,
-  SkillDetail,
-  SkillRescanResult,
+  SkillDetail,  SkillRescanResult,
   SkillCopyAllResult,
   SkillTransferResult, TestResult,
   TitleSettings,
@@ -594,8 +595,7 @@ export const api = {
     ),
 
   /** 列表 + 正在跑的运行：后者让左侧栏知道哪些对话正在回复。 */
-  listConversations: () => request<ConversationListSnapshot>('/api/conversations'),
-  /**
+  listConversations: () => request<ConversationListSnapshot>('/api/conversations'),  /**
    * 「可复用的空对话」候选（没有消息、标题还是兜底值），最近活动的在前。
    *
    * 点「新建对话」时用它决定是复用空对话还是真开一条 —— 不用为此拉全量列表：
@@ -608,6 +608,12 @@ export const api = {
     request<void>(`/api/conversations/${id}/read`, { method: 'POST' }),
   createConversation: (body: unknown) =>
     request<Conversation>('/api/conversations', { method: 'POST', body: JSON.stringify(body) }),
+  /** 转移执行端：把这条对话交给另一台设备（写审计）。 */
+  transferConversationDevice: (id: string, deviceId: string) =>
+    request<Conversation>(`/api/conversations/${id}/device`, {
+      method: 'POST',
+      body: JSON.stringify({ device_id: deviceId }),
+    }),
   getConversation: (id: string) => request<ConversationDetail>(`/api/conversations/${id}`),
   /** 这条对话可选的模型（自定义网关取白名单；官方默认时返回空清单，界面改为手填）。 */
   getConversationModels: (id: string) =>
@@ -617,6 +623,26 @@ export const api = {
   deleteConversation: (id: string) => request<void>(`/api/conversations/${id}`, { method: 'DELETE' }),
   cancelRun: (conversationId: string) =>
     request<{ ok: boolean }>(`/api/conversations/${conversationId}/cancel`, { method: 'POST' }),
+  // ---- 设备（执行端）--------------------------------------------------
+  /** 设备列表：执行端（本机 + 远程）与已授权的客户端。 */
+  listDevices: () => request<DeviceList>('/api/devices'),
+  /** 生成一次性配对码（这台机器让别人来连我）。明文只在这一次响应里。 */
+  createDevicePairingCode: () =>
+    request<DevicePairingCode>('/api/devices/pairing-codes', { method: 'POST' }),
+  /** 登记一台远程执行端：填它的地址 + 它给的配对码。 */
+  registerRemoteDevice: (body: { endpoint: string; code: string; name?: string }) =>
+    request<Device>('/api/devices/remote', { method: 'POST', body: JSON.stringify(body) }),
+  /** 探一次远程设备（界面上「连接」按钮走这里）。 */
+  probeDevice: (id: string) =>
+    request<Device>(`/api/devices/${id}/probe`, { method: 'POST' }),
+  /** 「记住这台设备」：新建对话时默认选中它。 */
+  updateDevice: (id: string, body: { pinned?: boolean }) =>
+    request<Device>(`/api/devices/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  /** 吊销设备：令牌立刻失效。 */
+  revokeDevice: (id: string) => request<{ ok: boolean }>(`/api/devices/${id}`, { method: 'DELETE' }),
+  /** 设备的审计流水（转移执行端的记录都在这）。 */
+  fetchDeviceAudit: (id: string) =>
+    request<{ events: DeviceAuditEvent[] }>(`/api/devices/${id}/audit`),
   /**
    * 只读轨迹分页：按 `seq` 升序取 `after_seq` 之后的至多 `limit` 条。
    * `next_after_seq` 为空表示没有下一页。**只有 GET**：打开轨迹不发任何写请求。

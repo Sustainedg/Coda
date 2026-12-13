@@ -14,6 +14,8 @@ import {
   TrashIcon,
 } from '../components/Icons'
 import { TraceDrawer } from '../components/TraceDrawer'
+import { DevicePill, describeTransferError } from '../components/DevicePill'
+import { DeviceChooserModal } from '../components/DeviceChooserModal'
 import { AgentAvatar } from '../components/AgentAvatar'
 import { MascotStage } from '../components/MascotStage'
 import { TaskProgressCard } from '../components/TaskProgressCard'
@@ -27,6 +29,7 @@ import { api, ApiError, conversationFileUrl, isNetworkError, streamGet, streamPo
 import { useComposerDraft } from '../lib/composerDraft'
 import { contextRefreshKey, useContextMeter } from '../lib/contextUsage'
 import { notifyConversationsChanged, findUnusedConversation } from '../lib/conversations'
+import { sameDevice } from '../lib/devices'
 import { formatListTime } from '../lib/datetime'
 import { MediaUrlProvider, composeWithAttachments } from '../lib/media'
 import { shortPath } from '../lib/paths'
@@ -103,6 +106,8 @@ export function ChatPage() {
   const { user } = useAuth()
   /** 顶栏「新建对话」正在创建（期间按钮置灰，避免连点开出两条） */
   const [creating, setCreating] = useState(false)
+  /** 方案 07：选执行端的弹层（新建对话的第一步）。 */
+  const [devicePickerOpen, setDevicePickerOpen] = useState(false)
   /**
    * 轨迹调试抽屉是否打开。按钮显隐只由后端权威开关 `user.trace_debug` 决定
    * （设置页改它），这里只是「当前这条对话的抽屉开没开」。
@@ -715,17 +720,27 @@ export function ChatPage() {
    * 先找「从未被使用」的空对话：有就直接跳过去（标题没动过、没发过消息、输入框没草稿），
    * 连点这个按钮也不会堆出一排「新对话」；确实没有才真开一条新的。
    */
-  const startConversation = async () => {
+  /**
+   * 顶栏的「新建对话」：方案 07 —— 先选执行端，再开对话。
+   *
+   * 空对话的**执行端也要一样**才能复用（绑在别的设备上的空对话不能挪过来）。
+   */
+  const startConversation = async (deviceId?: string) => {
     if (creating) return
+    if (!deviceId) {
+      // 还没选执行端：先弹设备选择（新建对话的第一步）。
+      setDevicePickerOpen(true)
+      return
+    }
     setCreating(true)
     setError(null)
     try {
       const unused = findUnusedConversation(await api.listReusableConversations())
-      if (unused) {
+      if (unused && sameDevice(unused.device_id, deviceId)) {
         navigate(`/chat/${unused.id}`)
         return
       }
-      const conversation = await api.createConversation({})
+      const conversation = await api.createConversation({ device_id: deviceId })
       navigate(`/chat/${conversation.id}`)
     } catch (e) {
       setError(describe(e))
@@ -1071,6 +1086,26 @@ export function ChatPage() {
     [active?.id],
   )
 
+  /**
+   * 转移执行端（方案 07）：把这条对话交给另一台设备。
+   *
+   * 转移会写一条审计（后端负责），历史消息不丢 —— 丢的只是「在哪台机器上接着聊」。
+   */
+  const transferDevice = useCallback(
+    async (deviceId: string) => {
+      if (!active) return
+      try {
+        const updated = await api.transferConversationDevice(active.id, deviceId)
+        setActive(updated)
+        notifyConversationsChanged()
+        setNotice('执行端已转移')
+      } catch (e) {
+        setError(describeTransferError(e))
+      }
+    },
+    [active],
+  )
+
   return (
     <MediaUrlProvider resolver={resolveMediaUrl}>
       <div className="chat-shell">
@@ -1104,6 +1139,14 @@ export function ChatPage() {
                   >
                     <ActivityIcon size={18} />
                   </button>
+                )}
+                {/* 方案 07：会话与执行端强绑定 —— 顶栏常显「绑在哪台设备上」，
+                    点它可以转移执行端（会写一条审计）。 */}
+                {active && (
+                  <DevicePill
+                    deviceId={active.device_id}
+                    onTransfer={(deviceId) => void transferDevice(deviceId)}
+                  />
                 )}
               </div>
               <div className="chat-topbar-actions">
@@ -1416,6 +1459,18 @@ export function ChatPage() {
             onExport={(choice) => void exportChat(choice)}
           />
         </Modal>
+      )}
+
+      {/* 方案 07：新建对话的第一步 —— 选执行端。 */}
+      {devicePickerOpen && (
+        <DeviceChooserModal
+          mode="create"
+          onConfirm={(deviceId) => {
+            setDevicePickerOpen(false)
+            void startConversation(deviceId)
+          }}
+          onClose={() => setDevicePickerOpen(false)}
+        />
       )}
 
       {/* 轨迹抽屉是覆盖层的只读旁路：不卸载 ChatPage，正在跑的 SSE 与滚动位置都不丢。 */}

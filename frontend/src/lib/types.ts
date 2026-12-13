@@ -928,6 +928,56 @@ export interface ConversationParticipant {
   avatar_file?: string | null
 }
 
+/**
+ * 一台**执行端**（设备）。方案 07「新建会话先选设备」：
+ * 新建对话的第一步就是选它，选好后这条对话只在这台设备上跑。
+ *
+ * `kind`：`local` = 本机（永远在线）；`remote` = 远程设备（配对登记，探活得出在线状态）；
+ * `client` = 已授权的客户端（这台机器允许对面来发起执行）。
+ */
+export interface Device {
+  id: string
+  name: string
+  kind: 'local' | 'remote' | 'client'
+  /** 操作系统标识：windows / macos / linux / unknown（只展示） */
+  platform: string
+  status: 'online' | 'offline'
+  /** 远程设备的地址；本机设备为空 */
+  endpoint?: string | null
+  /** 设备自报的能力：内核清单等 */
+  capabilities: Record<string, unknown>
+  workspace_dir?: string | null
+  /** 「新建对话」默认选中它 */
+  pinned?: boolean
+  last_seen_at?: string | null
+  created_at?: string
+  revoked?: boolean
+}
+
+/** 设备列表（执行端 + 已授权客户端）。 */
+export interface DeviceList {
+  devices: Device[]
+  /** 本机设备的固定 id */
+  local_id: string
+}
+
+/** 配对码：明文只在生成那一次出现。 */
+export interface DevicePairingCode {
+  code: string
+  expires_at: string
+  hint: string
+}
+
+/** 设备审计流水的一行。 */
+export interface DeviceAuditEvent {
+  id: string
+  action: string
+  detail: string
+  conversation_id?: string | null
+  device_id?: string | null
+  created_at: string
+}
+
 export interface Conversation {
   id: string
   title: string
@@ -948,6 +998,8 @@ export interface Conversation {
   agent_type_id?: string | null
   /** 智能体配置的默认模型（对话未单独指定时，输入框上显示它 + 「默认」标签） */
   agent_model?: string | null
+  /** 绑定的执行端（设备 id）；为空 = 本机。顶栏据此显示「绑定：…」胶囊 */
+  device_id?: string | null
   message_count: number
   /** 最后一条是已完成的 AI 回复、且晚于用户最后一次打开它的时间（列表接口算出来） */
   unread?: boolean
@@ -976,6 +1028,8 @@ export interface ReusableConversation {
   title: string
   /** 恒为 0：能被列进来的对话必然一条消息都没发过 */
   message_count: number
+  /** 绑定的执行端（设备 id）；为空 = 本机。复用前要确认它与新选的一致 */
+  device_id?: string | null
 }
 
 /**

@@ -37,6 +37,7 @@ api/                路由 · Pydantic 校验 · SSE 封装 · HTTP 状态码   
         │
 collab/             协作域（旁路）：编排图 · 工单协议 · 波次并行引擎 · 运行 API
 im/                 IM 域（旁路）：连接登记 · 配对 · 平台适配器（叶子）· 运行桥
+devices/            设备域（叶子）：执行端登记 · 配对 · 审计 · 远程转发（api 与 runtime 都可依赖）
         │
 runtime/service.py  编排：对话→智能体→适配器（网关解密密钥与地址）、能力决策、历史回放、落库
 runtime/runner.py   执行：起子进程 / 发 HTTP、逐行/逐块转事件、双向 stdin 代写、超时、取消、脱敏

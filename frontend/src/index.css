@@ -3582,3 +3582,65 @@ code, pre, .mono { font-family: var(--mono); }
 @media (max-width: 1000px) {
   .agent-setup-layout { grid-template-columns: 176px minmax(0, 1fr); }
 }
+
+/* ---------- 设备（执行端）----------
+   方案 07「新建会话先选设备」：设备是执行端，不是设置项 ——
+   新建对话第一步就选它，聊天页顶栏常显「绑在哪台设备上」，换机器走「转移执行端」。
+   颜色一律走变量，浅色主题自动跟着换。 */
+.device-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 10px; border-radius: 20px;
+  border: 1px solid var(--border); background: var(--bg-hover);
+  color: var(--text-muted); font: inherit; font-size: 11.5px; font-weight: 550;
+  cursor: pointer;
+}
+.device-pill:hover { color: var(--text); border-color: var(--border-strong); }
+.device-pill.offline { color: var(--warn); border-color: rgba(251, 191, 36, 0.35); }
+.device-pill .device-pill-hint { color: var(--text-dim); font-size: 10.5px; }
+/* 在线 / 离线圆点：状态永远看得见（设计原则 3）。 */
+.device-pill .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-dim); }
+.device-pill .status-dot.online { background: var(--ok); }
+.device-pill .status-dot.offline { background: var(--warn); }
+
+.device-chooser .modal-body { display: flex; flex-direction: column; gap: 12px; }
+.device-chooser .modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.device-chooser-foot-actions { display: flex; align-items: center; gap: 8px; }
+
+.device-options { display: flex; flex-direction: column; gap: 8px; }
+.device-option {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  padding: 10px 12px; border-radius: 12px;
+  border: 1px solid var(--border); background: var(--bg-input);
+  color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.device-option:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+.device-option.selected { border-color: var(--brand); background: var(--brand-soft); }
+.device-os {
+  width: 34px; height: 34px; flex: none; border-radius: 10px;
+  display: grid; place-items: center;
+  background: var(--bg-hover); color: var(--text-muted);
+}
+.device-option.selected .device-os { color: var(--brand); }
+.device-option-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.device-option-main b { font-size: 13px; font-weight: 600; }
+.device-option-main small { color: var(--text-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-option .status-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--text-dim); }
+.device-option .status-dot.online { background: var(--ok); }
+.device-option .status-dot.offline { background: var(--warn); }
+/* 「记住这台设备」：新建对话时默认选中它。 */
+.device-pin { flex: none; font-size: 14px; color: var(--text-dim); cursor: pointer; padding: 0 2px; }
+.device-pin:hover { color: var(--star); }
+.device-pair-entry { align-self: flex-start; }
+.device-pair-form {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 12px; border-radius: 12px;
+  border: 1px dashed var(--border-strong); background: var(--bg-input);
+}
+.device-pair-form label { display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; color: var(--text-muted); }
+.device-pair-form input {
+  padding: 8px 10px; border-radius: 9px; border: 1px solid var(--border);
+  background: var(--bg-elevated); color: var(--text); font: inherit; font-size: 12.5px;
+}
+.device-pair-form input:focus { outline: none; border-color: var(--brand); }
+.device-pair-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.device-pair-tip { font-size: 11px; margin: 0; }

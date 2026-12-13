@@ -10,6 +10,7 @@ from . import (
     backup,
     conversations,
     credentials,
+    devices,
     gateways,
     mcp,
     model_gateway,
@@ -36,6 +37,7 @@ api_router.include_router(skills.router)
 api_router.include_router(mcp.router)
 api_router.include_router(skillhub.router)
 api_router.include_router(runtimes.router)
+api_router.include_router(devices.router)
 api_router.include_router(conversations.router)
 api_router.include_router(runs.router)
 api_router.include_router(usage.router)

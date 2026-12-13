@@ -14,6 +14,8 @@ from sqlmodel import select
 from .. import attachments
 from ..agents import get_agent
 from ..db import get_session
+from ..devices import service as device_service
+from ..devices.service import DeviceError
 from ..models import AgentProfile, Conversation, Gateway, Message, TraceEvent, User
 from ..persona import compose_system_prompt
 from ..runtime import context as context_service
@@ -44,6 +46,7 @@ from ..runtime.service import (
 from ..schemas import (
     AttachmentUpload,
     ConversationCreate,
+    ConversationDeviceUpdate,
     ConversationRead,
     ConversationUpdate,
     MessageRead,
@@ -95,6 +98,7 @@ def _conversation_read(
         agent_avatar_file=profile.avatar_file if profile else None,
         agent_type_id=profile.type_id if profile else None,
         agent_model=profile.model if profile else None,
+        device_id=conversation.device_id,
         message_count=count,
         unread=unread,
         participants=[participant_brief(p) for p in (participants or [])],
@@ -209,7 +213,10 @@ async def list_reusable_conversations(
     rows = (await session.execute(query)).scalars().all()
     return {
         "items": [
-            {"id": row.id, "title": row.title, "message_count": 0} for row in rows
+            # 带出绑定的执行端：前端复用空对话前要确认「执行端也一样」，
+            # 绑在别的设备上的空对话不能挪过来（那会把「在哪台机器上干活」弄错）。
+            {"id": row.id, "title": row.title, "message_count": 0, "device_id": row.device_id}
+            for row in rows
         ]
     }
 
@@ -261,6 +268,15 @@ async def create_conversation(
         require_owned(profile, user)
     conversation = new_conversation(profile, payload.title, payload.workspace_dir)
     conversation.owner_id = owner_id_for(user)
+    # 方案 07：新建对话的第一步就是选执行端。这里把它落到对话上（不传 = 本机）。
+    if payload.device_id:
+        try:
+            choice = await device_service.resolve_device(
+                session, payload.device_id, owner_id_for(user)
+            )
+        except DeviceError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        conversation.device_id = choice.device_id
     session.add(conversation)
     await session.commit()
     await session.refresh(conversation)
@@ -447,6 +463,63 @@ async def update_conversation(
     await session.refresh(conversation)
     profile = await _related(session, conversation)
     return _conversation_read(conversation, profile).model_dump()
+
+
+@router.post("/{conversation_id}/device")
+async def transfer_device(
+    conversation_id: str,
+    payload: ConversationDeviceUpdate,
+    session: AsyncSession = Depends(get_session),
+    user: Annotated[User, Depends(current_user)] = None,
+) -> dict:
+    """转移执行端：把这条对话交给另一台设备（方案 07 的「转移」动作）。
+
+    转移会写一条审计（谁把哪条对话从哪台挪到了哪台）。已有消息不会丢 ——
+    历史一直在库里；丢的只是「在哪台机器上接着聊」这件事，所以要显式转移。
+    """
+    conversation = await _owned_conversation(conversation_id, session, user)
+    if registry.active_for(conversation_id):
+        raise HTTPException(status_code=409, detail="这条对话正在运行，先停止或等它结束再转移")
+    previous = conversation.device_id
+    try:
+        choice = await device_service.resolve_device(
+            session, payload.device_id, owner_id_for(user)
+        )
+    except DeviceError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    target = choice.device_id
+    if target != previous:
+        # 换设备 = 换执行环境：远端那条对话的 id 属于另一台机器，不能再续接。
+        conversation.device_session_id = None
+    conversation.device_id = target
+    conversation.updated_at = datetime.now(timezone.utc)
+    session.add(conversation)
+    await session.commit()
+    await session.refresh(conversation)
+    await device_service.record_audit(
+        session,
+        owner_id_for(user),
+        action="transfer",
+        # 审计行指向**真实的设备**：自动路由没有具体设备，就记空。
+        device_id=choice.device.id if choice.device is not None else None,
+        conversation_id=conversation.id,
+        detail=(
+            f"从「{await _device_label(session, previous)}」"
+            f"转移到「{await _device_label(session, target)}」"
+        ),
+    )
+    profile = await _related(session, conversation)
+    return _conversation_read(conversation, profile).model_dump()
+
+
+async def _device_label(session: AsyncSession, device_id: str | None) -> str:
+    """设备 id 的可读名字：没有绑定（或是本机）就是「本机」，自动路由另说。"""
+    if not device_id or device_id == device_service.LOCAL_DEVICE_ID:
+        return "本机"
+    if device_id == device_service.AUTO_DEVICE_ID:
+        return "自动路由"
+    device = await device_service.get_device(session, device_id)
+    return device.name if device is not None else device_id
 
 
 @router.delete("/{conversation_id}", status_code=204)

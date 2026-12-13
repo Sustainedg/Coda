@@ -28,12 +28,14 @@ from .bootstrap import (
     backfill_ownership,
     ensure_default_agent,
     ensure_desktop_owner,
+    ensure_local_device,
     migrate_legacy_runtime_ids,
     seed_if_empty,
     seed_initial_admin,
 )
 from . import model_catalog
 from .db import SessionLocal, init_db
+from .devices import service as device_service
 from .runtime import agent_memory
 from .runtime import availability as availability_service
 from .runtime import custom_kernels
@@ -211,6 +213,9 @@ async def lifespan(app: FastAPI):
         # 老部署把「知识库」藏在手工 MCP 分配里：升级后迁到智能体字段，只跑一次。
         await backfill_agent_memory(session)
         mark("backfill_agent_memory")
+        # 本机设备（执行端）：对话默认绑在它上面，界面上「本机」那一行永远在。
+        await ensure_local_device(session, [definition.id for definition in all_agents()])
+        mark("ensure_local_device")
         # 共享知识库用常驻 HTTP MCP：有智能体启用就先在后台预热，第一轮也不用等冷启动。
         shared_memory_enabled = (
             await session.execute(
@@ -250,12 +255,20 @@ async def lifespan(app: FastAPI):
     )
     # 启用知识库的智能体项目补登记：修早期漏登记 / config 有但索引层没有的项目。
     memory_projects_task = asyncio.create_task(agent_memory.ensure_enabled_projects())
+    # 设备探活：定期探远程设备（在线 / 离线是探出来的），并刷新本机能力清单。
+    device_task = asyncio.create_task(
+        device_service.scheduler(lambda: sorted(definition.id for definition in all_agents()))
+    )
     try:
         yield
     finally:
         detector.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await detector
+        if not device_task.done():
+            device_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await device_task
         if not catalog_task.done():
             catalog_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

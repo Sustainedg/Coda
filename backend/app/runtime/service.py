@@ -19,6 +19,9 @@ from ..agents import AgentContext, AgentDefinition, EventType, Runtime, get_agen
 from ..agents.events import AgentEvent, error, log, run_finished
 from ..attachments import AttachmentError, attachment_relative_path, compose_with_attachments
 from ..db import SessionLocal
+from ..devices import dispatch as device_dispatch
+from ..devices import service as device_service
+from ..devices.tables import Device
 from ..image_ingest import ingest_images
 from ..models import AgentProfile, Conversation, Gateway, Message
 from ..persona import compose_system_prompt
@@ -33,7 +36,7 @@ from .credentials import decrypt_for_profile
 from .gateway import GatewayBinding, bind_gateway, bind_recording
 from .manager import ActiveRun, registry
 from .mcp import prepare_mcp_home
-from .runner import run_secrets, stream_run
+from .runner import resolve_timeout_limit, run_secrets, stream_run
 from .skills import prepare_skill_home
 from .trace import TraceRecorder
 
@@ -122,6 +125,11 @@ class PreparedRun:
     #: 本轮任务卡的 MCP 绑定 id；为 None 表示走围栏通道或本轮不建卡。
     #: 收尾时据此判断「是否已通过 MCP 写过卡」并吊销令牌。
     mcp_task_context_id: str | None = None
+    #: 本轮跑在哪台**远程设备**上；为 None = 跑在本机（升级前的行为）。
+    #: 非空时这一轮不生成本机子进程，而是把请求转发给那台设备（见 ``devices/dispatch.py``）。
+    remote_device: Device | None = None
+    #: 远程执行的状态（远端对话 id / 远端 run id）：转发时填，事后读出来续接下一轮。
+    remote_state: "device_dispatch.RemoteRun | None" = None
 
 
 class ConfigurationError(Exception):
@@ -583,6 +591,21 @@ async def prepare_run(
         persist_session = True
         home_scope = None
 
+    #: 这条对话绑在哪台执行端上（方案 07）：本机照旧；远程设备走「转发」路径。
+    device = await _bound_device(session, conversation, kernel_type_id=definition.id)
+    if device is not None and device.kind == "remote":
+        if summon_profile_id:
+            raise ConfigurationError("绑在远程设备上的对话暂不支持 @ 召唤")
+        return await prepare_remote_run(
+            session,
+            conversation,
+            payload,
+            profile,
+            definition,
+            device,
+            trace_enabled=trace_enabled,
+        )
+
     #: 只有「主场运行 + 持久会话 + MCP 内核 + 灰度开关打开」才挂任务卡 MCP。
     mcp_task_card_enabled = bool(
         persist_session
@@ -774,6 +797,139 @@ async def prepare_run(
         raise
 
 
+async def _bound_device(
+    session: AsyncSession,
+    conversation: Conversation,
+    kernel_type_id: str | None = None,
+) -> Device | None:
+    """这条对话绑定的执行端；``None`` = 本机。
+
+    强绑定的语义：**绑了就只能在它上面跑**。设备被吊销或离线时直接报错，
+    绝不悄悄退回本机 —— 那会让「这条对话在哪台机器上干活」变得没准头。
+
+    绑的是 ``"auto"``（自动路由）时按能力与在线状态挑一台：本机优先。
+    """
+    if not conversation.device_id:
+        return None
+    if conversation.device_id == device_service.AUTO_DEVICE_ID:
+        return await device_service.pick_online_device(
+            session, conversation.owner_id, kernel_type_id=kernel_type_id
+        )
+    device = await session.get(Device, conversation.device_id)
+    if device is None:
+        raise ConfigurationError("这条对话绑定的设备已经不在了，请先转移执行端")
+    if device.revoked_at is not None:
+        raise ConfigurationError(f"设备「{device.name}」已被吊销，请先转移执行端")
+    if device.kind == "remote" and not device_service.is_online(device):
+        raise ConfigurationError(
+            f"设备「{device.name}」当前离线，等它连上再发消息（或先转移执行端）"
+        )
+    return device
+
+
+async def prepare_remote_run(
+    session: AsyncSession,
+    conversation: Conversation,
+    payload: Any,
+    profile: AgentProfile,
+    definition: AgentDefinition,
+    device: Device,
+    *,
+    trace_enabled: bool = False,
+) -> PreparedRun:
+    """为「绑在远程设备上的对话」准备一轮。
+
+    本机只做三件事：**留一份消息副本**（本地界面照常显示历史）、**记一次运行**
+    （取消 / 围观照常）、**把请求组装好**。真正干活的是那台设备 ——
+    它的智能体、网关凭据、工作目录全在它自己那边，本机一个密钥都不碰。
+    """
+    content = getattr(payload, "content", "") or ""
+    attachments = getattr(payload, "attachments", None) or []
+    if attachments:
+        # 附件落在本机工作目录，远端读不到：先照常校验路径，再明说，别让用户以为图传过去了。
+        workspace = resolve_workspace(conversation)
+        for item in attachments:
+            resolve_attachment(item, workspace)
+        content = (
+            f"{content}\n\n"
+            f"（这一轮带了 {len(attachments)} 个附件，但附件留在本机工作目录，远程设备读不到。）"
+        )
+
+    existing = (
+        await session.execute(
+            select(Message)
+            .where(Message.conversation_id == conversation.id)
+            .order_by(Message.created_at)
+        )
+    ).scalars().all()
+    turn_index = sum(1 for row in existing if row.role == "user")
+
+    user_message = Message(conversation_id=conversation.id, role="user", content=content)
+    session.add(user_message)
+    assistant_message = Message(
+        conversation_id=conversation.id,
+        role="assistant",
+        content="",
+        status="streaming",
+        agent_profile_id=profile.id,
+    )
+    session.add(assistant_message)
+
+    title_pending = conversation.title in (DEFAULT_TITLE, "")
+    if title_pending and content.strip():
+        conversation.title = content.strip().splitlines()[0][:80]
+    conversation.updated_at = datetime.now(timezone.utc)
+
+    await session.commit()
+    await session.refresh(user_message)
+    await session.refresh(assistant_message)
+
+    run = registry.register(
+        conversation.id,
+        profile.name,
+        conversation.owner_id,
+        agent_profile_id=profile.id,
+        agent_avatar=profile.avatar,
+        agent_avatar_preset=profile.avatar_preset,
+    )
+    run.user_message_id = user_message.id
+    run.assistant_message_id = assistant_message.id
+
+    #: 远端那台机器自己挑智能体、网关与凭据；本机的上下文只是「把这一轮说清楚」。
+    ctx = AgentContext(
+        agent_id=profile.id,
+        agent_name=profile.name,
+        model=conversation.model,
+        workspace_dir=device.workspace_dir,
+        prompt=content,
+        credentials={},
+    )
+    trace = await _start_trace(
+        session,
+        conversation=conversation,
+        run=run,
+        ctx=ctx,
+        turn_index=turn_index,
+        user_message_id=user_message.id,
+        trace_enabled=trace_enabled,
+    )
+    return PreparedRun(
+        conversation=conversation,
+        profile=profile,
+        gateway=None,
+        definition=definition,
+        ctx=ctx,
+        run=run,
+        user_message=user_message,
+        assistant_message=assistant_message,
+        title_pending=title_pending,
+        persist_session=True,
+        trace=trace,
+        remote_device=device,
+        remote_state=device_dispatch.RemoteRun(),
+    )
+
+
 async def _start_trace(
     session: AsyncSession,
     *,
@@ -948,6 +1104,36 @@ def _publish_task_card(prepared: PreparedRun, card: Any) -> None:
     )
 
 
+def _remote_stream(prepared: PreparedRun) -> AsyncIterator[AgentEvent]:
+    """把这一轮转发给绑定的远程设备，产出本机形态的事件。
+
+    请求里只有「要干什么」：内核类型、这一轮的话、对话标题、远端那条对话的 id。
+    凭据、人格、技能、MCP 全在远端自己那边 —— 本机一个密钥都不往外送。
+    """
+    device = prepared.remote_device
+    if device is None:  # pragma: no cover - 调用方已判过
+        raise ConfigurationError("这一轮没有绑定远程设备")
+    token = device_service.device_token(device)
+    if not token:
+        raise ConfigurationError(f"设备「{device.name}」的令牌缺失，请重新配对")
+    request = device_dispatch.RemoteRequest(
+        endpoint=device.endpoint or "",
+        token=token,
+        agent_type_id=prepared.definition.id,
+        prompt=prepared.ctx.prompt,
+        title=prepared.conversation.title,
+        model=prepared.conversation.model,
+        workspace_dir=device.workspace_dir,
+        conversation_id=prepared.conversation.device_session_id,
+    )
+    return device_dispatch.stream_remote_run(
+        request,
+        cancel_event=prepared.run.cancel_event,
+        timeout_seconds=resolve_timeout_limit(prepared.run),
+        state=prepared.remote_state,
+    )
+
+
 async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIterator[AgentEvent]:
     """执行运行、产出事件，并把最终状态写入数据库。"""
     text_parts: list[str] = []
@@ -1008,7 +1194,10 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
 
     #: 显式持有事件流：消费端被取消时，下面的 finally 要主动 aclose，
     #: 才能立刻执行 API 内核 `stream()` 的 finally（关 MCP 子进程 / HTTP 连接）。
-    stream = stream_run(prepared.definition, prepared.ctx, prepared.run)
+    if prepared.remote_device is not None:
+        stream = _remote_stream(prepared)
+    else:
+        stream = stream_run(prepared.definition, prepared.ctx, prepared.run)
     try:
         async for event in stream:
             # 采集是旁路：工具事件在这里统一落轨迹（两条 runtime 汇合后唯一的稳定位置）。
@@ -1217,6 +1406,9 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
             # 内核窗口（模型真正的上限）：落库后「自动」模式下限跟随它。
             prepared.conversation.context_kernel_window_tokens = kernel_window
         prepared.conversation.updated_at = datetime.now(timezone.utc)
+        # 远端那条对话的 id：记下来，下一轮转发时带回去就能续上远端的历史与内核会话。
+        if prepared.remote_state is not None and prepared.remote_state.conversation_id:
+            prepared.conversation.device_session_id = prepared.remote_state.conversation_id
         session.add(message)
         session.add(prepared.conversation)
         committed = False
@@ -1298,6 +1490,11 @@ async def regenerate_last(
 ) -> PreparedRun:
     """用当前智能体配置重跑最近一轮用户消息。"""
     conversation = await _load(session, Conversation, conversation_id)
+    # 绑在远程设备上的对话，重生成要走远端那条链路（远端要丢掉上一轮再跑），
+    # 这条路还没做 —— 与其悄悄在本机跑（强绑定就破了），不如明说。
+    device = await session.get(Device, conversation.device_id) if conversation.device_id else None
+    if device is not None and device.kind == "remote":
+        raise ConfigurationError("绑在远程设备上的对话暂不支持重新生成，先转移执行端再试")
     rows = (
         await session.execute(
             select(Message)

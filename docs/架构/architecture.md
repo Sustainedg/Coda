@@ -803,11 +803,13 @@ agent_credentials(agent_profile_id→agent_profiles, credential_id→credentials
 conversations(id, title, agent_profile_id→agent_profiles, session_id, workspace_dir, model, archived,
               last_read_at, context_summary, context_compacted_count, context_compacted_at,
               context_kernel_compacted_at, context_kernel_window_tokens, owner_id,
-              created_at, updated_at)
+              device_id, device_session_id, created_at, updated_at)
               # last_read_at 为空 = 升级前的旧对话，一律当已读
               # context_summary / context_compacted_count 是自动压缩的摘要与已折叠条数（原文仍全在 messages）
               # context_kernel_compacted_at = 内核原生压缩的时刻（让压缩前的窗口快照失效）
               # context_kernel_window_tokens = 内核上报的真实窗口（上限「自动」模式跟随它）
+              # device_id = 绑定的执行端（设备 id）：空 = 本机，auto = 自动路由
+              # device_session_id = 远端那条对话的 id（转发时带回去续接远端历史）
 messages(id, conversation_id→conversations, role, content, parts JSON, usage JSON, usage_protocol,
          status, error, agent_profile_id, context_tokens, context_snapshot_at)
                                # usage_protocol = 该 usage 快照的 wire 协议（老行为空 = 按字段兜底）
@@ -855,6 +857,18 @@ mcp_servers(id, name, slug, description, type_id(空=平台通用), source_kind(
             env_encrypted JSON, headers_encrypted JSON, enabled, available, note,
             discovered_at, updated_at, deleted_at, owner_id)
 agent_mcp_servers(agent_profile_id→agent_profiles, mcp_server_id→mcp_servers，复合主键 + position)
+
+-- 设备域（执行端，见 docs/功能文档/device-entry.md）
+devices(id, owner_id, name, platform, kind(local|remote|client), endpoint,
+        token_hash, token_encrypted, capabilities JSON, workspace_dir, status, last_seen_at,
+        pinned, created_at, updated_at, revoked_at)
+        # 本机是固定 id="local"（永远在线、无令牌）；remote = 我能向它转发；
+        # client = 执行方记下的「谁可以向我发起执行」
+        # token_encrypted 是发起方持有的令牌（加密落库）；token_hash 是执行方校验用的哈希
+device_pairing_codes(id, owner_id, code_hash UNIQUE, created_at, expires_at, used_at)
+        # 一次性配对码（6 位数字、5 分钟 TTL）；只存哈希
+device_audit_events(id, owner_id, device_id, conversation_id, action, detail, created_at)
+        # 绑定 / 转移 / 吊销 / 配对的流水
 
 -- 框架层内部表（缓存 / 平台键值 / 网络设置）
 runtime_status(type_id PRIMARY KEY, installed, version, detail, checked_at)
@@ -989,6 +1003,25 @@ im_chats(id, connection_id→im_connections, chat_key, kind(direct|group), title
 - **前端**：`components/AuthGate.tsx` 是唯一入口 —— 未登录显示 `LoginScreen`，登录后
   桌面侧边栏 / 移动抽屉显示当前账号；个人资料与用户管理两端共用
   `AccountPanel` / `UserAdminPanel`。
+
+### 7.2 设备域（执行端）
+
+设备 = 一台跑对话的机器。对话与它**强绑定**：这一轮真的跑在它上面。
+交互取自 `demo/device-entry-design` 的方案 07（新建会话先选设备），完整说明见
+`docs/功能文档/device-entry.md`。
+
+- **分层**：设备域（`app/devices/`）是**叶子层**，与 `app.egress` / `app.credentials` 同级 ——
+  `api` 层与 `runtime` 层都可以依赖它，它不依赖它们（守卫测试
+  `tests/test_devices_architecture.py` 盯着）。转发客户端 `devices/dispatch.py` 只依赖
+  `httpx` 与事件协议。
+- **本机**是固定 id `local` 的一行设备（启动时幂等登记，永远在线）。
+  对话没绑设备（老数据）时按本机处理，行为与升级前完全一致。
+- **远程设备**经配对登记：执行方签发 `dev_` 令牌（一次性配对码换，5 分钟 TTL、
+  按 IP 限流），发起方加密持有令牌。转发时请求里只有「要干什么」，
+  人格 / 网关凭据 / 技能 / MCP 全在执行方自己那边。
+- **在线状态靠探活**：后台定期拉对面的 `/api/devices/info`，拉得到就算在线；
+  超时按离线算。绑着的设备掉线时**不**退回本机，而是报错并提示转移 —— 强绑定的保证。
+- **转移执行端写审计**（`device_audit_events`），历史消息留在库里不丢。
 
 ## 8. 扩展点
 

@@ -34,6 +34,7 @@
 | [`collab-parallel.md`](功能文档/collab-parallel.md) | 协作波次并行：调度规则、并发安全、失败恢复 |
 | [`collab-guide.html`](功能文档/collab-guide.html) | 协作机制图文版（浏览器直接打开） |
 | [`记忆系统.md`](功能文档/记忆系统.md) | Basic Memory 的设置面板、配置项、安装引导与分层边界 |
+| [`device-entry.md`](功能文档/device-entry.md) | 设备入口（执行端）：新建对话先选设备、绑定与转移、配对、远程执行与审计 |
 
 ---
 

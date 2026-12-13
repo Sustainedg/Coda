@@ -8,6 +8,7 @@ import {
   sortConversationsByRecent,
 } from '../../lib/conversations'
 import { formatListTime } from '../../lib/datetime'
+import { sameDevice } from '../../lib/devices'
 import type { Conversation, AgentProfile } from '../../lib/types'
 import { sameConversationList, useAutoRefresh } from '../../lib/useAutoRefresh'
 import { describeError } from '../util'
@@ -16,6 +17,7 @@ import { UserAvatar } from '../../components/UserAvatar'
 import { AgentAvatar } from '../../components/AgentAvatar'
 import { ConversationAvatar } from '../../components/ConversationAvatar'
 import { NavIcon, LogoutIcon, PlusIcon, SettingsIcon, type NavIconName } from '../../components/Icons'
+import { MobileDeviceSheet } from './MobileDeviceSheet'
 
 /**
  * 抽屉上半部分的主导航：对应曾经固定在底部的 Tab（「对话」是回聊天页的入口）。
@@ -68,6 +70,10 @@ export function MobileDrawer({ open, onClose, version }: Props) {
    * 只有还没设过默认（且可选智能体不止一个）时才退回来让用户挑一个。
    */
   const [pickerOpen, setPickerOpen] = useState(false)
+  /** 方案 07：选执行端的弹层（新建对话的第一步）。 */
+  const [deviceSheetOpen, setDeviceSheetOpen] = useState(false)
+  /** 已经选好的执行端（选完设备、还要挑智能体时先记着）。 */
+  const [pendingDeviceId, setPendingDeviceId] = useState<string | undefined>(undefined)
   /** 左下角账号菜单：平时只有头像 + 用户名，点开才有「设置 / 退出登录」 */
   const [accountOpen, setAccountOpen] = useState(false)
 
@@ -120,24 +126,31 @@ export function MobileDrawer({ open, onClose, version }: Props) {
    * 不带智能体 = 用「默认智能体」（智能体卡片右上角那颗五角星），工作目录也先留空
    * （进去后在输入框上方那两个小图标里随时改）—— 所以点一下「＋ 新建」就能直接说话。
    *
-   * 真开新对话之前先找一条「从未被使用」的空对话（没发过消息、标题没动过、输入框没
-   * 草稿）：有就直接跳过去，连点也不会堆出一排「新对话」。用户在挑选器里明确点了某个
-   * 智能体时跳过这步 —— 人家点名要「跟这个人」开一条新的。
+   * 方案 07：执行端是**新建的第一步** —— 选完设备才开对话；
+   * 空对话的**执行端也要一样**才能复用（绑在别的设备上的空对话不能挪过来）。
    */
-  const start = async (agentId?: string) => {
+  const start = async (agentId?: string, deviceId?: string) => {
     setCreating(true)
     setError(null)
     try {
+      if (!deviceId) {
+        // 还没选执行端：先弹设备选择（新建对话的第一步）。
+        setDeviceSheetOpen(true)
+        return
+      }
       if (!agentId) {
         const unused = findUnusedConversation(conversations)
-        if (unused) {
+        if (unused && sameDevice(unused.device_id, deviceId)) {
           setPickerOpen(false)
           onClose()
           navigate(`/chat/${unused.id}`)
           return
         }
       }
-      const conversation = await api.createConversation({ agent_profile_id: agentId })
+      const conversation = await api.createConversation({
+        agent_profile_id: agentId,
+        device_id: deviceId,
+      })
       setPickerOpen(false)
       onClose()
       navigate(`/chat/${conversation.id}`)
@@ -227,7 +240,7 @@ export function MobileDrawer({ open, onClose, version }: Props) {
                         key={agent.id}
                         className="m-item"
                         disabled={creating}
-                        onClick={() => void start(agent.id)}
+                        onClick={() => void start(agent.id, pendingDeviceId)}
                       >
                         <AgentAvatar avatar={agent.avatar} avatarPreset={agent.avatar_preset} avatarFile={agent.avatar_file} agentId={agent.id} size={34} />
                         <span className="m-item-main">
@@ -380,6 +393,18 @@ export function MobileDrawer({ open, onClose, version }: Props) {
           </div>
         </div>
       </aside>
+      {/* 方案 07：新建对话的第一步 —— 选执行端。 */}
+      {deviceSheetOpen && (
+        <MobileDeviceSheet
+          mode="create"
+          onConfirm={(deviceId) => {
+            setDeviceSheetOpen(false)
+            setPendingDeviceId(deviceId)
+            void start(undefined, deviceId)
+          }}
+          onClose={() => setDeviceSheetOpen(false)}
+        />
+      )}
     </div>
   )
 }

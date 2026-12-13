@@ -32,6 +32,7 @@
 | MCP | MCP 服务器（stdio/http/sse）统一编目进 `mcp_servers` 表：平台可新建「通用」服务器，各内核配置里的只读收录；**只能通过智能体分配生效**（`agent_mcp_servers`）。平台内置服务器（`builtin_key` 非空，声明在 `app/builtin_mcp.py`：图片生成 / 系统管理 / 任务进度卡）启动时逐用户播种、连接方式由平台维护（详见 `docs/架构/architecture.md` §6） |
 | 协作域 | `backend/app/collab/` —— 多智能体「工单」协作（可视化编排 + 波次并行引擎，默认串行），独立于对话域，见 `docs/计划任务/collaboration-design.md` |
 | IM 域 | `backend/app/im/` —— 把智能体连到聊天软件（Telegram / 飞书 / 钉钉 / 企业微信 / QQ / Discord / Slack / 微信个人号）；入口在每个智能体设定页的「IM」标签，见 `docs/功能文档/im.md` |
+| 设备域 | `backend/app/devices/` —— **执行端**（设备）：对话与它强绑定，新建对话先选设备；本机 + 经配对登记的远程 Coda。**叶子层**（与 `egress`/`credentials` 同级），见 `docs/功能文档/device-entry.md` |
 
 ---
 
@@ -97,6 +98,7 @@
  │                 metering(用量归一化) · builtin/*(实现)             │
  ├───────────────────────────────────────────────────────────────────┤
  │ models/db · schemas · settings · security · auth/auth_deps · attachments · persona · builtin_mcp · bootstrap│
+ │ devices（叶子域：执行端登记/配对/转发，api 与 runtime 都可依赖它）· egress · credentials │
  └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -614,6 +616,7 @@ curl -s http://127.0.0.1:8010/api/health
 | `frontend/public/m/*`（manifest / Service Worker）· `public/icons/*` | `main.py:resolve_spa_target` 的前缀分派；应用图标由 `scripts/gen_icons.py` 重新生成（`tests/test_frontend_assets.py` 会核对），母版位图在 `assets/brand/`；`public/icons/kernels/*.svg` 是各内核的品牌图，属于适配器声明，不归生成脚本管；**改了图标要同步 `components/BrandMark.tsx`**（界面品牌标直接用同一张品牌图，位图自带品牌色） |
 | 内核图标（`public/icons/kernels/*`） | 图形本身是手工 / 厂商产物；但要**内嵌**进前端包（图标秒显，运行期不读外部路径）：改完图形跑 `python3 scripts/gen_kernel_logos.py` 重新生成 `frontend/src/lib/kernelLogos.ts`（`tests/test_frontend_assets.py` 会核对）。取地址统一走 `frontend/src/lib/kernelIcons.ts`（内嵌清单 + 内存缓存 + 预解码），别在页面里直接写 `/icons/kernels/...` |
 | `im/*`（IM 域） | `pytest tests/test_im.py` + `tests/test_im_architecture.py`（分层 / 平台元数据 / 归属）；新增平台只加 `base.PLATFORMS` 一条 + `platforms/` 一个模块；IM 表加列登记 `im/tables.py` 的 `ADDITIVE_COLUMNS`；碰运行层只能改 `bridge.py`；同步 `docs/功能文档/im.md` |
+| `devices/*`（设备域） | `pytest tests/test_devices.py tests/test_devices_architecture.py`（领域逻辑 + 分层守卫）；设备表是新表，对话的 `device_id` / `device_session_id` 是后加列（登记 `models.ADDITIVE_COLUMNS`）；设备域是**叶子层**，只能依赖 `agents.events` 与 `models/db/security/settings`；远程执行入口留在 `api/devices.py`（要用运行层），转发客户端 `dispatch.py` 只依赖 `httpx` 与事件协议；同步 `docs/功能文档/device-entry.md` |
 | `collab/*`（协作域） | `pytest tests/test_collab_architecture.py`（分层守卫）；新增表要在 `db.init_db` 注册；给协作表**加列**必须登记 `collab/tables.py` 的 `ADDITIVE_COLUMNS`（旧库不会被 `create_all` 补列）；碰执行层只能改 `execution.py`；节点级技能 / MCP 覆盖走 `NodeSpec.skill_ids` / `mcp_ids` + `runtime` 各查询函数的 `override_ids`（不写回智能体配置）；同步 `docs/计划任务/collaboration-design.md` |
 | 版本号 | **同步改两处**：`backend/app/__init__.py` 的 `__version__`（唯一版本源）与 `desktop/package.json` 的 `version`（去 V 同号；`release.sh` 与桌面 CI 双向校验，漏改直接发不了版）；见 §11 |
 | `desktop/*`（桌面域） | 物理隔离：不进 `scripts/test.sh` 主干，验证走 `cd desktop && npm run build`（含 `check:runtimes`）与 CI 冒烟；改 `backend/requirements.txt` / `frontend` 构建产物会改变其打包输入，发版前确认桌面 CI 绿；约定见 `docs/说明/desktop.md` |

@@ -92,8 +92,8 @@ Electron 主进程（薄壳）
 - **默认只监听 127.0.0.1**；「允许局域网访问」开关（连接管理器窗口 →「允许局域网访问」）
   打开后才额外监听 `0.0.0.0`，开关存在 `desktop-settings.json`，**重启应用生效**。
 - 后端侧有一道闸门（`backend/app/lan_guard.py`）：非回环来源**只**放行设备域的少量接口
-  （`/api/devices/info`、`/api/devices/pair`、`/api/devices/runs`、探活），
-  登录 / 对话 / 凭据这些接口一律 403 —— 「开着」≠「把整个平台暴露出去」。
+  （`/api/devices/info`、`/api/devices/pair`、`/api/devices/runs`、`/api/devices/agents`、
+  探活），登录 / 对话 / 凭据这些接口一律 403 —— 「开着」≠「把整个平台暴露出去」。
 - 令牌按 `senderFrame.url` 的 origin 发放：本机页面给一次性会话令牌，当前激活的
   远端 origin 给设备令牌，其它 origin 一律 `null`。
 - 连接管理器是独立窗口（`/connect`，始终由**本机**后端提供）：桌面连上远端后主窗口

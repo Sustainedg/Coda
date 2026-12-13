@@ -70,7 +70,7 @@ class PairingCodeResponse(BaseModel):
     expires_at: datetime
     #: 话术直接带回来，省得前端自己拼。
     hint: str = (
-        "在另一台机器打开「设置 → 设备」或桌面端「连接远程设备」，"
+        "在另一台机器「新建对话 → 选设备 → ＋配对新设备」，"
         "填入本机地址与这个配对码"
     )
 

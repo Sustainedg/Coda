@@ -28,6 +28,8 @@ function shellSettingsPath(): string {
 interface ShellSettings {
   /** 用户自选的数据目录；为空表示使用默认位置。 */
   dataDir?: string;
+  /** 是否允许局域网访问本机后端（远端把对话派发到本机执行）。 */
+  lanAccess?: boolean;
 }
 
 /**
@@ -51,11 +53,38 @@ function readShellSettings(): ShellSettings {
     const parsed = JSON.parse(text) as unknown;
     if (!parsed || typeof parsed !== 'object') return {};
     // 文件是用户可改的：字段类型不对就当没配，别让一个手滑的 JSON 拦住启动。
-    const value = (parsed as { dataDir?: unknown }).dataDir;
-    return typeof value === 'string' ? { dataDir: value } : {};
+    const value = parsed as { dataDir?: unknown; lanAccess?: unknown };
+    const result: ShellSettings = {};
+    if (typeof value.dataDir === 'string') result.dataDir = value.dataDir;
+    if (value.lanAccess === true) result.lanAccess = true;
+    return result;
   } catch {
     return {};
   }
+}
+
+/**
+ * 是否允许局域网访问本机后端。
+ *
+ * 关（默认）：后端只监听 127.0.0.1，别的机器连不上。
+ * 开：后端额外监听 0.0.0.0，但**只**对局域网开放设备域的少量接口
+ * （配对 / 执行 / 探活），其余接口一律 403 —— 见后端 ``app/lan_guard.py``。
+ */
+export function lanAccessEnabled(): boolean {
+  return readShellSettings().lanAccess === true;
+}
+
+/** 保存「允许局域网访问」开关；下次启动后端时生效（要重启应用）。 */
+export function saveLanAccess(enabled: boolean): void {
+  const settings = readShellSettings();
+  if (enabled) settings.lanAccess = true;
+  else delete settings.lanAccess;
+  const file = shellSettingsPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`, {
+    encoding: 'utf-8',
+    mode: 0o600,
+  });
 }
 
 /** 数据目录来源：默认位置 / 用户在设置里选的 / 环境变量 / 默认位置不可写后的回退。 */

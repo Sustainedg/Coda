@@ -4,6 +4,7 @@ import { desktopConnections } from '../lib/desktop'
 import { describeDevice, platformLabel } from '../lib/devices'
 import type { Device, DevicePairingCode } from '../lib/types'
 import { DeviceConnectionsPanel } from './DeviceConnectionsPanel'
+import { LanAccessCard } from './LanAccessCard'
 
 /**
  * 「设置 → 设备」。
@@ -85,6 +86,9 @@ export function DeviceSettingsPanel() {
 
   return (
     <div className="stack">
+      {/* 桌面端：本机要被远端连上，先得允许局域网访问（默认只听 127.0.0.1）。 */}
+      <LanAccessCard />
+
       {remotePage && (
         <div className="banner info">
           当前窗口通过设备令牌访问远端。生成配对码 / 吊销设备 / 修改凭据等操作，
@@ -98,6 +102,7 @@ export function DeviceSettingsPanel() {
         <p className="dim small">
           生成一个一次性配对码（5 分钟有效），在另一台机器上填入本机地址 + 这个码。
           对面会用你的账号身份执行任务；令牌只在配对时出现一次，平台只存哈希。
+          网页 / Docker 部署本来就能被局域网访问；桌面端要先在上面打开「允许局域网访问」。
         </p>
         <div className="row">
           <button className="btn primary" onClick={() => void generate()} disabled={busy}>

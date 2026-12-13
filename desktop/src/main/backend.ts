@@ -29,6 +29,13 @@ export interface SpawnOptions {
   python: string;
   /** 桌面本机会话令牌：后端据此放行本机页面，不关闭鉴权。 */
   localSessionToken: string;
+  /**
+   * 允许局域网访问：后端额外监听 0.0.0.0，让远端 Coda 能把对话派发到本机执行。
+   *
+   * 关（默认）时后端**只**监听 127.0.0.1，别的机器连不上。开了之后后端侧还有
+   * 一道闸门（``app/lan_guard.py``）：只对局域网开放设备域的少量接口，其余一律 403。
+   */
+  lanAccess?: boolean;
   /** 桌面壳版本（写进日志分隔头，方便对着 startup.log 找同一轮启动）。 */
   shellVersion?: string;
 }
@@ -148,7 +155,8 @@ export function spawnBackend(opts: SpawnOptions): BackendHandle {
     opts.python,
     [
       '-m', 'uvicorn', 'app.main:app',
-      '--host', '127.0.0.1',
+      // 默认只听本机；开了「允许局域网访问」才额外对外（后端有 lan_guard 收窄暴露面）。
+      '--host', opts.lanAccess ? '0.0.0.0' : '127.0.0.1',
       '--port', String(opts.port),
       '--app-dir', opts.backendRoot,
     ],
@@ -168,6 +176,8 @@ export function spawnBackend(opts: SpawnOptions): BackendHandle {
         // 本机免登录：不关鉴权，只把「本机会话令牌」交给后端。
         CODA_DESKTOP_LOCAL: '1',
         CODA_DESKTOP_SESSION_TOKEN: opts.localSessionToken,
+        // 局域网暴露面闸门：只在允许局域网访问时打开（后端据此只放行设备域接口）。
+        CODA_DESKTOP_LAN: opts.lanAccess ? '1' : '0',
         CODA_REGISTRATION_OPEN: 'false',
         PYTHONUNBUFFERED: '1',
         // 内置解释器的依赖版本必须自成一体：用户目录的 site-packages

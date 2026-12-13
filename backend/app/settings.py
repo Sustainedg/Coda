@@ -78,6 +78,12 @@ class Settings(BaseSettings):
     #: 本机会话令牌：Electron 每次启动随机生成，只通过子进程环境变量传入，不落盘。
     #: 与 ``desktop_local`` 配套使用；为空时本机模式不会放行任何请求。
     desktop_session_token: str | None = None
+    #: 桌面端「允许局域网连接」：本机后端被远端 Coda 当执行端调用时置 1。
+    #:
+    #: 置 1 时**只**额外开放一小撮设备域接口给局域网来源（``/api/devices/info``、
+    #: ``/api/devices/pair``、``/api/devices/runs``），其余接口对非回环来源一律 403 ——
+    #: 详见 ``app.lan_guard``。网页 / Docker / 移动端不置这个值。
+    desktop_lan: bool = False
 
     @field_validator("run_timeout_seconds", mode="before")
     @classmethod

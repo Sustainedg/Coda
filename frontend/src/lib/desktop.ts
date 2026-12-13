@@ -9,6 +9,7 @@
 import type {
   DesktopConnectionBridge,
   DesktopDataDirBridge,
+  DesktopLanBridge,
   DesktopUpdateBridge,
 } from './types'
 
@@ -19,6 +20,7 @@ declare global {
       updates?: DesktopUpdateBridge
       dataDir?: DesktopDataDirBridge
       connection?: DesktopConnectionBridge
+      lan?: DesktopLanBridge
       window?: {
         run?: (action: string) => void
         onMaximized?: (callback: (maximized: boolean) => void) => void
@@ -40,4 +42,9 @@ export function desktopDataDir(): DesktopDataDirBridge | undefined {
 /** 桌面壳「连接远程设备」桥；浏览器 / 移动端返回 undefined。 */
 export function desktopConnections(): DesktopConnectionBridge | undefined {
   return window.codaDesktop?.connection
+}
+
+/** 桌面壳「允许局域网访问」桥；只有桌面本机页面才有（远端页面不暴露）。 */
+export function desktopLan(): DesktopLanBridge | undefined {
+  return window.codaDesktop?.lan
 }

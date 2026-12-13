@@ -20,6 +20,8 @@ import { bootstrapBundledBackend } from './bootstrap';
 import {
   ensureLayout,
   dataDir,
+  lanAccessEnabled,
+  saveLanAccess,
   dataDirSource,
   defaultDataDir,
   prepareDataDir,
@@ -47,6 +49,7 @@ import {
   tokenForOrigin,
   type ConnectionProfile,
 } from './connections';
+import { lanAddresses } from './network';
 import { bundledNodeBinDir, bundledNodeVersion } from './runtimeEnv';
 import {
   checkForUpdatesManually,
@@ -303,6 +306,36 @@ async function copyDirContents(source: string, target: string): Promise<void> {
       errorOnExist: true,
     });
   }
+}
+
+/**
+ * 「允许局域网连接」的 IPC：让远端 Coda 能把对话派发到本机执行。
+ *
+ * 暴露面由后端收窄（``app/lan_guard.py``：只放行设备域的少量接口），这里只负责
+ * 读状态 / 改开关。改开关要重启后端才生效（监听地址在 spawn 时定死），
+ * 因此直接重启应用 —— 与「更改数据目录」同一套做法。
+ */
+function registerLanIpc(): void {
+  ipcMain.handle('desktop-lan:get', (event) => {
+    if (!isTrustedLocalSender(event, backendPort)) return { error: '不允许的页面' };
+    return {
+      enabled: lanAccessEnabled(),
+      // 本机在局域网里可被访问的地址：远端填进「配对新设备」的就是它。
+      addresses: backendPort ? lanAddresses(backendPort) : [],
+    };
+  });
+
+  ipcMain.handle('desktop-lan:set', (event, enabled: unknown) => {
+    if (!isTrustedLocalSender(event, backendPort)) return { error: '不允许的页面' };
+    saveLanAccess(Boolean(enabled));
+    // 监听地址变了要重启后端：与应用重启同一条路径（连接配置会保留，重启后自动重连）。
+    // 延后一点再退：先把 IPC 响应送回页面，界面才能显示「正在重启」。
+    setTimeout(() => {
+      app.relaunch();
+      app.exit(0);
+    }, 200);
+    return { ok: true, restarting: true };
+  });
 }
 
 /**
@@ -643,6 +676,8 @@ async function main(): Promise<void> {
   registerSessionIpc(() => backendPort, (origin) => tokenForOrigin(origin));
   // 「设置 → 桌面 → 数据目录」的 IPC：读取 / 打开 / 迁移并重启。
   registerDataDirIpc();
+  // 「允许局域网连接」：让远端 Coda 把对话派发到本机执行。
+  registerLanIpc();
   registerConnectionIpc({
     isLocalSender: (event) => isTrustedLocalSender(event, backendPort),
     isAppSender: (event) =>
@@ -710,6 +745,8 @@ async function main(): Promise<void> {
       backendRoot: path.join(ranDir, 'backend'),
       python: runtime.python,
       localSessionToken,
+      // 「允许局域网连接」：远端 Coda 要把对话派发到本机执行时，本机必须对外可达。
+      lanAccess: lanAccessEnabled(),
       shellVersion: app.getVersion(),
     });
     logStartupLine(`backend spawned pid=${backend.child.pid ?? 'unknown'} port=${backendPort}`);

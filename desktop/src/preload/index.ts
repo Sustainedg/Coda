@@ -6,7 +6,8 @@
  *   2. 桌面壳自身的更新（与托盘菜单同一套 electron-updater 状态机）；
  *   3. 桌面版标记；
  *   4. 「设置 → 桌面」的数据目录读写（读取 / 打开 / 选择并迁移后重启）；
- *   5. 「连接远程设备」的连接管理器（配置列表 / 配对 / 切换 / 切回本机）。
+ *   5. 「连接远程设备」的连接管理器（配置列表 / 配对 / 切换 / 切回本机）；
+ *   6. 「允许局域网访问」开关（让远端 Coda 把对话派发到本机执行）。
  *
  * 另外按 origin 把令牌写进 localStorage：本机页面拿一次性会话令牌，当前激活的
  * 远程页面拿配对换来的设备令牌，供 AuthGate 免登录 / 免配对直接进入主界面。
@@ -76,6 +77,14 @@ interface ConnectionState {
   profile: ConnectionProfile | null;
   profiles: ConnectionProfile[];
   encryption: 'safe' | 'plain';
+}
+
+/** 与 `main/network.ts` 的返回保持一致（preload 不能 import 主进程模块）。 */
+interface DesktopLanInfo {
+  /** 是否已允许局域网访问。 */
+  enabled: boolean;
+  /** 本机在局域网里可被访问的地址（`http://<ip>:<port>`）。 */
+  addresses: string[];
 }
 
 interface RemoteDeviceInfo {
@@ -179,6 +188,19 @@ contextBridge.exposeInMainWorld('codaDesktop', {
           open: () => ipcRenderer.invoke('desktop-data-dir:open'),
           /** 选择新目录；主进程会询问是否迁移并自动重启应用。 */
           change: () => ipcRenderer.invoke('desktop-data-dir:change'),
+        },
+        /**
+         * 「允许局域网访问」：让远端 Coda 把对话派发到本机执行。
+         *
+         * 只在本机页面暴露：窗口里若是远端的界面，远端不该拿到本机的网络开关。
+         */
+        lan: {
+          /** 是否已开启 + 本机在局域网里可被访问的地址。 */
+          get: (): Promise<DesktopLanInfo | { error: string }> =>
+            ipcRenderer.invoke('desktop-lan:get'),
+          /** 开关；改动要重启应用才生效（监听地址在 spawn 时定死）。 */
+          set: (enabled: boolean): Promise<{ ok?: boolean; error?: string }> =>
+            ipcRenderer.invoke('desktop-lan:set', enabled),
         },
       }
     : {}),

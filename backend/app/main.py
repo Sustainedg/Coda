@@ -36,6 +36,7 @@ from .bootstrap import (
 from . import model_catalog
 from .db import SessionLocal, init_db
 from .devices import service as device_service
+from .lan_guard import LanGuardMiddleware
 from .runtime import agent_memory
 from .runtime import availability as availability_service
 from .runtime import custom_kernels
@@ -318,6 +319,11 @@ _settings = get_settings()
 # SSE（text/event-stream）由 SSEExemptGZipMiddleware 显式豁免：starlette 的
 # GZipResponder 用 zlib 的 Z_NO_FLUSH 写流，中间分块取不到数据，事件、心跳与
 # 打字机 delta 会被攒到响应收尾才下发；豁免后消息原样逐块透传，实时到达。
+# 局域网闸门放**最内层**（Starlette 里先加的中间件更内层）：它只拦「非回环来源 +
+# 不在设备域白名单」的请求，拦到的 403 仍会经过 CORS 与 gzip，浏览器看到的是
+# 一个带 CORS 头的正常 JSON 错误，而不是跨域失败。仅在 settings.desktop_lan 为真时
+# 生效（见 app/lan_guard.py）。
+app.add_middleware(LanGuardMiddleware)
 app.add_middleware(SSEExemptGZipMiddleware, minimum_size=1024, compresslevel=6)
 app.add_middleware(
     CORSMiddleware,

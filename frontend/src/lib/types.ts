@@ -1406,6 +1406,21 @@ export type DesktopConnectionPairResult =
   | { ok: true; profile: DesktopConnectionProfile }
   | { ok: false; error: string }
 
+/** 「允许局域网访问」的状态（`window.codaDesktop.lan.get()`）。 */
+export interface DesktopLanInfo {
+  /** 是否已开启。开启后局域网可连本机的设备配对 / 执行接口。 */
+  enabled: boolean
+  /** 本机在局域网里可被访问的地址（`http://<ip>:<port>`），填到远端即可。 */
+  addresses: string[]
+}
+
+/** preload 暴露的局域网开关桥（`window.codaDesktop.lan`）。 */
+export interface DesktopLanBridge {
+  get: () => Promise<DesktopLanInfo | { error: string }>
+  /** 开关；改动要重启应用才生效。 */
+  set: (enabled: boolean) => Promise<{ ok?: boolean; error?: string }>
+}
+
 /** preload 暴露的连接管理桥（`window.codaDesktop.connection`）。 */
 export interface DesktopConnectionBridge {
   /** 当前页面是不是远端 UI（决定 401 时显示登录页还是「连接已失效」）。 */

@@ -539,7 +539,12 @@ async def list_device_agents(
     if device is None:
         raise HTTPException(status_code=404, detail="设备不存在")
     if device.kind == "local":
-        return {"agents": await _owned_agents(session, owner_id_for(user))}
+        # 本机：与「智能体」页同一口径（管理员看全部，别人只看自己的）。
+        return {
+            "agents": await _owned_agents(
+                session, owner_id_for(user), include_all=user.role == "admin"
+            )
+        }
     require_owned(device, user)
     if device.kind != "remote":
         raise HTTPException(status_code=404, detail="设备不存在")
@@ -585,8 +590,15 @@ async def list_grant_agents(
     return {"agents": await _owned_agents(session, grant.device.owner_id)}
 
 
-async def _owned_agents(session: AsyncSession, owner_id: str | None) -> list[dict]:
-    """取某个用户在这台机器上可用的智能体（执行方侧与代理侧共用一份口径）。"""
+async def _owned_agents(
+    session: AsyncSession, owner_id: str | None, *, include_all: bool = False
+) -> list[dict]:
+    """取某个用户在这台机器上可用的智能体（执行方侧与代理侧共用一份口径）。
+
+    ``include_all`` 只给**本机**的用户接口用（与 ``GET /api/agents`` 同一口径：
+    管理员看全部）；设备令牌那一侧永远只看归属用户自己的 —— 来客只能用它的
+    智能体跑，不许挑别人的。
+    """
     rows = (
         await session.execute(
             select(AgentProfile)
@@ -595,11 +607,14 @@ async def _owned_agents(session: AsyncSession, owner_id: str | None) -> list[dic
         )
     ).scalars().all()
     usable = [row for row in rows if row.enabled]
-    owned = [row for row in usable if row.owner_id == owner_id]
-    if not owned and owner_id is not None:
-        # 归属用户一个都没有：不给看别人的（执行方也不会用别人的智能体跑）。
-        return []
-    picked = owned or usable
+    if include_all:
+        picked = usable
+    else:
+        owned = [row for row in usable if row.owner_id == owner_id]
+        if not owned and owner_id is not None:
+            # 归属用户一个都没有：不给看别人的（执行方也不会用别人的智能体跑）。
+            return []
+        picked = owned or usable
     return [
         {
             "id": row.id,

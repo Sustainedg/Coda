@@ -106,9 +106,12 @@ export function DeviceChooserModal({ mode, currentDeviceId, onConfirm, onClose }
       .listDeviceAgents(device.id)
       .then((data) => {
         if (!alive) return
-        setDeviceAgents(data.agents ?? [])
+        const agents = data.agents ?? []
+        setDeviceAgents(agents)
         // 默认用第一个：有几个就挑哪个都比「让对端自己挑」更可控。
-        setPickedAgent((prev) => (prev && data.agents?.some((a) => a.id === prev) ? prev : data.agents?.[0]?.id ?? ''))
+        setPickedAgent((prev) =>
+          prev && agents.some((item) => item.id === prev) ? prev : agents[0]?.id ?? '',
+        )
       })
       .catch(() => {
         if (alive) setDeviceAgents([])

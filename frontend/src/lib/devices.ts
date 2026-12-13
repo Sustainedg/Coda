@@ -58,6 +58,8 @@ export async function localCallbackEndpoint(): Promise<string> {
   if (!bridge) return window.location.origin
   try {
     const info = await bridge.get()
+    // 没开「允许局域网访问」就没有对外地址（后端还只听着 127.0.0.1，对端连不上）。
+    if (!('enabled' in info) || !info.enabled) return ''
     const addresses = 'addresses' in info ? (info.addresses ?? []) : []
     return addresses[0] ?? ''
   } catch {

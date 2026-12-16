@@ -263,7 +263,8 @@ def test_claude_code_invocation_and_auth_styles():
     definition = get_agent("claude-code")
     invocation = definition.build_invocation(ctx())
     assert invocation.argv[:4] == ["claude", "-p", "--output-format", "stream-json"]
-    assert "--append-system-prompt" in invocation.argv
+    assert "--append-system-prompt-file" in invocation.argv
+    assert invocation.files["system-prompt.txt"] == "You are a tester."
     assert invocation.stdin == "hello world"
     assert invocation.env["ANTHROPIC_BASE_URL"] == "https://gateway.example/v1"
     assert invocation.env["ANTHROPIC_AUTH_TOKEN"] == "sk-secret"
@@ -286,13 +287,13 @@ def test_claude_code_system_prompt_disables_snapshot():
 
     # append（默认）：注入人格 → 必须带 --system-prompt-snapshot off
     appended = definition.build_invocation(ctx())
-    assert "--append-system-prompt" in appended.argv
+    assert "--append-system-prompt-file" in appended.argv
     assert appended.argv[appended.argv.index("--system-prompt-snapshot") + 1] == "off"
 
     # replace（完全覆盖）：同样必须带，否则存量对话续聊时换不掉第一次的旧快照
     replaced = definition.build_invocation(ctx(options={"system_prompt_mode": "replace"}))
-    assert "--system-prompt" in replaced.argv
-    assert "--append-system-prompt" not in replaced.argv
+    assert "--system-prompt-file" in replaced.argv
+    assert "--append-system-prompt-file" not in replaced.argv
     assert replaced.argv[replaced.argv.index("--system-prompt-snapshot") + 1] == "off"
 
     # resume 场景：续接 + 人格注入，旗标仍在（Claude Code 只认标准 UUID）
@@ -306,7 +307,28 @@ def test_claude_code_system_prompt_disables_snapshot():
     # 没有人格时不带旗标：快照开着与否无从谈起，保持命令行最小
     bare = definition.build_invocation(ctx(system_prompt=None))
     assert "--system-prompt-snapshot" not in bare.argv
-    assert "--append-system-prompt" not in bare.argv
+    assert "--append-system-prompt-file" not in bare.argv
+    assert bare.files == {}
+
+
+def test_claude_code_passes_persona_via_file_not_argv():
+    """人格正文必须走文件，argv 里只留路径。
+
+    回归背景：Windows 上 ``claude`` 是 ``claude.cmd`` 垫片，整条命令经
+    ``cmd.exe /c`` 解释，而 cmd 在第一个换行处截断命令行。人格是
+    ``【核心记忆】\\n…`` 的多行文本，直接放进 argv 会把其后的 ``--resume``、
+    ``--mcp-config`` 全部静默吞掉（同一会话因此记不住上一条）。
+    """
+    definition = get_agent("claude-code")
+    persona = "【核心记忆】\n偏好：简洁\n\n【用户偏好】\n中文回答"
+    invocation = definition.build_invocation(ctx(system_prompt=persona))
+
+    assert invocation.files["system-prompt.txt"] == persona
+    flag = "--append-system-prompt-file"
+    path = invocation.argv[invocation.argv.index(flag) + 1]
+    assert path == "{{RUN_DIR}}/system-prompt.txt"
+    # 多行正文绝不能出现在命令行里
+    assert all("\n" not in part for part in invocation.argv)
 
 
 def test_claude_code_only_resumes_valid_uuid():
@@ -574,6 +596,8 @@ def _write_claude_settings(tmp_path, settings: dict, local: dict | None = None) 
 
 def _isolate_anthropic_env(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Windows 上 ``~`` 的展开先认 USERPROFILE 再认 HOME，两边都改才真正隔离。
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"):
         monkeypatch.delenv(key, raising=False)
 

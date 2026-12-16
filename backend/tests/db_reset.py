@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import re
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -37,7 +38,12 @@ def sqlite_path(url: str) -> Path | None:
     raw = parsed.path or parsed.netloc
     if not raw or raw == ":memory:" or raw.startswith("file::memory:"):
         return None
-    return Path(unquote(raw)).resolve()
+    raw = unquote(raw)
+    # 与 ``backend/conftest.py`` 保持一致：Windows 盘符路径在 URL 里会带前导
+    # 斜杠（``/C:/...``），Path 会解析成当前盘的相对路径，必须先去掉。
+    if re.match(r"^/[A-Za-z]:[\\/]", raw):
+        raw = raw[1:]
+    return Path(raw).resolve()
 
 
 def assert_isolated_database(url: str | None = None) -> None:

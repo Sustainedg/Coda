@@ -53,6 +53,30 @@ _EXIT_WAIT_SECONDS = 5.0
 _STDIN_DRAIN_SECONDS = 5.0
 
 
+def _cmd_safe_arg(value: str) -> str:
+    """把参数里会让 ``cmd.exe`` 截断命令行的换行折成空格。
+
+    ``cmd /c "<整条命令>"`` 以换行作为语句分隔符：第一个 ``\\n`` 之后的内容
+    会被**静默丢弃**（退出码仍是 0）。npm 垫片（``claude.cmd`` / ``codex.cmd`` …）
+    正是这种形态，而人格 system prompt 天然是多行文本（``【核心记忆】\\n…``），
+    于是后续参数（续接、MCP、工具允许等）整段消失，
+    表现为「同一会话记不住上一条」。
+
+    折成空格而不是删掉：保住文本内容，代价只是多行变单行；需要原样保留
+    换行的内核应改用「写文件 + argv 传路径」。
+    """
+    return value.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+
+
+def _materialize_argv(argv: list[str], run_dir: Path) -> list[str]:
+    """把适配器 argv 里的 ``{{RUN_DIR}}`` 换成本次运行的临时目录。
+
+    目录要到运行层才确定，适配器却需要把「随运行写入的文件」路径放进命令行
+    （如人格文件）。与 env 的 ``{{RUN_DIR}}`` 占位符同一口径，启动前统一替换。
+    """
+    return [part.replace("{{RUN_DIR}}", str(run_dir)) for part in argv]
+
+
 def _spawn_argv(
     argv: list[str],
     *,
@@ -67,6 +91,9 @@ def _spawn_argv(
     ``...\\claude.cmd``，原样丢给 ``create_subprocess_exec`` 会以
     「不是有效的应用程序」失败 —— 桌面版上所有 npm 分发内核都会中招。
     POSIX 不需要这层处理：exec 自己按 PATH 找，原样返回。
+
+    走 cmd 分支前必须折平参数里的换行（见 :func:`_cmd_safe_arg`），否则多行
+    文本会把命令行从中间截断，且内核不会报错。
 
     ``os_name`` / ``resolver`` 只为单测注入（在 Linux 上验证 Windows 分支），
     生产调用不传。
@@ -83,7 +110,7 @@ def _spawn_argv(
             "/d",
             "/s",
             "/c",
-            subprocess.list2cmdline(argv),
+            subprocess.list2cmdline([_cmd_safe_arg(part) for part in argv]),
         ]
     return [str(resolved), *argv[1:]]
 
@@ -276,6 +303,10 @@ async def stream_cli_run(
     cwd = invocation.cwd or ctx.workspace_dir or os.getcwd()
     Path(cwd).mkdir(parents=True, exist_ok=True)
 
+    # 文件已落盘、临时目录已确定：把 argv 里的 {{RUN_DIR}} 换成真实路径
+    # （人格等长文本走文件时，命令行里只留路径）。
+    argv = _materialize_argv(invocation.argv, run_dir)
+
     # 凭据按环境变量注入（值绝不进日志/事件）；适配器/网关给的同名变量优先级更高，
     # 网关始终是模型密钥的唯一来源。
     env = {**os.environ, **proxy_env_for_subprocess(), **ctx.credentials, **invocation.env}
@@ -293,10 +324,10 @@ async def stream_cli_run(
             env["PATH"] = f"{local_bin}{os.pathsep}{path}" if path else local_bin
     env = {k: v.replace("{{RUN_DIR}}", str(run_dir)) for k, v in env.items()}
 
-    executable = shutil.which(invocation.argv[0]) if invocation.argv else None
+    executable = shutil.which(argv[0]) if argv else None
     if executable is None:
-        yield log(f"正在启动 {invocation.argv[0]}", "info")
-    preview = " ".join(_redact(invocation.argv, env, *_run_secrets(ctx)))
+        yield log(f"正在启动 {argv[0]}", "info")
+    preview = " ".join(_redact(argv, env, *_run_secrets(ctx)))
     if len(preview) > 400:
         preview = preview[:400] + " …"
     yield log(preview, "command")
@@ -325,7 +356,7 @@ async def stream_cli_run(
             {
                 "transport": "cli",
                 "invocation": {
-                    "argv": _redact(invocation.argv, env, *_run_secrets(ctx)),
+                    "argv": _redact(argv, env, *_run_secrets(ctx)),
                     "stdin": invocation.stdin,
                     "env_keys": sorted({*invocation.env, *(ctx.credentials or {})}),
                     "files": sorted((invocation.files or {}).keys()),
@@ -338,7 +369,7 @@ async def stream_cli_run(
     try:
         process = await asyncio.create_subprocess_exec(
             # Windows 上 .cmd 垫片要经 cmd.exe 启动（npm 分发内核的默认形态）
-            *_spawn_argv(invocation.argv),
+            *_spawn_argv(argv),
             cwd=str(cwd),
             env=env,
             stdin=asyncio.subprocess.PIPE if invocation.stdin is not None else asyncio.subprocess.DEVNULL,
@@ -346,13 +377,13 @@ async def stream_cli_run(
             stderr=asyncio.subprocess.PIPE,
         )
     except FileNotFoundError:
-        message = f"`{invocation.argv[0]}` 未安装或不在 PATH 中"
+        message = f"`{argv[0]}` 未安装或不在 PATH 中"
         await trace_response(None, error_text=message)
         yield error(message)
         yield run_finished("error")
         return
     except PermissionError as exc:
-        message = f"无法执行 `{invocation.argv[0]}`：{exc}"
+        message = f"无法执行 `{argv[0]}`：{exc}"
         await trace_response(None, error_text=message)
         yield error(message)
         yield run_finished("error")

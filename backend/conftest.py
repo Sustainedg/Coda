@@ -6,6 +6,7 @@
 数据库确实落在临时目录内。
 """
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -32,7 +33,12 @@ def _sqlite_path(url: str) -> Path | None:
     raw = parsed.path or parsed.netloc
     if not raw or raw == ":memory:" or raw.startswith("file::memory:"):
         return None
-    return Path(unquote(raw)).resolve()
+    raw = unquote(raw)
+    # Windows 盘符路径拼成 URL 后 path 会多一个前导斜杠（``/C:/...``），
+    # Path 会把它当成「当前盘的相对路径」，必须去掉，否则隔离断言永远不成立。
+    if re.match(r"^/[A-Za-z]:[\\/]", raw):
+        raw = raw[1:]
+    return Path(raw).resolve()
 
 
 def _assert_isolated() -> None:

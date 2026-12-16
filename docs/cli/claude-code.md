@@ -65,7 +65,7 @@ claude -p --output-format stream-json --verbose
   [--model <model>]
   --permission-mode <mode>
   [--dangerously-skip-permissions]        # 仅 bypassPermissions
-  [--system-prompt <text> | --append-system-prompt <text>]
+  [--system-prompt-file <path> | --append-system-prompt-file <path>]
   --system-prompt-snapshot off            # 只要注入了人格就加
   [--resume <session_id>]
   [--autocompact <value>]
@@ -76,6 +76,9 @@ claude -p --output-format stream-json --verbose
 ```
 
 - 提示词走 **stdin**。
+- 人格正文写进本次运行的临时目录（`system-prompt.txt`），argv 里只传文件路径。
+  多行正文直接放进 argv 会被 Windows 的 `cmd.exe` 在第一个换行处截断，
+  连 `--resume` / `--mcp-config` 一起静默丢弃（npm 分发的 `claude.cmd` 必须经 cmd 启动）。
 - `cwd = ctx.workspace_dir`。
 - `--system-prompt-snapshot off` 很关键：否则 `--resume` 会重放第一次请求时的旧人格，
   用户改了人格 / 记忆要等新会话才生效。适配器只要注入人格就关闭快照。
@@ -145,8 +148,9 @@ Claude Code 的记忆分三条线，互不替代：
 <凭据说明>
 ```
 
-适配器通过 `--append-system-prompt`（默认）或 `--system-prompt`（替换）发给内核，
-并关闭系统提示词快照，所以**改记忆下一轮立即生效**，不需要清 `session_id`。
+适配器把人格写进临时文件，通过 `--append-system-prompt-file`（默认）或
+`--system-prompt-file`（替换）把路径发给内核，并关闭系统提示词快照，
+所以**改记忆下一轮立即生效**，不需要清 `session_id`。
 
 ### 5.2 内核原生文件记忆（对话内，默认不跨对话）
 

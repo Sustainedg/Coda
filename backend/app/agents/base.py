@@ -296,7 +296,8 @@ class Invocation:
     #: 把后续请求写回内核（双向 JSON-RPC 协议，例如 Codex app-server）。
     #: 为 False 时照旧写完 ``stdin`` 立刻关闭，让内核看到 EOF。
     stdin_hold: bool = False
-    #: 运行器在启动前必须写入的文件（相对路径 -> 内容）
+    #: 运行器在启动前必须写入的文件（相对路径 -> 内容）。argv / env 里可用
+    #: ``{{RUN_DIR}}`` 引用这份文件的落盘目录（运行层启动前替换成真实路径）。
     files: dict[str, str] = field(default_factory=dict)
     #: 适配器期望事件载荷出现在哪条流上
     stream: str = "stdout"

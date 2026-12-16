@@ -123,12 +123,23 @@ _MCP_FILE = "mcp.json"
 
 #: 关闭「系统提示词快照」的旗标：Claude Code 默认把系统提示词在会话**第一次请求**时
 #: 拍成快照，之后每次 ``--resume`` 都原样重放，**即使后续启动传了不同的人格文本**。
-#: 平台每轮运行都按智能体的**当前**人格重新拼 ``--system-prompt`` / ``--append-system-prompt``，
+#: 平台每轮运行都按智能体的**当前**人格重新拼 system prompt，
 #: 用户改了人格期望立刻生效；快照机制与之冲突，因此有注入人格时必须一并关掉。
 #: 关掉后每次请求都重新渲染提示词（该旗标的官方语义就是「迭代提示词文本」场景）。
 #: 旗标自 2.1.300（2026-10）起存在，早于它的版本不认这个参数会拒绝启动；
 #: 但平台只管理 2.1.3xx 的官方内核，遇见老内核时可让用户在「额外命令行参数」里自行处理。
 _SNAPSHOT_OFF_ARGS = ("--system-prompt-snapshot", "off")
+
+#: 人格落盘的文件名（相对本次运行的临时目录）。命令行只传路径，原因见
+#: :func:`_cmd_safe_arg`（runtime/runner.py）：Windows 上 npm 分发内核是 ``claude.cmd``，
+#: 必须经 ``cmd.exe /c`` 启动，而 cmd 会在第一个换行处截断整条命令 —— 人格正文
+#: ``【核心记忆】\n…`` 会把 ``--resume`` / ``--mcp-config`` 等后续参数一起吞掉。
+#: 写成文件后 argv 里不再有多行文本，人格的换行、缩进与格式也原样保留。
+_SYSTEM_PROMPT_FILE = "system-prompt.txt"
+_SYSTEM_PROMPT_FLAGS = {
+    "append": "--append-system-prompt-file",
+    "replace": "--system-prompt-file",
+}
 
 #: Claude Code 的 ``--resume`` 只认标准 UUID（也认会话标题，
 #: 但平台从不存标题）。库里的值如果不是这个形状
@@ -552,13 +563,16 @@ class ClaudeCodeAgent(AgentDefinition):
         if mode == "bypassPermissions":
             argv.append("--dangerously-skip-permissions")
 
+        files: dict[str, str] = {}
         if ctx.system_prompt:
-            flag = (
-                "--system-prompt"
-                if options.get("system_prompt_mode") == "replace"
-                else "--append-system-prompt"
-            )
-            argv += [flag, ctx.system_prompt]
+            system_mode = "replace" if options.get("system_prompt_mode") == "replace" else "append"
+            # 人格正文走文件、argv 只留路径：多行文本经 cmd.exe 会被截断（见
+            # _SYSTEM_PROMPT_FILE）。{{RUN_DIR}} 由运行层在启动前替换成临时目录。
+            argv += [
+                _SYSTEM_PROMPT_FLAGS[system_mode],
+                "{{RUN_DIR}}/" + _SYSTEM_PROMPT_FILE,
+            ]
+            files[_SYSTEM_PROMPT_FILE] = ctx.system_prompt
             # 见 _SNAPSHOT_OFF_ARGS：不关快照的话，续接会话（--resume）会无视本轮
             # 传进去的人格文本，仍然重放会话第一次请求时记录的旧版本。
             argv += _SNAPSHOT_OFF_ARGS
@@ -603,7 +617,13 @@ class ClaudeCodeAgent(AgentDefinition):
             mcp_file = Path(ctx.home_dir) / _MCP_FILE
             if mcp_file.is_file():
                 argv += ["--mcp-config", str(mcp_file), "--strict-mcp-config"]
-        return Invocation(argv=argv, env=env, cwd=ctx.workspace_dir, stdin=ctx.prompt)
+        return Invocation(
+            argv=argv,
+            env=env,
+            cwd=ctx.workspace_dir,
+            stdin=ctx.prompt,
+            files=files,
+        )
 
     def _apply_auth_style(self, env: dict[str, str], ctx: AgentContext) -> None:
         """按网关声明的鉴权方式，把密钥放进内核期望的请求头。

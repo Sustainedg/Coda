@@ -161,7 +161,7 @@ def compose_system_prompt(
 记忆拼进 `AgentContext.system_prompt` 后，一切走现有能力声明机制：
 
 * `native_system_prompt=True` 的内核（Claude Code / CodeBuddy）：记忆随
-  `--append-system-prompt` 每轮重传；
+  `--append-system-prompt-file` / `--append-system-prompt` 每轮重传；
 * `native_system_prompt=False` 的内核（Codex / Antigravity / harness 类）：
   `runtime/service.py:677` 已有的 `transcript_prompt` 折叠路径自动把记忆折进
   正文，同样不用改；

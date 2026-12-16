@@ -489,6 +489,54 @@ def test_spawn_argv_on_windows_runs_cmd_shims_through_cmd_exe(monkeypatch):
     assert '"hello world"' in spawned[4]
 
 
+def test_spawn_argv_on_windows_flattens_newlines_before_cmd_sees_them(monkeypatch):
+    """cmd.exe 在第一个换行处截断命令：多行参数必须折成单行，后续参数不能丢。
+
+    回归背景：人格 system prompt 是 ``【核心记忆】\\n…`` 的多行文本，经
+    ``cmd.exe /c`` 传给 ``claude.cmd`` 后，``--resume`` / ``--mcp-config`` /
+    ``--allowedTools`` 等参数整段被静默丢弃（退出码仍是 0），表现为
+    「同一会话记不住上一条」。
+    """
+    monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
+    session_id = "4d7abac2-103e-4c1a-9d2e-1234567890ab"
+    argv = [
+        "claude",
+        "-p",
+        "--append-system-prompt",
+        "【核心记忆】\n偏好：简洁\n",
+        "--resume",
+        session_id,
+        "--mcp-config",
+        r"C:\tmp\mcp.json",
+    ]
+    spawned = runner._spawn_argv(
+        argv,
+        os_name="nt",
+        resolver=lambda _name: r"C:\Users\me\AppData\Roaming\npm\claude.cmd",
+    )
+    command = spawned[4]
+    assert "\n" not in command and "\r" not in command
+    # 人格内容仍在（折成空格），且其后的参数一个不少
+    assert "【核心记忆】 偏好：简洁" in command
+    assert "--resume" in command
+    assert session_id in command
+    assert "--mcp-config" in command
+
+
+def test_materialize_argv_substitutes_run_dir(tmp_path):
+    """argv 里的 ``{{RUN_DIR}}`` 在启动前换成本次运行的临时目录。"""
+    argv = [
+        "claude",
+        "--append-system-prompt-file",
+        "{{RUN_DIR}}/system-prompt.txt",
+    ]
+    assert runner._materialize_argv(argv, tmp_path) == [
+        "claude",
+        "--append-system-prompt-file",
+        f"{tmp_path}/system-prompt.txt",
+    ]
+
+
 def test_spawn_argv_on_windows_uses_resolved_exe_path():
     """真正的 .exe 则换成 which 解析出的绝对路径（避免另一个同名 exe 抢先）。"""
     spawned = runner._spawn_argv(

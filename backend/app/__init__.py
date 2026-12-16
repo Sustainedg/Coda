@@ -1,11 +1,25 @@
 from __future__ import annotations
 
-__version__ = "V0.1.17"
+__version__ = "V0.1.18"
 
 #: 版本记录（最新在前）。版本号只在公开发版时递增，日常提交不动版本号。
 #: 版本号采用「V主.次.修订」三段式：V0.1 是首个公开版本，后续修订顺延。
 #: 此前的 V0.01–V0.43 为内部迭代编号，不再逐条单列。
 VERSION_HISTORY: tuple[dict[str, object], ...] = (
+    {
+        "version": "V0.1.18",
+        "date": "2026-12-16",
+        "title": "Windows 修复：人格走文件避开 cmd 截断 · 设备智能体口径对齐",
+        "highlights": (
+            "【修复】Windows 上多行人格文本经 cmd.exe 被截断，导致 --resume / --mcp-config 等"
+            "后续参数静默丢失（表现为同一会话记不住上一条）：人格正文改写进本次运行的临时文件，"
+            "argv 只传路径（--append-system-prompt-file / --system-prompt-file），并保留换行与缩进；"
+            "运行层统一物化 {{RUN_DIR}}，经 cmd 的参数先折平换行",
+            "【修复】本机设备的智能体名单（GET /api/devices/{id}/agents）与「智能体」页同口径："
+            "管理员看全部；设备令牌一侧仍严格只看归属用户自己的智能体",
+            "【修复】测试隔离断言在 Windows 盘符路径下误判（URL 前导斜杠），已修正"
+        ),
+    },
     {
         "version": "V0.1.17",
         "date": "2026-12-13",

@@ -443,7 +443,7 @@ class AcmeHarness(OpenAIHarnessBase):
   `TicketBoardKit` / `Composer` / `ContextMeter` / `Icons` / `McpPicker` / `McpServerForm` /
   `McpAssignPanel` /
   `AuthGate` / `LoginScreen` / `AccountPanel` / `UserAdminPanel` / `TeamAvatarStack` /
-  `ConversationExportForm` / `LoginInput` / `TaskProgressCard` / `ModelPicker` /
+  `ConversationExportForm` / `LoginInput` / `LoginDeviceCode` / `TaskProgressCard` / `ModelPicker` /
   `AddKernelForm` / `KernelNetworkPanel` / `AgentSettingsSection` / `AgentCreateDialog` /
   `MemoryField` / `KnowledgeBaseFields` / `CredentialEditor`
   等纯展示组件，以及 `lib/agentStream` 里的事件归约、`lib/agentDraft` 里的设定草稿。

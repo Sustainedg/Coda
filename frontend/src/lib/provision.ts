@@ -31,6 +31,10 @@ export interface ProvisionJob {
   qr?: string | null
   /** 双向登录请求输入时的提示文本（OAuth 授权码）；没有则隐藏输入框 */
   inputPrompt?: string | null
+  /** 设备码登录的授权页面链接；任务结束后清空 */
+  link?: string | null
+  /** 设备码登录的配对码；任务结束后清空 */
+  code?: string | null
   status: 'running' | 'ok' | 'error'
   error?: string | null
 }

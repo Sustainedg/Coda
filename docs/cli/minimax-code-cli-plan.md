@@ -486,7 +486,7 @@ def mcp_mount(self, ctx):
 | --- | --- |
 | 起进程 | `mcode login --no-browser --region <cn\|en>`，`MINIMAX_DATA_DIR` 指向真实数据目录 |
 | 取链接 | 从 **stderr** 读 `Open: <url>`；同时读 `Code: <code>` |
-| 出二维码 | `segno.make(url).save(png)`，打印 `QR_IMAGE=<绝对路径>`（平台通用协议） |
+| 出二维码 | `segno.make(url).save(png)`，打印 `QR_IMAGE=<绝对路径>`（平台通用登录协议含 `QR_IMAGE=` / `AUTH_LINK=` / `DEVICE_CODE=` / `INPUT_PROMPT=`） |
 | 展示码 | 把 `Code: XXXX` 原样透传成日志行（用户手动输入时可用） |
 | 等授权 | 子进程退出即结束；退出 0 = 成功 |
 | 收尾 | 删二维码（短期凭据），杀进程组 |

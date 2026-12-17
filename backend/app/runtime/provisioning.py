@@ -57,8 +57,70 @@ _QR_LINE = re.compile(r"^QR_IMAGE\s*=\s*(.+)$")
 #: 同样是**通用**协议，框架不认识具体内核。等号两侧允许空白。
 _INPUT_PROMPT_LINE = re.compile(r"^INPUT_PROMPT\s*=\s*(.+)$")
 
+#: 登录命令输出授权链接的约定：``AUTH_LINK=<url>``。
+#: 设备码 / 配对码型内核把「用户在浏览器打开的授权页面」交给界面，框架据此推出
+#: ``provision.link`` 事件。同样是**通用**协议，框架不认识具体内核。等号两侧允许空白。
+_LINK_LINE = re.compile(r"^AUTH_LINK\s*=\s*(.+)$")
+
+#: 登录命令输出配对码的约定：``DEVICE_CODE=<code>``。
+#: 与授权链接配套：界面把配对码显示给用户填进授权页面。等号两侧允许空白。
+_DEVICE_CODE_LINE = re.compile(r"^DEVICE_CODE\s*=\s*(.+)$")
+
+#: 授权链接的长度上限（字节）与配对码的长度上限（字符）。
+_LINK_MAX_BYTES = 4096
+_DEVICE_CODE_MAX_LENTH = 64
+
+#: 配对码只接受可见 ASCII 字母数字与连字符（形如 ``A1B2-C3D4E``）。
+_DEVICE_CODE_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z-]{0,63}$")
+
+#: 允许 ``http:`` 的回环主机名（本地开发与回环登录留口，其余只收 ``https:``）。
+_LINKS_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
 #: 单次输入的长度上限：OAuth 授权码远小于这个值，超过按异常截断，避免脏数据灌进子进程。
 _MAX_LOGIN_INPUT = 8192
+
+
+def _valid_auth_link(raw: str) -> str | None:
+    """校验登录命令输出的授权链接；不合规返回 ``None``（不回显原值）。
+
+    只接受 ``https:`` 与指向本机回环的 ``http:``；拒绝 ``javascript:`` / ``data:`` /
+    ``file:`` 等其它协议、含控制字符 / 空白 / 换行的文本与超长文本。
+    """
+    link = (raw or "").strip()
+    if not link or len(link.encode("utf-8")) > _LINK_MAX_BYTES:
+        return None
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in link):
+        return None
+    if link.startswith("https://"):
+        rest = link[len("https://"):]
+    elif link.startswith("http://"):
+        rest = link[len("http://"):]
+        authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if not authority or "@" in authority:
+            return None
+        if authority.startswith("["):
+            host = authority[1:].split("]", 1)[0]
+        else:
+            host = authority.split(":", 1)[0]
+        if host.lower() not in _LINKS_LOOPBACK_HOSTS:
+            return None
+    else:
+        return None
+    # 协议后必须有主机（不是只有 ``https://``）。
+    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if not authority or "@" in authority:
+        return None
+    return link
+
+
+def _valid_devise_code(raw: str) -> str | None:
+    """校验登录命令输出的配对码；不合规返回 ``None``（不回显原值）。"""
+    code = (raw or "").strip()
+    if not code or len(code) > _DEVICE_CODE_MAX_LENTH:
+        return None
+    if not _DEVICE_CODE_RE.match(code):
+        return None
+    return code
 
 #: 二维码图片上限：一张登录二维码远小于这个值，超过就按异常处理，避免把大文件塞进 SSE。
 _QR_MAX_BYTES = 2 * 1024 * 1024
@@ -296,6 +358,8 @@ async def _run_command(
 
     传入 ``login_input`` 时子进程的 stdin 保持打开（双向管道），登录助手据此把用户
     提交的授权码读回去；否则沿用 ``DEVNULL``，避免普通命令误等输入。
+    ``qr=True`` 表示这是登录动作：此时才识别 ``QR_IMAGE=`` / ``AUTH_LINK=`` /
+    ``DEVICE_CODE=`` / ``INPUT_PROMPT=`` 这些登录协议行，其它动作按普通输出回显。
     """
     try:
         process = await asyncio.create_subprocess_exec(
@@ -355,6 +419,32 @@ async def _run_command(
                         "output",
                         runtime_id=runtime_id,
                         text=f"登录二维码不可用：{qr_error}",
+                        level="warn",
+                    )
+                continue
+            link_match = _LINK_LINE.match(text.strip()) if qr else None
+            if link_match:
+                link = _valid_auth_link(link_match.group(1))
+                if link:
+                    yield _event("link", runtime_id=runtime_id, url=link)
+                else:
+                    yield _event(
+                        "output",
+                        runtime_id=runtime_id,
+                        text="登录命令输出了不合规的授权链接，已忽略",
+                        level="warn",
+                    )
+                continue
+            code_match = _DEVICE_CODE_LINE.match(text.strip()) if qr else None
+            if code_match:
+                code = _valid_devise_code(code_match.group(1))
+                if code:
+                    yield _event("code", runtime_id=runtime_id, code=code)
+                else:
+                    yield _event(
+                        "output",
+                        runtime_id=runtime_id,
+                        text="登录命令输出了不合规的配对码，已忽略",
                         level="warn",
                     )
                 continue
@@ -834,6 +924,28 @@ class _ProvisionInput:
     prompt: str
 
 
+@dataclass(slots=True)
+class _ProvisionLink:
+    """一次登录动作产出的授权链接（``AUTH_LINK=`` 的翻译结果）。
+
+    短期凭据：只放在内存订阅队列里，重连时补发，任务收尾时从队列里清掉；
+    不落日志、不落库。
+    """
+
+    url: str
+
+
+@dataclass(slots=True)
+class _ProvisionCode:
+    """一次登录动作产出的配对码（``DEVICE_CODE=`` 的翻译结果）。
+
+    与授权链接同为短期凭据：只放在内存订阅队列里，重连时补发，任务收尾清掉；
+    不落日志、不落库。
+    """
+
+    code: str
+
+
 class ProvisionJob:
     """一次安装 / 更新 / 卸载任务的状态，支持断线重连。
 
@@ -852,7 +964,9 @@ class ProvisionJob:
         self.auth: dict[str, Any] | None = None
         #: 双向登录的输入通道（OAuth 授权码这类需要贴回文本的内核才用得上）。
         self.login_input = LoginInputChannel()
-        self.lines: list[_ProvisionLogLine | _ProvisionQr | _ProvisionInput] = []
+        self.lines: list[
+            _ProvisionLogLine | _ProvisionQr | _ProvisionInput | _ProvisionLink | _ProvisionCode
+        ] = []
         self._subscribers: list[asyncio.Queue] = []
         self._done = asyncio.Event()
 
@@ -874,6 +988,18 @@ class ProvisionJob:
         for queue in self._subscribers:
             queue.put_nowait(item)
 
+    def add_link(self, url: str) -> None:
+        item = _ProvisionLink(url=url)
+        self.lines.append(item)
+        for queue in self._subscribers:
+            queue.put_nowait(item)
+
+    def add_code(self, code: str) -> None:
+        item = _ProvisionCode(code=code)
+        self.lines.append(item)
+        for queue in self._subscribers:
+            queue.put_nowait(item)
+
     async def send_input(self, text: str) -> bool:
         """把界面提交的文本写进登录进程；进程已结束或不收输入时返回 ``False``。"""
         return await self.login_input.send(text)
@@ -888,11 +1014,20 @@ class ProvisionJob:
         self.error = error
         if auth is not None:
             self.auth = auth
+        # 授权链接与配对码是短期凭据：任务收尾后不再重放，立即从内存队列清掉
+        # （已连接客户端手里的事件由前端在 `provision.finished` 时清空）。
+        self.lines[:] = [
+            item
+            for item in self.lines
+            if not isinstance(item, (_ProvisionLink, _ProvisionCode))
+        ]
         self._done.set()
         for queue in self._subscribers:
             queue.put_nowait(None)
 
-    async def subscribe(self) -> AsyncIterator[_ProvisionLogLine | _ProvisionQr | _ProvisionInput | None]:
+    async def subscribe(self) -> AsyncIterator[
+        _ProvisionLogLine | _ProvisionQr | _ProvisionInput | _ProvisionLink | _ProvisionCode | None
+    ]:
         """订阅输出行：先发已有行，再实时发新行，最后发 None 表示结束。"""
         queue: asyncio.Queue = asyncio.Queue()
         self._subscribers.append(queue)
@@ -979,6 +1114,14 @@ async def _execute_provision(
                 prompt = event.get("prompt")
                 if prompt:
                     job.add_input(str(prompt))
+            elif event_type == "provision.link":
+                url = event.get("url")
+                if url:
+                    job.add_link(str(url))
+            elif event_type == "provision.code":
+                code = event.get("code")
+                if code:
+                    job.add_code(str(code))
             elif event_type == "provision.finished":
                 job.finish(
                     "ok" if event.get("ok") else "error",
@@ -999,6 +1142,10 @@ async def stream_job(job: ProvisionJob) -> AsyncIterator[dict[str, Any]]:
             yield _event("qr", runtime_id=job.runtime_id, data_url=item.data_url)
         elif isinstance(item, _ProvisionInput):
             yield _event("input", runtime_id=job.runtime_id, prompt=item.prompt)
+        elif isinstance(item, _ProvisionLink):
+            yield _event("link", runtime_id=job.runtime_id, url=item.url)
+        elif isinstance(item, _ProvisionCode):
+            yield _event("code", runtime_id=job.runtime_id, code=item.code)
         else:
             yield _event("output", runtime_id=job.runtime_id, text=item.text, level=item.level)
     yield _event(

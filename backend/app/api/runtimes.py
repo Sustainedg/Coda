@@ -345,7 +345,7 @@ async def runtime_auth(type_id: str, user: Annotated[User, Depends(current_user)
 
 @router.post("/{type_id}/login", dependencies=[Depends(require_admin)])
 async def login_runtime(type_id: str) -> StreamingResponse:
-    """启动一次内核登录（二维码走 SSE 的 ``provision.qr`` 事件推给前端）。"""
+    """启动一次内核登录（登录凭据走 SSE 的 ``provision.qr`` / ``provision.link`` / ``provision.code`` 事件推给前端）。"""
     return await _provision_stream(type_id, "login")
 
 
@@ -424,7 +424,7 @@ async def check_runtime(type_id: str) -> dict:
 async def list_provision_jobs() -> dict:
     """列出所有进行中 / 刚完成的安装任务（给前端刷新后恢复状态用）。
 
-    任务的输出里可能带登录二维码这类短期凭据，只允许管理员查看/订阅（AGENTS.md §7）。
+    任务的输出里可能带登录二维码 / 授权链接 / 配对码这类短期凭据，只允许管理员查看/订阅（AGENTS.md §7）。
     """
     return {"items": provisioning.job_registry.list()}
 
@@ -433,7 +433,8 @@ async def list_provision_jobs() -> dict:
 async def stream_provision_job(type_id: str) -> StreamingResponse:
     """重连到一个进行中任务的输出流（刷新页面后查看实时进度）。
 
-    重连会重放日志，其中登录动作的二维码是短期凭据，因此只对管理员开放。
+    重连会重放日志与登录动作的二维码 / 授权链接 / 配对码（都是短期凭据，只留在内存队列、
+    任务收尾即清除），因此只对管理员开放。
     """
     job = provisioning.job_registry.get(type_id)
     if job is None:

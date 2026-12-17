@@ -121,8 +121,8 @@ collab.engine.consume_turn()  ── 取就绪工单跑一步（max_parallel>1 �
 > 它包住原始 `AgentEvent` 后发给协作页；**不是**对这张表的扩展。
 >
 > 「内核管理」页（设置 → 内核管理）的安装 / 更新 / 卸载也走自有信封（`provision.started` / `provision.output` /
-> `provision.qr` / `provision.input` / `provision.finished`），由 `runtime/provisioning.py` 产出，
-> 同样**不属于**这张事件表。
+> `provision.qr` / `provision.link` / `provision.code` / `provision.input` / `provision.finished`），
+> 由 `runtime/provisioning.py` 产出，同样**不属于**这张事件表。
 
 ## 4. 适配器的契约
 
@@ -211,6 +211,11 @@ class AgentDefinition(ABC):
   需要把浏览器里的授权码贴回来的 OAuth 内核（如 Antigravity CLI）再输出一行
   `INPUT_PROMPT=<提示文本>`：框架据此产出 `provision.input` 事件并保持登录子进程的 stdin
   打开，界面弹出的输入框经 `POST /runtimes/{id}/login/input` 把文本写回子进程。
+  设备码 / 配对码型登录（如 Codex）的助手输出两行协议 `AUTH_LINK=<url>` 与
+  `DEVICE_CODE=<配对码>`：框架校验后分别产出 `provision.link` / `provision.code` 事件，
+  界面用共享的 `components/LoginDeviceCode.tsx` 显示可点击的授权页面与配对码（可复制）。
+  这两条协议行只在 `login` 动作里识别、不进任务日志；链接 / 配对码只留在内存任务队列，
+  管理员重连时重放、任务收尾即清除（任务列表快照不含它们）。
   只能交互式登录、没有可代跑子命令、也没有可编程登录入口的内核**不要声明
   `login_argv`**：只要适配器实现了 `auth_status()`，`GET /api/runtimes` 就会带
   `auth_supported=true`（前端展示登录状态）；但 `provisioning.commands.login` 为空时界面
@@ -220,7 +225,8 @@ class AgentDefinition(ABC):
 - **多账号**：适配器在 `auth_status()` 返回 `accounts`（`RuntimeAccount` 列表），并覆盖
   `activate_account()` / `remove_account()`，框架就提供 `POST /runtimes/{id}/accounts/{账号}/activate`
   与 `DELETE /runtimes/{id}/accounts/{账号}`；内核详情页据此渲染「切换 / 删除」。
-  槽位怎么存（文件快照 / 独立 HOME / 内核自己的多账号）是适配器的知识，框架只做接口。
+  槽位怎么存（文件快照 / 独立 HOME / 内核自己的多账号）是适配器的知识，框架只做接口
+  （例如 CodeBuddy 的快照槽位、Codex 的 `platform-accounts/` 槽位）。
   智能体可以按 `AgentProfile.account_id` 指定用哪个槽位：只在「官方默认」链路生效（自定义网关
   自带地址与密钥，不看内核登录态），对话 / 协作 / 重跑等运行启动前由运行层切换一次；切换失败
   只告警、不阻断运行。自动起标题走网关直连、不启动内核，因此也**不切号**（后台任务不该动
@@ -302,10 +308,12 @@ runtime/availability.scheduler()（lifespan 启动，随服务关闭取消）
 - 界面卡片据此显示「检测于 …」；可用性只是展示元数据，一次运行并不依赖它
   （`runtime/service.prepare_run` 不读它），所以缓存过期最多是版本号晚几小时。
 - `provision.*` 是安装器**自有的信封**（`provision.started / provision.output /
-  provision.qr / provision.input / provision.finished`），与协作域的 `collab.*` 同理，
-  **不是**适配器事件协议，因此不参与铁律 5 的四处同步。其中 `provision.qr` 与
-  `provision.input` 只在「登录」动作里出现：前者是短期登录二维码，后者是「请把授权码贴回来」
-  的提示（不含凭据）；登录子进程的输入写回接口同样只对管理员开放。
+  provision.qr / provision.link / provision.code / provision.input / provision.finished`），与协作域的
+  `collab.*` 同理，**不是**适配器事件协议，因此不参与铁律 5 的四处同步。其中 `provision.qr` /
+  `provision.link` / `provision.code` 与 `provision.input` 只在「登录」动作里出现：
+  `provision.qr` 是短期登录二维码，`provision.link`（`url`）/ `provision.code`（`code`）是设备码登录的
+  授权页面链接与配对码（仅内存任务队列、管理员重连时重放、收尾清除，不进日志 / 快照），
+  `provision.input` 是「请把授权码贴回来」的提示（不含凭据）；登录子进程的输入写回接口同样只对管理员开放。
 - 未声明 `provisioner` 的适配器（进程内 API 内核、`custom-cli`）卡片副标题写明
   「进程内运行」/「自备可执行文件」，平台不代管它们的环境。卸载属于破坏性操作，接口要求显式 `confirm`。
 
@@ -1135,6 +1143,10 @@ Alist / NAS 均可），需要时下载回来**重启恢复**。全部接口 `/a
 - Codex 默认把 OTEL 指标导出到它的分析后端，连不上时会在**退出前**干等满 10 秒
   （表现为「回复完还要等一会儿才结束」）。适配器用 `-c otel.metrics_exporter="none"` 关掉它；
   要自己接 OTEL 的可以在「额外命令行参数」里再覆盖回来。
+- Codex 已支持平台原生登录、登录状态与多账号槽位：登录走 `codex login --device-auth`
+  （助手 `codex_login.py` 输出 `AUTH_LINK=` / `DEVICE_CODE=`，成功后把 `auth.json` 存成
+  `~/.codex/platform-accounts/` 槽位）；`auth_status()` 只读 `auth.json` 与槽位索引（不联网、不跑 CLI），
+  多账号切换把选定槽位字节原样写回 `auth.json`，下次运行物化时生效，正在跑的一轮不换号。
 - Antigravity CLI 没有系统提示词旗标，人格统一拼进提示词最前面（`AGENTS.md` 属于用户项目，不写）。
 - 工具循环（API harness）的权限模型是「工作目录沙箱」，没有做命令级审批。
 - 技能「严格仅分配」只保证**平台注入的技能 == 智能体分配**：内核自带的个别技能（Claude Code 的

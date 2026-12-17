@@ -15,7 +15,8 @@
 | `codebuddy.webp` | CodeBuddy CLI | `assets.ferentin.net` 官方集成 Logo，2026-11-21 抓取 | 裁透明边、补正方形，256×256 WebP q90，原色 |
 | `doubao.png` | 豆包 CLI | 豆包工作官网头图（`doubao.com/work`）的「豆包工作」品牌标记，2026-11-20 抓取 | 裁出左侧方形标记，去透明边、补正方形，128×128 PNG |
 | `qwen.webp` | Qwen Code CLI | 官方仓库 `QwenLM/qwen-code` 的 `packages/desktop/bootstrap/qwen-code-logo.svg`，2026-12-02 抓取 | Chromium 768px 渲染 → 裁透明边、补正方形，256×256 WebP q90，原色 |
-| `pi.svg` | Pi Coding Agent | 按 Pi 的 π 形标手绘的中性几何图形（24×24 单色） | 遮罩染色，不含厂商商标 |
+| `pi.svg` | Pi Coding Agent | 用户提供的原色图形（`viewBox 0 0 800 800`），2026-12-17 提供 | 缩放进 24×24 画布，保留三块原色（SVG），`logo_style = "image"` 原色 |
+| `openclaw.svg` | OpenClaw | 官方品牌图（`openclaw.ai/brand/openclaw-horizontal-light-text.svg` / `openclaw.ai/favicon.svg`），2026-12-17 提供 | 取官方方形图标，等比缩放进 24×24 画布，保留渐变原色（SVG），`logo_style = "image"` 原色 |
 
 ## 约定
 

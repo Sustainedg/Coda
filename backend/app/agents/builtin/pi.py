@@ -280,7 +280,7 @@ class PiAgent(AgentDefinition):
     default_auth_style = "bearer"
     docs_url = "https://pi.dev"
     logo = "/icons/kernels/pi.svg"
-    logo_style = "mask"
+    logo_style = "image"
     capabilities = Capabilities(
         streaming=True,
         sessions=True,

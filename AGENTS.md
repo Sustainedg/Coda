@@ -363,8 +363,9 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 - **移动端（`/m/`）**：`src/mobile/pages/MobileXxxPage.tsx`，在 `src/mobile/MobileApp.tsx` 注册路由；
   样式写进 `src/mobile/mobile.css`。移动端页面**不得**引用 `src/pages/`、`src/App.tsx` 或
   `src/index.css`（有守卫测试 `tests/test_mobile_web.py`），但可以复用 `src/lib/*` 与纯展示组件
-  （共享白名单见 `docs/架构/ai-coding-standard.md` §8，以守卫测试为准；对话气泡只有 `MessageView`
-  一份、线程装配只有 `ConversationThread` 一份）。共享组件的样式段两端各写一份、共享段逐字一致
+  （共享白名单见 `docs/架构/ai-coding-standard.md` §8，以守卫测试为准，含 `LoginInput` /
+  `LoginDeviceCode` / `TaskProgressCard` 等；对话气泡只有 `MessageView` 一份、线程装配只有
+  `ConversationThread` 一份）。共享组件的样式段两端各写一份、共享段逐字一致
   （同样有守卫测试），改样式记得两边同步语义。
 - **两端功能对齐、交互各表**：桌面端有的能力移动端也要能用，但按触屏重做交互——协作组改用
   表单式编辑（与桌面端共用 `lib/collabDraft.ts` 的字段语义），不引用桌面端的编排画布。
@@ -432,10 +433,15 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
    登录必须把浏览器里的授权码贴回来时，助手再额外打印 `INPUT_PROMPT=<提示文本>`（框架产出
    `provision.input` 事件、界面弹输入框，用户提交的文本由 `POST /api/runtimes/{type_id}/login/input`
    写回登录子进程的 stdin，参考 `builtin/antigravity_login.py`）。
+   设备码 / 配对码型登录（参考 `builtin/codex_login.py`）的助手改打印 `AUTH_LINK=<url>` 与
+   `DEVICE_CODE=<配对码>`：框架校验后分别产出 `provision.link` / `provision.code` 事件，界面用共享
+   `LoginDeviceCode` 显示授权链接与配对码。两条协议行只在登录动作里识别、不落日志；链接 / 配对码
+   只留在管理员可见的内存任务队列（重连时重放、收尾清除，任务列表快照不含它们）。
 3. 多账号：内核若只维护「当前这一个」登录态，适配器可以把每次登录的凭据存档成平台侧槽位，
    在 `auth_status()` 的 `accounts` 里列出（`RuntimeAccount`），并覆盖
-   `activate_account()` / `remove_account()`（参考 `builtin/codebuddy_accounts.py`）。切换只影响
-   之后启动的对话，正在跑的不换号。
+   `activate_account()` / `remove_account()`（参考 `builtin/codebuddy_accounts.py`、Codex 的
+   `builtin/codex_accounts.py`——槽位存 `<codex_home>/platform-accounts/`，切换时把槽位字节原样写回
+   `auth.json`）。切换只影响之后启动的对话，正在跑的不换号。
 4. 不要把「怎么装」写进 `api/` 或 `runtime/`（框架层不得硬编码包管理器或内核 id）。
 5. 不支持由平台代管的适配器（进程内 API 内核、用户自备的 `custom-cli`）保持 `provisioner = None`，
    卡片副标题会写明「进程内运行」/「自备可执行文件」。
@@ -604,15 +610,15 @@ curl -s http://127.0.0.1:8010/api/health
 | `app/avatars.py` / `api/auth.py` 的头像接口 | `models.ADDITIVE_COLUMNS` 的 `users.avatar_file`、`schemas` / `types.ts` 的 `AuthUser.avatar`、前端 `lib/avatar.ts` + `UserAvatar` / `AvatarUploader`（两端共用）、`tests/test_auth.py` 的头像用例 |
 | 任一资产表新增 `owner_id` 或新的共享目录 | 对应 `ADDITIVE_COLUMNS`、`bootstrap.backfill_ownership`、列表/详情/写入三处的归属过滤、成员端应隐藏的管理员按钮 |
 | `runtime/runner.py` | CLI 与 API 两条路径、取消/超时、脱敏 |
-| `runtime/provisioning.py` | 运行时维护动作：命令来自适配器、SSE 事件信封（含登录的 `provision.qr` / `provision.input` 与 `login/input` 写回）、超时、取消、脱敏；任务列表 / 重连接口收紧为管理员 |
+| `runtime/provisioning.py` | 运行时维护动作：命令来自适配器、SSE 事件信封（含登录的 `provision.qr` / `provision.link` / `provision.code` / `provision.input` 与 `login/input` 写回；`link` / `code` 仅登录动作、仅内存队列、管理员重连重放、收尾清除）、超时、取消、脱敏；任务列表 / 重连接口收紧为管理员 |
 | 新增「运行时可由平台安装 / 更新」 | 适配器的 `provisioner`（`RuntimeProvisioner`）+ `docs/架构/architecture.md` §4.1 |
 | 新增 `ConfigField` | 无需改前端；但要在 `bootstrap.py` 播种默认值里确认不影响首次启动 |
 | `AgentProfile` 新增字段 | `schemas.py` 读写、**`api/agents.py` 的 `_to_read` / `create` / `duplicate` 手工构造点透传**（Read 漏字段 + 前端整包 PATCH = 静默清空）、`ADDITIVE_COLUMNS` 登记、前端 `types.ts` 与智能体设定页（两端）、旧数据兼容 |
 | 新增「全局一份 + 多智能体引用」的实体（如凭据） | 独立表 + 引用表（仿 `agent_skills` / `agent_credentials`）、运行时按引用注入、接口只回掩码、设置页与智能体设定页两条入口 |
 | 新增「统一编目 + 智能体分配」的实体（如 MCP 服务器） | 编目表 + 分配表（仿 `skills` / `agent_skills`）、适配器声明扫描与物化钩子、`runtime/` 的编目/分配/物化、接口只回掩码、两端页面 + 智能体设定页两条分配入口 |
 | 新增适配器模块 | `registry` 自动加载（确认 import 无副作用/无网络请求）、`/api/agent-types`、文档表格 |
-| 前端新增页面 | `App.tsx` 的 `NAV` + `Routes`、`index.css` |
-| `frontend/src/mobile/*` · `frontend/m/index.html` | `MobileApp.tsx` 路由、`mobile.css`、`vite.config.ts` 的多入口、`tests/test_mobile_web.py` |
+| 前端新增页面 | `App.tsx` 的 `NAV` + `Routes`、`index.css`；两端共用的组件登记进 `docs/架构/ai-coding-standard.md` §8 白名单（如 `LoginDeviceCode`）并加守卫测试 |
+| `frontend/src/mobile/*` · `frontend/m/index.html` | `MobileApp.tsx` 路由、`mobile.css`（与 `index.css` 共享样式段逐字一致）、`vite.config.ts` 的多入口、`public/m/sw.js` 缓存版本 +1、`tests/test_mobile_web.py` |
 | `frontend/public/m/*`（manifest / Service Worker）· `public/icons/*` | `main.py:resolve_spa_target` 的前缀分派；应用图标由 `scripts/gen_icons.py` 重新生成（`tests/test_frontend_assets.py` 会核对），母版位图在 `assets/brand/`；`public/icons/kernels/*.svg` 是各内核的品牌图，属于适配器声明，不归生成脚本管；**改了图标要同步 `components/BrandMark.tsx`**（界面品牌标直接用同一张品牌图，位图自带品牌色） |
 | 内核图标（`public/icons/kernels/*`） | 图形本身是手工 / 厂商产物；但要**内嵌**进前端包（图标秒显，运行期不读外部路径）：改完图形跑 `python3 scripts/gen_kernel_logos.py` 重新生成 `frontend/src/lib/kernelLogos.ts`（`tests/test_frontend_assets.py` 会核对）。取地址统一走 `frontend/src/lib/kernelIcons.ts`（内嵌清单 + 内存缓存 + 预解码），别在页面里直接写 `/icons/kernels/...` |
 | `im/*`（IM 域） | `pytest tests/test_im.py` + `tests/test_im_architecture.py`（分层 / 平台元数据 / 归属）；新增平台只加 `base.PLATFORMS` 一条 + `platforms/` 一个模块；IM 表加列登记 `im/tables.py` 的 `ADDITIVE_COLUMNS`；碰运行层只能改 `bridge.py`；同步 `docs/功能文档/im.md` |

@@ -4,6 +4,7 @@ import { useAuth } from '../../components/AuthGate'
 import { RefreshIcon } from '../../components/Icons'
 import { KernelLogo } from '../../components/KernelLogo'
 import { KernelNetworkPanel } from '../../components/KernelNetworkPanel'
+import { LoginDeviceCode } from '../../components/LoginDeviceCode'
 import { LoginInput } from '../../components/LoginInput'
 import { api } from '../../lib/api'
 import { HIDDEN_RUNTIME_IDS } from '../../lib/runtimeUi'
@@ -40,6 +41,10 @@ interface Job {
   qr?: string | null
   /** 双向登录请求输入时的提示文本（OAuth 授权码）；没有则隐藏输入框 */
   inputPrompt?: string | null
+  /** 设备码登录的授权页面链接；任务结束后清空 */
+  link?: string | null
+  /** 设备码登录的配对码；任务结束后清空 */
+  code?: string | null
   status: 'running' | 'ok' | 'error'
   error?: string | null
 }
@@ -237,6 +242,8 @@ export function MobileRuntimesPage() {
       lines: [],
       qr: null,
       inputPrompt: null,
+      link: null,
+      code: null,
       status: 'running',
     })
     setShowLog(true)
@@ -259,8 +266,14 @@ export function MobileRuntimesPage() {
         setJob((prev) => (prev ? { ...prev, qr: event.data_url ?? null } : prev))
       } else if (event.type === 'provision.input') {
         setJob((prev) => (prev ? { ...prev, inputPrompt: event.prompt ?? null } : prev))
+      } else if (event.type === 'provision.link') {
+        setJob((prev) => (prev ? { ...prev, link: event.url ?? null } : prev))
+      } else if (event.type === 'provision.code') {
+        setJob((prev) => (prev ? { ...prev, code: event.code ?? null } : prev))
       } else if (event.type === 'provision.finished') {
-        setJob((prev) => (prev ? { ...prev, status: event.ok ? 'ok' : 'error', error: event.error } : prev))
+        setJob((prev) =>
+          prev ? { ...prev, status: event.ok ? 'ok' : 'error', error: event.error, link: null, code: null } : prev,
+        )
         if (event.auth) {
           setAuth((prev) => ({ ...prev, [runtime.id]: event.auth ?? null }))
         }
@@ -315,6 +328,8 @@ export function MobileRuntimesPage() {
       lines: [],
       qr: null,
       inputPrompt: null,
+      link: null,
+      code: null,
       status: info.status,
     })
     const controller = new AbortController()
@@ -332,8 +347,14 @@ export function MobileRuntimesPage() {
         setJob((prev) => (prev ? { ...prev, qr: event.data_url ?? null } : prev))
       } else if (event.type === 'provision.input') {
         setJob((prev) => (prev ? { ...prev, inputPrompt: event.prompt ?? null } : prev))
+      } else if (event.type === 'provision.link') {
+        setJob((prev) => (prev ? { ...prev, link: event.url ?? null } : prev))
+      } else if (event.type === 'provision.code') {
+        setJob((prev) => (prev ? { ...prev, code: event.code ?? null } : prev))
       } else if (event.type === 'provision.finished') {
-        setJob((prev) => (prev ? { ...prev, status: event.ok ? 'ok' : 'error', error: event.error } : prev))
+        setJob((prev) =>
+          prev ? { ...prev, status: event.ok ? 'ok' : 'error', error: event.error, link: null, code: null } : prev,
+        )
         if (event.auth) {
           setAuth((prev) => ({ ...prev, [runtimeId]: event.auth ?? null }))
         }
@@ -614,6 +635,9 @@ export function MobileRuntimesPage() {
                 <img src={job.qr} alt="登录二维码" />
                 <span>用手机扫描二维码完成登录；扫码成功后状态会自动更新。</span>
               </div>
+            )}
+            {job.status === 'running' && (job.link || job.code) && (
+              <LoginDeviceCode link={job.link} code={job.code} />
             )}
             {job.inputPrompt && job.status === 'running' && (
               <LoginInput prompt={job.inputPrompt} onSubmit={submitLoginInput} />

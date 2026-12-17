@@ -4,6 +4,7 @@ import { useAuth } from '../components/AuthGate'
 import { RefreshIcon } from '../components/Icons'
 import { KernelLogo } from '../components/KernelLogo'
 import { KernelNetworkPanel } from '../components/KernelNetworkPanel'
+import { LoginDeviceCode } from '../components/LoginDeviceCode'
 import { LoginInput } from '../components/LoginInput'
 import { api, ApiError } from '../lib/api'
 import { formatListTime } from '../lib/datetime'
@@ -125,6 +126,8 @@ export function KernelDetailPage() {
       lines: [],
       qr: null,
       inputPrompt: null,
+      link: null,
+      code: null,
       status: info.status,
       error: info.error ?? null,
     })
@@ -143,9 +146,15 @@ export function KernelDetailPage() {
         setJob((prev) => (prev ? { ...prev, qr: event.data_url ?? null } : prev))
       } else if (event.type === 'provision.input') {
         setJob((prev) => (prev ? { ...prev, inputPrompt: event.prompt ?? null } : prev))
+      } else if (event.type === 'provision.link') {
+        setJob((prev) => (prev ? { ...prev, link: event.url ?? null } : prev))
+      } else if (event.type === 'provision.code') {
+        setJob((prev) => (prev ? { ...prev, code: event.code ?? null } : prev))
       } else if (event.type === 'provision.finished') {
         setJob((prev) =>
-          prev ? { ...prev, status: event.ok ? 'ok' : 'error', error: event.error ?? null } : prev,
+          prev
+            ? { ...prev, status: event.ok ? 'ok' : 'error', error: event.error ?? null, link: null, code: null }
+            : prev,
         )
         if (event.auth) setAuth(event.auth)
       }
@@ -255,6 +264,8 @@ export function KernelDetailPage() {
       lines: [],
       qr: null,
       inputPrompt: null,
+      link: null,
+      code: null,
       status: 'running',
     })
 
@@ -271,9 +282,15 @@ export function KernelDetailPage() {
         setJob((prev) => (prev ? { ...prev, qr: event.data_url ?? null } : prev))
       } else if (event.type === 'provision.input') {
         setJob((prev) => (prev ? { ...prev, inputPrompt: event.prompt ?? null } : prev))
+      } else if (event.type === 'provision.link') {
+        setJob((prev) => (prev ? { ...prev, link: event.url ?? null } : prev))
+      } else if (event.type === 'provision.code') {
+        setJob((prev) => (prev ? { ...prev, code: event.code ?? null } : prev))
       } else if (event.type === 'provision.finished') {
         setJob((prev) =>
-          prev ? { ...prev, status: event.ok ? 'ok' : 'error', error: event.error ?? null } : prev,
+          prev
+            ? { ...prev, status: event.ok ? 'ok' : 'error', error: event.error ?? null, link: null, code: null }
+            : prev,
         )
         if (event.auth) setAuth(event.auth)
       }
@@ -683,6 +700,9 @@ function KernelDetailContent({
                 <img src={job.qr} alt="登录二维码" />
                 <span>用手机扫描二维码完成登录；扫码成功后状态会自动更新。</span>
               </div>
+            )}
+            {job.status === 'running' && (job.link || job.code) && (
+              <LoginDeviceCode link={job.link} code={job.code} />
             )}
             {job.inputPrompt && job.status === 'running' && (
               <LoginInput prompt={job.inputPrompt} onSubmit={onSubmitInput} />

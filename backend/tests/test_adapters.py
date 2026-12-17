@@ -3,10 +3,13 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import pytest
+
 import app.agents.builtin.codebuddy_cli as codebuddy_cli
 import app.agents.builtin.qwen_cli as qwen_cli
 from app.agents import AgentContext, get_agent, known_ids
-from app.agents.base import AgentRun
+from app.agents.base import AgentRun, RuntimeAccount
+from app.agents.builtin import codex_accounts
 from app.agents.mcp import McpServerSpec
 
 
@@ -2137,3 +2140,154 @@ def test_qwen_cli_auth_status_and_system_defaults(tmp_path, monkeypatch):
     status = definition.auth_status()
     assert status.logged_in is True
     assert "登录凭据" in status.detail
+
+
+# --- Codex 登录与多账号槽位 ------------------------------------------------
+
+
+_CODEX_AUTH_A = {
+    "auth_mode": "chatgpt",
+    "tokens": {
+        "account_id": "accont-aaaa-1111",
+        "login_owner_id": "owner-aaaa",
+        "id_token": "SECRET_ID_TOKEN_A",
+        "access_token": "SECRET_ACCESS_TOKEN_A",
+    },
+}
+_CODEX_AUTH_B = {
+    "auth_mode": "chatgpt",
+    "tokens": {
+        "account_id": "accont-bbbb-2222",
+        "login_owner_id": "owner-bbbb",
+        "id_token": "SECRET_ID_TOKEN_B",
+        "access_token": "SECRET_ACCESS_TOKEN_B",
+    },
+}
+
+
+def _isolate_codex_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    return tmp_path / ".codex"
+
+
+def _write_codex_live(home, data) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    text = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+    (home / "auth.json").write_text(text, encoding="utf-8")
+
+
+def test_codex_declares_visual_login_helper_and_account_slots():
+    """Codex 走官方设备码登录助手；登录态 / 槽位接口都通过适配器暴露。"""
+    from pathlib import Path
+
+    definition = get_agent("codex")
+    assert definition.supports_auth() is True
+    assert definition.supports_accounts() is True
+    assert definition.provisioner is not None
+    assert definition.provisioner.supports("login") is True
+    argv = definition.provisioner.argv_for("login")
+    assert len(argv) == 2
+    assert Path(argv[1]).is_file()
+    assert Path(argv[1]).name == "codex_login.py"
+    declared = definition.provisioner.to_dict()["commands"]["login"]
+    assert declared
+    assert Path(declared[-1]).name == "codex_login.py"
+
+
+def test_codex_auth_status_reports_file_state_and_saved_accounts(monkeypatch, tmp_path):
+    """只看文件：缺失 / 不完整 / 有效三种状态，槽位在任何状态下都列出。"""
+    home = _isolate_codex_env(monkeypatch, tmp_path)
+    definition = get_agent("codex")
+    home.mkdir(parents=True, exist_ok=True)
+
+    status = definition.auth_status()
+    assert status.required is True
+    assert status.logged_in is False
+    assert status.account is None
+    assert status.accounts == []
+    assert "未检测到 Codex 登录凭据" in status.detail
+    assert "授权链接" in status.detail and "配对码" in status.detail
+
+    # 不完整的 auth.json（缺 tokens / 不是对象 / 不是 JSON）都要提示重新登录
+    for bad in (
+        '{"auth_mode": "chatgpt"}',
+        '{"auth_mode": "chatgpt", "tokens": "not-a-dict"}',
+        "{not json",
+        "",
+    ):
+        _write_codex_live(home, bad)
+        status = definition.auth_status()
+        assert status.logged_in is False, bad
+        assert "重新登录" in status.detail
+        assert status.accounts == []
+
+    # 有效登录态 + 两个槽位
+    _write_codex_live(home, _CODEX_AUTH_A)
+    slot_a = codex_accounts.snapshot_live()["id"]
+    _write_codex_live(home, _CODEX_AUTH_B)
+    slot_b = codex_accounts.snapshot_live()["id"]
+
+    status = definition.auth_status()
+    assert status.logged_in is True
+    assert status.account == "Codex 账号 accont-b"
+    assert "检测到本机 Codex 登录凭据" in status.detail
+    assert "已保存 2 个账号" in status.detail
+    assert all(isinstance(item, RuntimeAccount) for item in status.accounts)
+    assert [item.id for item in status.accounts if item.active] == [slot_b]
+    assert "SECRET_" not in json.dumps(status.to_dict())
+
+    # 删掉实时登录态：槽位仍在，但不标 active
+    (home / "auth.json").unlink()
+    status = definition.auth_status()
+    assert status.logged_in is False
+    assert [item.id for item in status.accounts] == [slot_b, slot_a]
+    assert all(item.active is False for item in status.accounts)
+
+
+def test_codex_adapter_switches_and_removes_account_slots(monkeypatch, tmp_path):
+    home = _isolate_codex_env(monkeypatch, tmp_path)
+    definition = get_agent("codex")
+
+    _write_codex_live(home, _CODEX_AUTH_A)
+    slot_a = codex_accounts.snapshot_live()["id"]
+    blos_a = (home / "auth.json").read_bytes()
+    _write_codex_live(home, _CODEX_AUTH_B)
+    slot_b = codex_accounts.snapshot_live()["id"]
+
+    # 切换：live auth.json 换成槽位字节，auth_status 的 account 跟着变
+    assert definition.activate_account(slot_a) is None
+    assert (home / "auth.json").read_bytes() == blos_a
+    assert definition.auth_status().account == "Codex 账号 accont-a"
+    assert [item.id for item in definition.auth_status().accounts if item.active] == [slot_a]
+
+    # 删除槽位不改 live
+    live_before = (home / "auth.json").read_bytes()
+    definition.remove_account(slot_b)
+    assert [item.id for item in definition.auth_status().accounts] == [slot_a]
+    assert (home / "auth.json").read_bytes() == live_before
+
+    # 非法 / 不存在的槽位标识 → KeyError 原样向上
+    for bad in ("not-an-id", "../../etc/paswd", ""):
+        with pytest.raises(KeyError):
+            definition.activate_account(bad)
+        with pytest.raises(KeyError):
+            definition.remove_account(bad)
+    with pytest.raises(KeyError):
+        definition.activate_account("a" * 16)
+    with pytest.raises(KeyError):
+        definition.remove_account("a" * 16)
+
+    # 写不进 live auth.json → RuntimeError 原样向上
+    live = home / "auth.json"
+    live.unlink()
+    live.mkdir()
+    with pytest.raises(RuntimeError):
+        definition.activate_account(slot_a)
+    live.rmdir()
+
+    # 删不掉槽位文件 → RuntimeError 原样向上
+    slot = codex_accounts.accounts_root() / f"{slot_a}.json"
+    slot.unlink()
+    slot.mkdir()
+    with pytest.raises(RuntimeError):
+        definition.remove_account(slot_a)

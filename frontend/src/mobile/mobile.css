@@ -2188,6 +2188,19 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .runtime-log-warn { color: var(--warn); }
 
+/* ================= 设备码登录：授权链接 + 配对码（两端共用这一份）================= */
+.login-device {
+  display: flex; flex-direction: column; align-items: stretch; gap: 8px;
+  padding: 12px; border-radius: var(--radius-sm);
+  background: var(--bg-panel); border: 1px solid var(--border);
+}
+.login-device-code {
+  display: block; font-family: var(--mono); font-size: 24px; font-weight: 600;
+  letter-spacing: 2px; text-align: center; padding: 10px 12px;
+  border-radius: var(--radius-sm); background: var(--bg-input); border: 1px solid var(--border);
+  user-select: all; word-break: break-all; overflow-wrap: anywhere;
+}
+
 /* 登录二维码：白底保证任何主题下都扫得出来 */
 .login-qr {
   display: flex; flex-direction: column; align-items: center; gap: 8px;
@@ -2635,15 +2648,40 @@ code, pre, .mono { font-family: var(--mono); }
 .account-reset-row { display: flex; gap: 8px; width: 100%; }
 .account-reset-row .input { flex: 1; }
 
-/* 用户头像（`components/UserAvatar.tsx`，两端共用）：有图显示图，没图显示显示名首字母。
-   底色用品牌渐变，和「没有头像」时的首字母圆是同一个视觉，换了图也不会跳。 */
+/* 用户头像（`components/UserAvatar.tsx`，两端共用）：有图显示图，没图显示显示名首字母的
+   默认头像。配色按用户稳定地从精选色板里挑（--avatar-from / --avatar-to / --avatar-glow
+   由组件内联），叠顶部柔光与底部暗角，做出一点厚度；不再是一成不变的粉紫平涂。 */
 .user-avatar {
   --avatar-size: 28px;
+  --avatar-from: #9b7bff;
+  --avatar-to: #d94fd0;
+  --avatar-glow: rgba(217, 79, 208, 0.34);
+  position: relative; isolation: isolate;
   width: var(--avatar-size); height: var(--avatar-size);
   flex: none; display: grid; place-items: center; overflow: hidden;
-  border-radius: 50%; background: linear-gradient(135deg, var(--brand), #7b5cff);
+  border-radius: 50%;
+  background: linear-gradient(145deg, var(--avatar-from), var(--avatar-to));
   color: #fff; font-size: calc(var(--avatar-size) * 0.42);
-  font-weight: 700; line-height: 1; user-select: none;
+  font-weight: 750; line-height: 1; user-select: none;
+  box-shadow: 0 2px calc(var(--avatar-size) * 0.18) var(--avatar-glow);
+}
+/* 顶部高光：左上角一片柔和的白，让圆面看起来微微鼓起 */
+.user-avatar.fallback::before {
+  content: ''; position: absolute; left: 0; right: 0; top: 0; bottom: 0; z-index: 0;
+  background: radial-gradient(circle at 28% 20%, rgba(255, 255, 255, 0.48), transparent 58%);
+  pointer-events: none;
+}
+/* 底部暗角 + 一圈内描边：深色、浅色主题下轮廓都清楚 */
+.user-avatar.fallback::after {
+  content: ''; position: absolute; left: 0; right: 0; top: 0; bottom: 0; z-index: 0;
+  background: radial-gradient(circle at 76% 92%, rgba(20, 10, 48, 0.30), transparent 62%);
+  border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
+  pointer-events: none;
+}
+.user-avatar-initial {
+  position: relative; z-index: 1; display: block;
+  transform: translateY(-1%);
+  letter-spacing: -0.02em;
 }
 .user-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
 

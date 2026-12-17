@@ -97,6 +97,33 @@ export function avatarInitial(name: string | null | undefined): string {
   return text.slice(0, 1).toUpperCase()
 }
 
+/**
+ * 没设头像时首字母圆的配色盘：挑几组耐看、与品牌紫不打架的「上亮下深」渐变。
+ *
+ * 固定色板而不是按哈希实时算色相 —— 随机色相常会撞出灰绿、土黄这类不好看的过渡，
+ * 色板能保证每个人拿到的都是同一套精致配色。同一个种子永远抽到同一组，头像不跳色。
+ */
+export const AVATAR_TONES = [
+  { from: '#9b7bff', to: '#d94fd0', glow: 'rgba(217, 79, 208, 0.34)' },
+  { from: '#5ac8ff', to: '#4f6dff', glow: 'rgba(79, 109, 255, 0.34)' },
+  { from: '#ff9b6e', to: '#e64d8f', glow: 'rgba(230, 77, 143, 0.34)' },
+  { from: '#4fe0b6', to: '#2897c9', glow: 'rgba(40, 151, 201, 0.34)' },
+  { from: '#ffd06b', to: '#f07b45', glow: 'rgba(240, 123, 69, 0.34)' },
+  { from: '#ff7fa6', to: '#a855ff', glow: 'rgba(168, 85, 255, 0.34)' },
+  { from: '#6fd6ff', to: '#2b7fd6', glow: 'rgba(43, 127, 214, 0.34)' },
+  { from: '#ff9a8a', to: '#d9526b', glow: 'rgba(217, 82, 107, 0.34)' },
+] as const
+
+/** 按种子（用户 id / 显示名）稳定地挑一组首字母圆配色。 */
+export function avatarTone(seed: string | null | undefined): (typeof AVATAR_TONES)[number] {
+  const text = (seed ?? '').trim()
+  let hash = 7
+  for (let index = 0; index < text.length; index += 1) {
+    hash = (hash * 31 + text.charCodeAt(index)) >>> 0
+  }
+  return AVATAR_TONES[hash % AVATAR_TONES.length]
+}
+
 /** 上传前的本地校验：只收位图、大小可控。返回给用户看的中文原因，通过时返回 `null`。 */
 export function validateAvatarFile(file: File): string | null {
   if (!ALLOWED_TYPES.has(file.type)) return '只支持 PNG / JPEG / WebP 图片'

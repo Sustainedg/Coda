@@ -412,7 +412,8 @@ def skill_mount(self, ctx):
 复用安装日志那套 SSE：
 
 1. 给 `RuntimeProvisioner` 增加可选 `login_argv`，`Action` 加 `"login"`；
-2. 后端启动 `doubao login --qr=png`，从输出里截 `QR_IMAGE=<路径>`；
+2. 后端启动 `doubao login --qr=png`，从输出里截 `QR_IMAGE=<路径>`（平台通用登录协议含
+   `QR_IMAGE=` / `AUTH_LINK=` / `DEVICE_CODE=` / `INPUT_PROMPT=`，本内核只用二维码）；
 3. **不要**把服务器临时路径直接给浏览器：后端读取图片（校验 PNG 魔数、≤2 MB），
    以 `data:` URL 形式塞进 `provision.output` 事件；前端 `<img>` 直接显示；
 4. 轮询 / 等待命令退出后自动跑 `doubao auth status` 回报结果；
@@ -528,7 +529,7 @@ CSS（桌面 `index.css` 与移动端 `mobile.css` 各一份）：
 | `backend/app/agents/builtin/doubao_cli.py` | 适配器 |
 | `backend/app/agents/builtin/util.py` | `npm_install_argv(..., registry=None)` |
 | `backend/app/agents/base.py` | `AuthStatus`、`logo_style`、`auth_status()`、`RuntimeProvisioner.login_argv` |
-| `backend/app/runtime/provisioning.py` | `login` 动作、`QR_IMAGE=` 解析、`provision.qr` 事件 |
+| `backend/app/runtime/provisioning.py` | `login` 动作、通用登录协议行解析（`QR_IMAGE=` / `AUTH_LINK=` / `DEVICE_CODE=` / `INPUT_PROMPT=`）与对应 `provision.*` 事件 |
 | `backend/app/api/runtimes.py` | `logo_style` 下发、`GET /auth`、`POST /login` |
 | `frontend/src/lib/types.ts` / `api.ts` | `RuntimeAction` 加 `login`、登录状态与二维码事件 |
 | `frontend/src/components/KernelLogo.tsx` | 双形态（mask / img） |

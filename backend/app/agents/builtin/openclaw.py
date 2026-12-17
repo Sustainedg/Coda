@@ -247,7 +247,7 @@ class OpenClawAgent(AgentDefinition):
     default_auth_style = "bearer"
     docs_url = "https://docs.openclaw.ai/"
     logo = "/icons/kernels/openclaw.svg"
-    logo_style = "mask"
+    logo_style = "image"
     capabilities = Capabilities(
         # --json 只在回合结束时给最终结果，P0 没有流式。
         streaming=False,

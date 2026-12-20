@@ -82,6 +82,29 @@ class TraceSink(Protocol):
 
 
 @dataclass(slots=True)
+class McpCompatibility:
+    """某个内核能不能用「传输方式 + 认证模式」这一组合。
+
+    * ``supported``：已验证可用；
+    * ``unsupported``：明确不支持（例如内核根本没有 MCP 能力）；
+    * ``unknown``：还没验证过（例如尚未实测的 CLI 组合）。
+
+    ``unsupported`` 与 ``unknown`` **都**阻止新增绑定与运行，区别只在于
+    提示用户的话术。
+    """
+
+    status: str
+    reason: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "supported"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"status": self.status, "reason": self.reason}
+
+
+@dataclass(slots=True)
 class ConfigField:
     """一个可由用户编辑的配置项的声明式描述。
 
@@ -760,6 +783,28 @@ class AgentDefinition(ABC):
         框架只按声明写文件，不关心具体是哪个内核。
         """
         return None
+
+    def mcp_compatibility(self, transport: str, auth_mode: str) -> McpCompatibility:
+        """这个内核能不能用「传输方式 + 认证模式」这一组合。
+
+        这是**唯一**的能力判据：分配、换内核、运行与接口读模型都问它，
+        不允许各处各维护一份内核清单。
+
+        默认口径：
+
+        * 内核没有 MCP 能力 → ``unsupported``；
+        * 共享（``shared``）与无鉴权（``none``）→ ``supported``（与升级前一致）；
+        * 独立身份（``identity``）→ ``unknown``：**没有实测过的组合不开放**。
+
+        适配器验证过某个组合后覆盖本方法即可（见 ``openai_harness.py``）。
+        """
+        if not self.capabilities.mcp:
+            return McpCompatibility("unsupported", f"内核「{self.name}」不支持 MCP")
+        if auth_mode in ("shared", "none"):
+            return McpCompatibility("supported")
+        return McpCompatibility(
+            "unknown", f"内核「{self.name}」还没有验证过独立身份连接"
+        )
 
 
 class AgentRun:

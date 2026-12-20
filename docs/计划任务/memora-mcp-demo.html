@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Coda × Memora · 从独立身份到未来网关</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#142e34;--dim:#496269;--line:#d4dfdf;--sea:#07685b;--sand:#fff1d5;--blue:#2653a3;--paper:#f5f7f4}
+body{margin:0;background:var(--paper);font:16px/1.75 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink)}
+header,main,footer{width:min(1080px,92%);margin:auto}
+header,nav,.bar,.switch,.actions,.brand{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.bar{justify-content:space-between}
+header{padding:20px 0;border-bottom:1px solid var(--line)}
+.brand{font-size:19px;letter-spacing:-.5px}
+.brand i{display:grid;place-items:center;background:var(--sea);color:white;border-radius:11px;width:36px;height:36px;font:700 24px Georgia}
+a{color:var(--sea);text-underline-offset:5px}
+nav a{text-decoration:none;color:var(--dim);font-size:14px;padding:5px}
+nav a:hover{text-decoration:underline}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(34px,5vw,58px);letter-spacing:-.05em;line-height:1.2;margin:14px 0 20px}
+h2{font-size:clamp(26px,4vw,36px);letter-spacing:-.035em;line-height:1.35;margin:8px 0 14px}
+h3{font-size:19px;margin-bottom:8px}
+p{color:var(--dim);max-width:50em}
+.hero{padding:56px 0 32px;display:grid;grid-template-columns:1fr 275px;gap:25px;align-items:center}
+.hero p{font-size:18px}
+.hero svg{width:100%}
+small,.tag{font-size:13px;color:var(--dim)}
+.tag{color:var(--sea);font-weight:750;letter-spacing:.09em}
+.panel{border:1px solid var(--line);background:white;border-radius:22px;padding:clamp(16px,3vw,32px);box-shadow:0 10px 26px #173e3610;margin:22px 0}
+.bar h3{margin:0}
+button,select{font:inherit;color:var(--ink);padding:9px 16px;border-radius:10px;border:1px solid #b6caca;background:white;cursor:pointer;max-width:100%}
+button:hover,select:hover{border-color:var(--sea)}
+:focus-visible{outline:3px solid #d77b16;outline-offset:3px}
+.switch{gap:4px;background:#edf2f1;padding:4px;border-radius:13px}
+.switch button{border:0;background:transparent;font-weight:650;font-size:15px}
+.switch [aria-pressed=true],button.go{background:var(--sea);color:white}
+button.go:hover{background:#054d44}
+.flow{display:grid;grid-template-columns:1fr .28fr 1.15fr .28fr 1.2fr;align-items:center;gap:8px;margin-top:14px}
+.node{background:#eef3f5;padding:16px;border-radius:13px;line-height:1.55;min-width:0}
+.node b,.node small{display:block}
+.node small{margin-bottom:4px;color:inherit}
+.jade{color:#075e53;background:#def5ed}
+.sky{color:var(--blue);background:#eaf0ff}
+.gold{color:#854a09;background:var(--sand)}
+.arrow{height:2px;background:#829d98;position:relative}
+.arrow:after{content:"";position:absolute;right:0;top:-4px;border:5px solid transparent;border-left:8px solid #829d98;border-right:0}
+.address{font:14px/1.6 ui-monospace,monospace;overflow-wrap:anywhere;color:var(--dim);margin:20px 0 8px}
+.note{padding:16px 20px;background:#edf6f2;color:#164f46;border-radius:12px;margin-top:18px}
+.note.warn{color:#824405;background:var(--sand)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+.terms{display:grid;grid-template-columns:repeat(4,1fr);gap:20px;margin-top:30px}
+.terms p{font-size:15px}
+section{padding:48px 0 24px;border-top:1px solid var(--line);margin-top:36px}
+.card{border:1px solid var(--line);border-radius:16px;padding:22px;background:white}
+.grid{margin-top:20px}
+ol{padding-left:1.45em;margin-bottom:0}
+li{padding:4px 0}
+li::marker{color:var(--sea);font-weight:bold}
+.demo{display:grid;grid-template-columns:215px 1fr;overflow:hidden;padding:0}
+aside{background:#123e40;color:white;padding:26px 20px}
+aside small{color:#bbd8d4}
+aside div{margin:12px 0;padding:10px;border-radius:9px}
+aside .active{background:#285959}
+.screen{padding:clamp(18px,3vw,34px);min-width:0}
+.field{display:grid;grid-template-columns:120px 1fr;align-items:center;gap:12px;margin-top:16px}
+.actions{margin-top:20px}
+.result{border-top:1px solid var(--line);margin-top:22px;padding-top:18px}
+.result .grid{margin:8px 0}
+.check{font-weight:bold;color:var(--sea)}
+details{padding:18px 0;border-bottom:1px solid var(--line)}
+summary{font-size:18px;cursor:pointer;font-weight:650}
+details p{margin-top:10px}
+footer{border-top:1px solid var(--line);padding:26px 0 55px;margin-top:30px;color:var(--dim)}
+@media(max-width:760px){
+.hero,.grid,.demo{grid-template-columns:1fr}
+.hero{padding-top:34px}.hero svg{display:none}
+.terms{grid-template-columns:1fr 1fr}
+.flow{grid-template-columns:1fr 14px 1.05fr 14px 1.15fr;gap:3px}
+.node{padding:10px 7px;font-size:14px}.node small{font-size:12px}
+aside{padding:12px 18px}aside div{display:none}aside .active{display:inline;margin:0 0 0 10px;padding:5px}
+.field{grid-template-columns:1fr;gap:4px}
+.switch button{font-size:14px;padding:8px 10px}
+nav{gap:4px}.bar{gap:8px}
+}
+@media(max-width:480px){
+.flow{grid-template-columns:1fr;justify-items:stretch;background:#f6f8f8;padding:10px;border-radius:12px}
+.arrow{width:15px;transform:rotate(90deg);margin:7px auto}
+.node{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:10px}
+.node small{margin:0}.terms{gap:15px}.terms h3{font-size:16px}
+}
+@media print{.panel,.card,details{break-inside:avoid}header nav,.actions{display:none}section{padding:12px 0}body{font-size:13px}*{box-shadow:none!important}}
+
+.road{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:6px 0 20px}
+.road button{display:block;text-align:left;line-height:1.55;padding:18px 20px;border-radius:16px}
+.road b,.road span{display:block}.road b{margin:3px 0;font-size:19px}
+.road span{font-size:14px}
+.road [aria-pressed=true]{background:#123e40;color:white;box-shadow:inset 0 -5px #67c9ab}
+.road [aria-pressed=true] small{color:#b5f0e1}
+.road [aria-pressed=true] small:after{content:"　✓ 当前图"}
+.routeview{background:#fff;border-radius:18px;padding:clamp(16px,3vw,30px);border:1px solid var(--line)}
+.routeview .bar{margin-bottom:18px}
+.routeview .node{padding:15px 12px}
+.path{display:flex;gap:10px;align-items:stretch;margin:12px 0}
+.path .node{flex:1}
+.path .arrow{align-self:center;flex:0 0 25px}
+.legend{font-size:14px;color:var(--dim);margin-top:18px}
+.readout{border-top:1px solid var(--line);padding-top:16px;margin-top:22px}
+.readout p{font-size:15px}
+.readout b{color:var(--ink)}
+#routeTitle{margin:0}
+#stage{scroll-margin-top:20px}
+.road button:focus-visible{outline-offset:1px}
+@media(max-width:760px){
+.road{gap:6px}.road button{padding:12px 8px}.road b{font-size:16px}.road span{display:none}
+.road [aria-pressed=true] small:after{content:" ✓"}
+.path{flex-direction:column;gap:2px}.path .arrow{flex:0 0 2px;transform:rotate(90deg);width:15px;margin:8px auto}
+.path .node{display:flex;justify-content:space-between;gap:8px;align-items:center}
+.path small{margin:0}
+}
+</style>
+<header><b class="brand"><i>C</i>Coda × Memora</b>
+<nav><a href="#how">01 架构演进</a><a href="#compare">02 身份对比</a><a href="#try">03 操作演练</a><a href="#care">04 维护与扩展</a></nav></header>
+<main>
+<div class="hero" id="how">
+<div><div class="tag">01 / 架构演进　·　离线演示，方案待确认</div>
+<h1>一个地址，<br>两本私有笔记。</h1>
+<p>研究助手记下了采访原话，写作助手正在整理初稿。两人都打开「今天.md」，怎么让他们各自看到自己的内容，又能一起查阅团队手册？</p></div>
+<svg viewBox="0 0 280 190" role="img" aria-label="两本不同颜色的笔记本各有一把钥匙">
+<defs><g id="book"><rect width="98" height="128" rx="9" fill="#17383a" opacity=".13" y="7"/><rect width="98" height="128" rx="9" fill="currentColor"/><rect x="5" y="111" width="89" height="13" rx="6" fill="#fffdf5"/><path d="M14 1v109M31 27h48M31 36h31" stroke="white" opacity=".7" stroke-width="3"/><g stroke="#fff" stroke-width="5" fill="none"><circle cx="48" cy="69" r="9"/><path d="M57 69h24m-5 0v10m-9-10v7"/></g></g></defs>
+<ellipse cx="140" cy="97" rx="133" ry="87" fill="#e5ede8"/>
+<use href="#book" transform="translate(23 40) rotate(-11)" color="#107d6b"/>
+<use href="#book" transform="translate(161 20) rotate(10)" color="#456cc1"/>
+</svg></div>
+<div id="stage">
+<div class="road" role="group" aria-label="选择架构阶段">
+<button data-stage="0" aria-pressed="false"><small>今天 · 已有</small><b>服务带钥匙</b><span>每个内核自己连接工具</span></button>
+<button data-stage="1" aria-pressed="true"><small>本次 · 拟开发</small><b>按身份给钥匙</b><span>先选身份，仍走原来的连接</span></button>
+<button data-stage="2" aria-pressed="false"><small>未来 · 可选</small><b>部分走网关</b><span>保留分配，只换连接路径</span></button>
+</div>
+<div class="routeview">
+<div class="bar"><h3 id="routeTitle">研究助手如何读取一篇笔记？</h3>
+<select id="kernel" aria-label="选择内核示例">
+<option value="cli">Claude Code / CodeBuddy</option>
+<option value="deep">DeepSeek Harness</option>
+<option value="local">OpenAI 兼容内核</option>
+<option value="off">豆包 CLI</option>
+</select></div>
+<div id="stageBody" aria-live="polite"></div>
+</div>
+<div class="grid">
+<div class="card"><h3>谁来管理？</h3><p>Coda 保存地址、身份、钥匙和分配关系。Memora 决定这个身份能读写哪些项目。将来即使换了连接方式，也希望保留这些设置。</p></div>
+<div class="card"><h3>谁来打电话？</h3><p>客户端负责发出请求。很多内核自带客户端，Coda 的 OpenAI 兼容内核也有自己的客户端。网关可以代为转接电话，今天 Coda 还没有这样的通用中转站。</p></div>
+</div>
+<div class="note"><b>本次做到哪里？</b> 让 Coda 根据身份准备连接，仍由现有客户端发请求。以后若需要集中转发，可以替换准备连接的步骤。本次不安装网关，也不承诺所有内核都能接通。</div>
+</div>
+<section id="compare">
+<div class="tag">02 / 身份对比</div><h2>同一条服务，为什么会读到同一篇笔记？</h2>
+<div class="panel">
+<div class="bar"><h3>谁打开了哪本笔记？</h3><div class="switch" role="group" aria-label="比较连接方式">
+<button id="old" aria-pressed="true">现有 · 共用凭据</button><button id="next" aria-pressed="false">提案 · 独立身份</button></div></div>
+<div class="address">同一个 Memora 地址　/mcp/agent</div>
+<div id="routes" aria-live="polite"></div>
+</div>
+<p>上图比较的是把 Memora 接入普通 MCP 时的两种配置。Coda 现有的内置 Basic Memory 另有私有项目和共享项目设置。升级后，老用户可以继续使用原来的库。</p>
+<div class="terms">
+<div><h3>服务 · 去哪里</h3><p>MCP 是助手使用外部工具的通用连接方式。Memora 是提供笔记工具的服务，地址告诉助手去哪里连接。</p></div>
+<div><h3>身份 · 你是谁</h3><p>Memora 为每个 Agent 建立私有项目。两个助手想各有一本私有笔记，就要创建两个 Agent。</p></div>
+<div><h3>凭据 · 如何证明</h3><p>Token 像钥匙。给同一个人再配一把钥匙，两把仍打开同一扇门。换钥匙不会产生新项目。</p></div>
+<div><h3>绑定 · 谁用哪把</h3><p>Coda 保存助手和身份的对应关系。每次运行只带上所选身份的凭据。能看什么、能否修改由 Memora 决定。</p></div>
+</div>
+</section>
+<section id="try">
+<div class="tag">03 / 操作演练</div><h2>从勾选服务，到选定身份</h2>
+<p>先在 Memora 的「设置中心 → 我的 Agent」分别创建研究助手和写作助手，给每个 Agent 单独签发凭据。下面比较两种接法。</p>
+<div class="grid">
+<article class="card"><small>现有操作 · 普通 MCP</small><h3>要分开用，就得重复配置</h3>
+<ol><li>在 Coda 的 MCP 页面新建 HTTP 服务，填写地址和研究助手的鉴权请求头。</li><li>再新建一条服务，重复填写同一地址，改用写作助手的凭据。</li><li>给两个助手分别勾选对应服务。如果都勾第一条，两人就会共用研究身份。</li></ol></article>
+<article class="card"><small>拟议操作 · 手动绑定</small><h3>地址填一次，分别选择身份</h3>
+<ol><li>打开 Coda 的「MCP → Memora」，设置一次服务地址。</li><li>进入「身份管理」，分别添加两个身份。每次粘贴对应 Token，验证私有项目后保存。</li><li>在「智能体 → MCP」勾选 Memora，选择身份并保存。也可以从服务页反向分配。</li></ol></article>
+</div>
+<div class="panel demo">
+<aside><small>模拟界面 / Coda</small><div>基本信息</div><div class="active">MCP 分配</div><div>知识库</div></aside>
+<div class="screen">
+<div class="bar"><h3>给两个助手分配身份</h3><small>离线模拟 · 不需要真实密钥</small></div>
+<p>假设已经添加两个身份。先把两人都选成「研究身份」并保存，再试试分别绑定。</p>
+<div class="field"><label for="r">研究助手</label><select id="r"><option value="">请选择身份</option><option value="0" selected>研究身份 · 私有库 A</option><option value="1">写作身份 · 私有库 B</option></select></div>
+<div class="field"><label for="w">写作助手</label><select id="w"><option value="">请选择身份</option><option value="0">研究身份 · 私有库 A</option><option value="1">写作身份 · 私有库 B</option></select></div>
+<div class="actions"><button class="go" id="save">模拟保存</button><button id="auto">填入推荐搭配</button><button id="reset">重置</button></div>
+<div id="status" class="note" role="status">等待保存。这里的两个身份已在 Memora 验证过。</div>
+<div class="result" id="test" hidden>
+<h3>用刚才保存的身份试一试</h3>
+<p>这里模拟每个身份有两把已验证的钥匙。点「切换研究助手的钥匙」，观察私有库编号。一次只用选中的一把，失效后不会偷偷换另一把。</p>
+<div class="actions"><button data-action="own">读「今天.md」</button><button data-action="cross">读对方私有库</button><button data-action="team">修改团队手册</button><button data-action="rotate">切换研究助手的钥匙</button></div>
+<div id="output" aria-live="polite"></div>
+</div></div></div>
+<h3>身份验证通过，为什么还要试读？</h3>
+<p>保存时能核对钥匙属于谁，实际试读才能确认内核也连得上。分别请两位助手列出可见项目，核对私有项目编号不同。再请他们在各自私有库中新建同名测试笔记，分别写入不同内容并读回。共享项目可以同时出现在两份列表里。若想让写作助手也能修改手册，需由项目管理者在 Memora 调整权限。</p>
+<div class="note"><b>已有笔记怎么办？</b> 计划保留旧版入口。切换前先备份、核对目标和共享范围，再迁移、逐项验证。仅绑定身份不会搬走旧笔记。切回旧库前还要核对新写入的内容，避免遗漏。</div>
+</section>
+<section id="care">
+<div class="tag">04 / 维护与扩展</div><h2>多一个助手，要多维护什么？</h2>
+<p>假设每位助手都需要独立的私有库。拖动人数，比较当前复制服务的办法和新方案。</p>
+<div class="panel">
+<div class="bar"><label for="count"><b>助手人数　<output id="n">8</output> 人</b></label><input id="count" type="range" min="2" max="50" value="8" style="width:min(100%,460px);accent-color:var(--sea)"></div>
+<div class="grid" aria-live="polite"><div class="node gold"><small>现有 · 复制服务</small><b id="before"></b></div>
+<div class="node jade"><small>提案 · 分开管理身份</small><b id="after"></b></div></div>
+<p id="cost" style="margin-top:15px"></p></div>
+<div class="grid">
+<article class="card"><h3>有人换了钥匙</h3><p>只更新对应身份，验证仍是原来的私有项目，再撤销旧钥匙。其他助手保持原配置。已运行的任务需要单独停止才能避免继续使用旧连接。</p></article>
+<article class="card"><h3>服务搬家了</h3><p>管理员只改一处地址。为防止把旧钥匙发给陌生服务，原验证会失效。确认新地址后，每个身份仍需重新提供凭据并验证。</p></article>
+<article class="card"><h3>以后要接 GitHub</h3><p>支持同类鉴权的服务可以沿用「服务 → 身份 → 分配」。例如同一个助手用个人账号查代码，用研究身份查笔记。需要网页登录的服务还得另做登录和续期。</p></article>
+<article class="card"><h3>以后想一键开通</h3><p>后续可让 Coda 后台代为创建 Memora Agent 并签发凭据。前提是 Memora 提供受限管理授权和失败恢复机制。首版由用户手动创建，助手拿不到管理权限。</p></article>
+</div>
+<details open><summary>以后接入网关，是否全部重新配置？</summary><p>设计目标是保留服务、身份、钥匙和绑定。先挑一个服务、一种内核做只读测试，再逐步切换。网关也会带来维护和故障成本。如果它只能给所有人共用一把钥匙，便不适合接管这个知识库。</p></details>
+<details open><summary>多了一层身份管理，要付出什么代价？</summary><p>首次配置要多选一次身份。系统要检查归属、过期、占用和残留连接。换来的是地址与凭据分开维护，排错时也能区分「全员连不上」和「只有一人凭据失效」。无需独立身份的旧服务仍可直接勾选。</p></details>
+<details><summary>两名助手想共享资料，直接共用钥匙行吗？</summary><p>共用身份会连私有资料一起开放。建议在 Memora 建立共享项目，只授权所需资料，并分别设置只读或可写。团队成员退出时可以单独撤销。</p></details>
+<details><summary>为什么验证通过了，仍然读不到笔记？</summary><p>先核对私有项目编号和共享授权，再检查笔记是否仍在旧库。若只有一人连接失败，检查凭据是否过期或被撤销。若所有人都失败，优先检查服务地址和网络。不要把 Token 发到聊天里。</p></details>
+<details><summary>能保证助手之间的所有信息都隔离吗？</summary><p>以上权限只约束经 Memora 访问的项目。聊天记录中已引用的内容、共用的本地文件仍可能被看到。处理敏感资料时分开对话和运行环境，并限制助手能访问的目录。</p></details>
+</section>
+</main>
+<footer>方案演示 · 所有数据均为虚构，刷新后重置。　<a href="memora-mcp-plan.md">查看实施计划（Markdown）</a>　<a href="#how">回到开头 ↑</a></footer>
+<script>
+const el=id=>document.getElementById(id);
+const names=['研究','写作'],books=['A','B'],notes=['采访原话','文章初稿'],tones=['jade','sky'];
+let phase=1;
+const clients={
+ cli:['CLI 自带客户端','Coda 写入专用配置，再由 CLI 发请求。能写请求头不代表每个版本都能成功调用。'],
+ deep:['dsh 客户端','Coda 生成一份 YAML 配置。这个内核能描述所需的 HTTP 连接，但会跳过旧版 SSE 传输。'],
+ local:['进程内客户端','Coda 的这个内核直接读取本轮配置，自己列出并调用工具，结束时关闭连接。'],
+ off:['没有 MCP 入口','当前 Coda 的豆包适配器没有开放 MCP 工具入口。换成网关地址也无法让它发出请求。']
+};
+function renderStage(){
+ const key=el('kernel').value;
+ const [client,explain]=clients[key];
+ const off=key==='off';
+ const gateway=phase===2;
+ const stages=['今天 · 普通 MCP 共享配置','本次提案 · 直连 Memora','未来示意 · 网关与直连并存'];
+ el('routeTitle').textContent=stages[phase];
+ document.querySelectorAll('[data-stage]').forEach(button=>button.setAttribute('aria-pressed',String(Number(button.dataset.stage)===phase)));
+ const chain=(...items)=>'<div class="path">'+items.map(item=>node(...item)).join('<span class="arrow" aria-hidden="true"></span>')+'</div>';
+ const setup=chain(['选择助手','研究助手','sky'],['Coda 查分配',phase?'研究身份':'服务上的共享配置','jade'],['准备连接',off?'停止，未取钥匙':gateway?'网关地址和短期票据':phase?'直连地址和钥匙 A1':'直连地址和共用钥匙',off?'gold':'jade']);
+ const steps=[['发出请求',client,'sky']];
+ if(!off&&gateway)steps.push(['转交请求','网关取研究钥匙 A1','gold']);
+ steps.push(off?['无法发出请求','没有连接到服务','gold']:['按身份授权','Memora 私有库 A','jade']);
+ const effect=[
+ '若写作助手也勾选该服务，两人会共用同一身份。想分开，就要复制服务配置。',
+ '写作助手使用另一份绑定和自己的钥匙。更换研究身份的钥匙不会影响写作助手。客户端直连时仍会接触上游凭据。',
+ '理想情况下，内核只拿本轮票据，网关代为使用上游钥匙。前提是网关能隔离身份、限制票据并处理撤销。验证失败就暂停该路径，不能偷偷改成直连。'
+ ];
+ el('stageBody').innerHTML='<div class="tag">第一步　准备连接</div>'+setup+
+ '<div class="tag" style="margin-top:20px">第二步　实际读取</div>'+chain(...steps)+
+ (gateway&&!off?'<div class="legend">同一轮里，其他获准的工具仍可直连</div>'+chain(['同一客户端',client,'sky'],['直接调用','本机工具','jade']):'')+
+ '<div class="note '+(off?'warn':'')+'">'+(off?explain:effect[phase])+'</div>'+
+ '<div class="readout"><p><b>'+(off?'下一步需要什么？':'这个内核怎么工作？')+'</b> '+(off?'需要先有可用的工具调用入口，再验证协议与鉴权。可以切换到其他内核查看连接流程。':explain)+'</p></div>';
+}
+document.querySelectorAll('[data-stage]').forEach(button=>button.onclick=()=>{phase=Number(button.dataset.stage);renderStage()});
+el('kernel').onchange=renderStage;
+renderStage();
+function node(title,value,tone){
+ return '<div class="node '+tone+'"><small>'+title+'</small><b>'+value+'</b></div>';
+}
+function compare(split){
+ el('old').setAttribute('aria-pressed',String(!split));
+ el('next').setAttribute('aria-pressed',String(split));
+ const arrow='<span class="arrow" aria-hidden="true"></span>';
+ el('routes').innerHTML=names.map((name,i)=>{
+ const t=split?tones[i]:'gold';
+ return '<div class="flow">'+node('Coda',name+'助手',tones[i])+arrow+node(split?'各自的凭据':'同一枚凭据',split?name+'身份':'研究身份',t)+arrow+node('私有库 '+books[split?i:0]+' · 今天.md',notes[split?i:0],t)+'</div>';
+ }).join('')+'<div class="note '+(split?'':'warn')+'">'+(split?'两个助手使用不同身份。即使文件名相同，读到的也是各自的内容。需要一起看的资料放到授权的共享项目。':'两人都勾选了带研究凭据的同一条服务。Memora 认出的是同一个人，写作助手也看到了采访原话。点「独立身份」看变化。')+'</div>';
+}
+el('old').onclick=()=>compare(false);
+el('next').onclick=()=>compare(true);
+compare(false);
+let bound=[],version=1;
+function statusText(message,warn=false){
+ el('status').className=warn?'note warn':'note';
+ el('status').textContent=message;
+}
+function changed(){
+ el('test').hidden=true;
+ statusText('选择尚未保存。保存后可以测试读取和写入。');
+}
+for(const id of ['r','w'])el(id).onchange=changed;
+el('auto').onclick=()=>{el('r').value='0';el('w').value='1';changed()};
+el('reset').onclick=()=>{
+ el('r').value='0';el('w').value='';bound=[];version=1;
+ el('test').hidden=true;statusText('演练已重置，请为写作助手选择身份。');
+};
+el('save').onclick=()=>{
+ const a=el('r').value,b=el('w').value;
+ el('test').hidden=true;
+ if(!a||!b)return statusText('还缺一个身份。请为两名助手都选好身份。',true);
+ if(a===b)return statusText('保存被拦截。Memora 身份在本方案中专人专用。请换一个身份，或点击「填入推荐搭配」。',true);
+ bound=[Number(a),Number(b)];version=1;
+ statusText(a==='0'?'模拟保存成功。下面可以验证两人的权限。':'模拟保存成功。两个身份互换了，笔记也会跟着身份走。请核对分配是否符合预期。',a!=='0');
+ el('test').hidden=false;run('own');
+};
+function run(action){
+ if(action==='rotate')version=version===1?2:1;
+ const message={own:'同名文件放在两个项目里，内容由当前身份决定。',cross:'对方的私有项目不可见。返回“项目不存在”可以避免暴露其他项目的信息。',team:'本例中研究身份有写权限，写作身份只有读权限。两人都能查阅手册。',rotate:'给研究助手当前绑定的身份换了一把钥匙，原项目和笔记都还在。'}[action];
+ el('output').innerHTML='<div class="grid">'+bound.map((id,i)=>{
+ const value={own:'私有库 '+books[id]+' · '+notes[id],cross:'拒绝访问 · 404',team:id===0?'允许修改':'只读 · 修改被拒绝',rotate:'钥匙 '+(i===0?version:1)+' · 私有库 '+books[id]}[action];
+ return node(names[i]+'助手 / '+names[id]+'身份',value,tones[id]);
+ }).join('')+'</div><p>'+message+'</p>';
+}
+document.querySelectorAll('[data-action]').forEach(btn=>btn.onclick=()=>run(btn.dataset.action));
+function count(){
+ const n=el('count').value;el('n').textContent=n;
+ el('before').textContent=n+' 处地址 · '+n+' 份凭据';
+ el('after').textContent='1 处地址 · '+n+' 份凭据';
+ el('cost').textContent='少维护 '+(n-1)+' 处重复地址。此处按每人一枚凭据计算。两种方案都需要 '+n+' 个独立身份，也都需要逐个确认授权。';
+}
+el('count').oninput=count;count();
+</script>
+</html>

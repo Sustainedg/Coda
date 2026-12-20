@@ -16,14 +16,14 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from .. import knowledge_base
-from ..agents import AgentContext, AgentDefinition, all_agents
+from ..agents import AgentContext, AgentDefinition, Runtime, all_agents
 from ..agents.mcp import (
     MCP_TRANSPORTS,
     PLATFORM_SOURCE,
@@ -33,6 +33,8 @@ from ..agents.mcp import (
     safe_slug,
 )
 from ..auth import issue_pat, pat_hash
+from ..credentials import mcp_secret_values
+from ..db import SessionLocal
 from ..builtin_mcp import (
     BUILTIN_SERVERS,
     MANAGED_PLATFORM_TOKEN,
@@ -41,11 +43,26 @@ from ..builtin_mcp import (
     BuiltinServer,
     builtin_by_key,
 )
-from ..models import AgentMcpServer, AgentProfile, McpServer, User
+from ..models import (
+    AgentMcpServer,
+    AgentProfile,
+    McpIdentity,
+    McpIdentityCredential,
+    McpServer,
+    User,
+)
 from ..security import decrypt, encrypt, mask
 from ..settings import get_settings
 from . import agent_memory, memory_settings
 from .isolation import ensure_home, home_for, note_fresh_home, safe_relative
+#: 异常类只有一份：定义在 :mod:`app.runtime.mcp_common`（门面与身份逻辑共用），
+#: 这里重新导出，`from app.runtime.mcp import McpError` 照旧可用。
+from .mcp_common import Binding, McpError, normalize_endpoint, owner_key
+from . import mcp_secrets
+from .mcp_execution import (
+    McpScenario, McpScope, McpSelection, PrepareOne, PrepareReader, prepare_connections,
+    prepare_native, resolve_bindings,
+)
 
 logger = logging.getLogger("coda")
 
@@ -64,14 +81,6 @@ SOURCE_LABELS = {
 #: 环境变量名与请求头名要能直接写进内核配置，否则内核读不到。
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _HEADER_KEY = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$")
-
-
-class McpError(ValueError):
-    """MCP 操作失败：消息面向用户、可直接展示；``status_code`` 交给 API 层当状态码。"""
-
-    def __init__(self, message: str, status_code: int = 422) -> None:
-        super().__init__(message)
-        self.status_code = status_code
 
 
 # --- 密钥 -------------------------------------------------------------------
@@ -902,6 +911,320 @@ async def agent_mcp_ids(session: AsyncSession, profile_id: str) -> list[str]:
     return [row.mcp_server_id for row in rows]
 
 
+async def bindings_for_profile(session: AsyncSession, profile_id: str) -> list[Binding]:
+    """智能体当前的**完整**绑定列表（按位置排序）。
+
+    这里**不**从「界面上看得见的列表」反推：看不全的列表会让服务端误判成
+    「用户要移除这一项」。
+    """
+    rows = (
+        await session.execute(
+            select(AgentMcpServer)
+            .where(AgentMcpServer.agent_profile_id == profile_id)
+            .order_by(AgentMcpServer.position)
+        )
+    ).scalars().all()
+    return [Binding(row.mcp_server_id, row.identity_id) for row in rows]
+
+
+def normalize_bindings(raw: Any) -> list[Binding]:
+    """把请求里的绑定列表规整成 ``Binding`` 列表。
+
+    区分两种形态：
+
+    * **旧列表**（服务 id 字符串数组）：只表示服务，没有身份；
+    * **新列表**（对象数组）：``{"mcp_server_id": ..., "identity_id": ...}``。
+
+    两种形态混在一个列表里是不允许的（服务端统一报 422）。
+    已经是 :class:`Binding` 的项原样放行（内部调用方不必来回转换）。
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise McpError("MCP 绑定列表格式不正确")
+    result: list[Binding] = []
+    saw_object = False
+    saw_string = False
+    for item in raw:
+        if isinstance(item, Binding):
+            saw_object = True
+            result.append(item)
+            continue
+        if isinstance(item, str):
+            saw_string = True
+            result.append(Binding(item))
+            continue
+        if isinstance(item, dict):
+            saw_object = True
+            server_id = str(item.get("mcp_server_id") or "").strip()
+            if not server_id:
+                raise McpError("绑定项缺少 mcp_server_id")
+            identity_id = item.get("identity_id")
+            identity_id = str(identity_id).strip() if identity_id else None
+            result.append(Binding(server_id, identity_id))
+            continue
+        raise McpError("绑定项格式不正确")
+    if saw_object and saw_string:
+        raise McpError("绑定列表里不能混用服务 id 与绑定对象")
+    return result
+
+
+def identity_compatibility(type_id: str, transport: str) -> Any:
+    """某个内核能不能用「传输方式 + 独立身份」这一组合。
+
+    能力判断只有一处来源：适配器自己的 :meth:`AgentDefinition.mcp_compatibility`。
+    内核不存在（历史数据里的旧 id）时按「不支持」处理，不让它悄悄通过。
+    """
+    from ..agents import get_agent
+
+    try:
+        definition = get_agent(type_id)
+    except KeyError:
+        from ..agents.base import McpCompatibility
+
+        return McpCompatibility("unsupported", f"内核「{type_id}」已下线")
+    return definition.mcp_compatibility(transport, "identity")
+
+
+async def _existing_links(
+    session: AsyncSession, profile_id: str
+) -> list[AgentMcpServer]:
+    return list(
+        (
+            await session.execute(
+                select(AgentMcpServer)
+                .where(AgentMcpServer.agent_profile_id == profile_id)
+                .order_by(AgentMcpServer.position)
+            )
+        ).scalars().all()
+    )
+
+
+async def _binding_is_exclusive(session: AsyncSession, mcp_id: str) -> bool:
+    """服务的绑定策略是不是「独占」；独占由服务端按服务声明写入。"""
+    row = await get_row(session, mcp_id)
+    if row is None:
+        return False
+    return str(row.binding_policy or "reusable").lower() == "exclusive"
+
+
+async def _ensure_identity_usable(
+    session: AsyncSession, identity: McpIdentity, server: McpServer
+) -> None:
+    """新分配的身份必须**现在就能用**：启用、有生效的凭据、地址没变。"""
+    if not identity.enabled:
+        raise McpError(f"身份「{identity.name}」已停用，不能分配", status_code=422)
+    credential = (
+        await session.execute(
+            select(McpIdentityCredential).where(
+                McpIdentityCredential.identity_id == identity.id,
+                McpIdentityCredential.status == "active",
+            )
+        )
+    ).scalars().first()
+    if credential is None:
+        raise McpError(f"身份「{identity.name}」还没有可用的凭据（待换钥）", status_code=422)
+    if credential.expires_at is not None and credential.expires_at <= datetime.now(timezone.utc):
+        raise McpError(f"身份「{identity.name}」的凭据已过期（待换钥）", status_code=422)
+    if int(credential.verified_revision) != int(server.endpoint_revision or 1):
+        raise McpError(
+            f"身份「{identity.name}」的服务地址已变更，请重新验证后再分配", status_code=422
+        )
+
+
+async def _ensure_exclusive_free(
+    session: AsyncSession, identity_id: str, profile_id: str
+) -> None:
+    """独占身份不能被两个智能体占用。
+
+    **已软删的智能体也算占用**：占用要由本人显式解除，不能在查询时偷偷释放。
+    """
+    other = (
+        await session.execute(
+            select(AgentMcpServer)
+            .where(
+                AgentMcpServer.identity_id == identity_id,
+                AgentMcpServer.agent_profile_id != profile_id,
+            )
+            .limit(1)
+        )
+    ).scalars().first()
+    if other is not None:
+        raise McpError("这个身份已经被另一个智能体占用了（独占服务）", status_code=409)
+
+
+async def _resolve_bindings(
+    session: AsyncSession,
+    profile: AgentProfile,
+    bindings: list[Binding],
+    *,
+    owner_id: str | None,
+    builtin_owner_id: str | None,
+    existing: list[AgentMcpServer],
+) -> list[Binding]:
+    """校验**完整**目标集合；任何一项不合法就整体失败（不写库）。"""
+    existing_by_server = {link.mcp_server_id: link for link in existing}
+    seen_slugs: dict[str, str] = {}
+    seen_servers: set[str] = set()
+    resolved: list[Binding] = []
+    for binding in bindings:
+        mcp_id = binding.mcp_server_id
+        if mcp_id in seen_servers:
+            raise McpError("同一次分配里同一个 MCP 服务器只能出现一次", status_code=422)
+        seen_servers.add(mcp_id)
+        row = await get_row(session, mcp_id)
+        if row is None:
+            raise McpError(f"MCP 服务器不存在：{mcp_id}", status_code=422)
+        preset = builtin_by_key(row.builtin_key)
+        if preset is not None and not preset.assignable:
+            raise McpError(
+                f"「{row.name}」是平台内部能力，运行时会按轮自动挂载，无需分配",
+                status_code=422,
+            )
+        # 平台通用服务器只能分配自己的；扫描来的（type_id 非空）是各内核配置的共享目录。
+        if owner_id is not None and row.type_id is None and row.owner_id != owner_id:
+            raise McpError(f"MCP 服务器不存在或无权使用：{mcp_id}", status_code=422)
+        # 内置服务器（尤其「系统管理」）按用户各有一份：只能分配当前用户自己的。
+        if row.builtin_key is not None and row.owner_id != builtin_owner_id:
+            raise McpError(f"MCP 服务器不存在或无权使用：{mcp_id}", status_code=422)
+        if row.type_id is not None and row.type_id != profile.type_id:
+            raise McpError(
+                f"MCP 服务器「{row.name}」来自 {row.type_id} 内核的配置，"
+                f"与该智能体的内核（{profile.type_id}）不匹配",
+                status_code=422,
+            )
+        if row.slug in seen_slugs:
+            raise McpError(
+                f"分配的服务器里有重名的标识「{row.slug}」"
+                f"（{seen_slugs[row.slug]} 与 {row.name}），请只保留一个",
+                status_code=422,
+            )
+        seen_slugs[row.slug] = row.name
+
+        identity_id = binding.identity_id
+        link = existing_by_server.get(mcp_id)
+        if identity_id:
+            if row.auth_mode != "identity":
+                raise McpError(
+                    f"「{row.name}」不是独立身份服务，不能指定身份", status_code=422
+                )
+            # 能力判断：内核不支持 / 尚未验证这个组合时，**不允许新增绑定**。
+            compatibility = identity_compatibility(profile.type_id, row.transport)
+            if not compatibility.ok:
+                raise McpError(
+                    f"「{row.name}」{compatibility.reason or '这个内核不支持它'}",
+                    status_code=422,
+                )
+            identity = await session.get(McpIdentity, identity_id)
+            if (
+                identity is None
+                or identity.deleted_at is not None
+                or identity.mcp_server_id != mcp_id
+            ):
+                raise McpError("身份不存在或不属于这个 MCP 服务", status_code=404)
+            if owner_key(identity.owner_id) != owner_key(profile.owner_id):
+                raise McpError("身份不存在或不属于这个 MCP 服务", status_code=404)
+            unchanged = link is not None and link.identity_id == identity_id
+            if not unchanged:
+                # 新分配：身份必须现在就能用。
+                await _ensure_identity_usable(session, identity, row)
+                await _ensure_exclusive_free(session, identity_id, profile.id)
+        elif row.auth_mode == "identity":
+            # 身份服务必须带身份：沿用原有的那一个，或由调用方显式拒绝。
+            if link is None or not link.identity_id:
+                raise McpError(
+                    f"「{row.name}」是独立身份服务，请选择要使用的身份", status_code=422
+                )
+            identity_id = link.identity_id
+        resolved.append(Binding(mcp_id, identity_id))
+    return resolved
+
+
+async def replace_bindings(
+    session: AsyncSession,
+    profile: AgentProfile,
+    bindings: list[Binding],
+    *,
+    owner_id: str | None = None,
+    builtin_owner_id: str | None = None,
+    expected_revision: int | None = None,
+) -> list[Binding]:
+    """按目标集合**差量**替换智能体的 MCP 绑定；返回最终写入的绑定。
+
+    * 先校验完整目标集合，再写；
+    * 只删除被移除的关系、只改身份或位置变了的关系，再按输入顺序写位置；
+    * 每次**有效**变更只递增一次 ``mcp_revision``（用条件更新做并发保护）；
+    * 本函数**不提交**：提交由入口统一做。
+    """
+    existing = await _existing_links(session, profile.id)
+    current_revision = int(profile.mcp_revision or 0)
+    if expected_revision is not None and current_revision != int(expected_revision):
+        raise McpError("这个智能体的 MCP 分配已被修改，请刷新后重试", status_code=409)
+
+    resolved = await _resolve_bindings(
+        session,
+        profile,
+        bindings,
+        owner_id=owner_id,
+        builtin_owner_id=builtin_owner_id,
+        existing=existing,
+    )
+
+    existing_by_server = {link.mcp_server_id: link for link in existing}
+    target_servers = {item.mcp_server_id for item in resolved}
+    changed = False
+    for link in existing:
+        if link.mcp_server_id not in target_servers:
+            await session.delete(link)
+            changed = True
+    await session.flush()
+
+    for position, item in enumerate(resolved):
+        exclusive = await _binding_is_exclusive(session, item.mcp_server_id)
+        link = existing_by_server.get(item.mcp_server_id)
+        if link is None:
+            session.add(
+                AgentMcpServer(
+                    agent_profile_id=profile.id,
+                    mcp_server_id=item.mcp_server_id,
+                    position=position,
+                    identity_id=item.identity_id,
+                    exclusive=exclusive,
+                )
+            )
+            changed = True
+            continue
+        if (
+            link.identity_id != item.identity_id
+            or link.position != position
+            or link.exclusive != exclusive
+        ):
+            link.identity_id = item.identity_id
+            link.position = position
+            link.exclusive = exclusive
+            session.add(link)
+            changed = True
+    await session.flush()
+
+    if changed:
+        now = datetime.now(timezone.utc)
+        result = await session.execute(
+            update(AgentProfile)
+            .where(
+                AgentProfile.id == profile.id,
+                AgentProfile.mcp_revision == current_revision,
+                AgentProfile.deleted_at.is_(None),
+            )
+            .values(mcp_revision=current_revision + 1, updated_at=now)
+        )
+        if result.rowcount != 1:
+            await session.rollback()
+            raise McpError(
+                "这个智能体的 MCP 分配已被修改，请刷新后重试", status_code=409
+            )
+    return resolved
+
+
 async def set_agent_mcp_servers(
     session: AsyncSession,
     profile: AgentProfile,
@@ -910,52 +1233,47 @@ async def set_agent_mcp_servers(
     owner_id: str | None = None,
     builtin_owner_id: str | None = None,
 ) -> list[str]:
-    """整表替换智能体的 MCP 分配；返回实际写入的 id 列表。
+    """（兼容）整表替换智能体的 MCP 分配；返回实际写入的 id 列表。
 
-    只接受「可分配给这个内核」的服务器：平台通用的永远可以，扫描来的必须同内核。
+    旧接口只认**服务 id**：因此它**不得**新建、换绑或隐式删除身份。
+
+    * 仍在列表里的服务：保留它原有的身份绑定；
+    * 列表里少了某个已绑身份的服务 → 409（隐式删除身份）；
+    * 列表里多了某个身份服务 → 409（旧接口没法指定身份）。
+
+    本函数**不提交**：提交由 API 入口统一做。
     """
     wanted = list(dict.fromkeys(mcp_ids))
-    slugs: dict[str, str] = {}
+    existing = await _existing_links(session, profile.id)
+    existing_by_server = {link.mcp_server_id: link for link in existing}
+    for link in existing:
+        if link.identity_id and link.mcp_server_id not in wanted:
+            raise McpError(
+                "这个智能体绑定了独立身份，请先在「MCP」页显式解绑，再移除该服务",
+                status_code=409,
+            )
     for mcp_id in wanted:
         row = await get_row(session, mcp_id)
-        if row is None:
-            raise ValueError(f"MCP 服务器不存在：{mcp_id}")
-        preset = builtin_by_key(row.builtin_key)
-        if preset is not None and not preset.assignable:
-            raise ValueError(
-                f"「{row.name}」是平台内部能力，运行时会按轮自动挂载，无需分配"
+        if row is not None and row.auth_mode == "identity" and mcp_id not in existing_by_server:
+            raise McpError(
+                "独立身份服务需要选择身份，请使用新的绑定接口", status_code=409
             )
-        # 平台通用服务器只能分配自己的；扫描来的（type_id 非空）是各内核配置的共享目录。
-        if owner_id is not None and row.type_id is None and row.owner_id != owner_id:
-            raise ValueError(f"MCP 服务器不存在或无权使用：{mcp_id}")
-        # 内置服务器（尤其「系统管理」）按用户各有一份：只能分配当前用户自己的。
-        if row.builtin_key is not None and row.owner_id != builtin_owner_id:
-            raise ValueError(f"MCP 服务器不存在或无权使用：{mcp_id}")
-        if row.type_id is not None and row.type_id != profile.type_id:
-            raise ValueError(
-                f"MCP 服务器「{row.name}」来自 {row.type_id} 内核的配置，"
-                f"与该智能体的内核（{profile.type_id}）不匹配"
+    bindings = normalize_bindings(
+        [
+            Binding(
+                mcp_id,
+                existing_by_server[mcp_id].identity_id if mcp_id in existing_by_server else None,
             )
-        if row.slug in slugs:
-            raise ValueError(
-                f"分配的服务器里有重名的标识「{row.slug}」"
-                f"（{slugs[row.slug]} 与 {row.name}），请只保留一个"
-            )
-        slugs[row.slug] = row.name
-
-    for link in (
-        await session.execute(
-            select(AgentMcpServer).where(AgentMcpServer.agent_profile_id == profile.id)
-        )
-    ).scalars().all():
-        await session.delete(link)
-    await session.flush()
-
-    for position, mcp_id in enumerate(wanted):
-        session.add(
-            AgentMcpServer(agent_profile_id=profile.id, mcp_server_id=mcp_id, position=position)
-        )
-    await session.commit()
+            for mcp_id in wanted
+        ]
+    )
+    await replace_bindings(
+        session,
+        profile,
+        bindings,
+        owner_id=owner_id,
+        builtin_owner_id=builtin_owner_id,
+    )
     return wanted
 
 
@@ -974,6 +1292,9 @@ async def mcp_servers_for_agent(
     if not ids:
         return []
     rows = (await session.execute(select(McpServer).where(McpServer.id.in_(ids)))).scalars().all()
+    # 旧入口也必须在解密第一项之前检查整个选择集，避免把独立身份当匿名服务。
+    if any(row.auth_mode == "identity" for row in rows):
+        raise McpError("独立身份服务必须走新的连接准备流程", status_code=409)
     by_id = {row.id: row for row in rows}
     specs: list[McpServerSpec] = []
     for mcp_id in ids:
@@ -1000,6 +1321,10 @@ async def mcp_servers_for_agent(
 
 def spec_from_row(row: McpServer) -> McpServerSpec:
     """把库里的行翻译成适配器要的 :class:`McpServerSpec`（这里是唯一解密的地方）。"""
+    if row.auth_mode == "identity":
+        raise McpError("独立身份服务必须走受限读取流程", status_code=409)
+    if row.auth_mode == "none" and (row.env_encrypted or row.headers_encrypted):
+        raise McpError("无鉴权服务中仍有凭据，请检查服务配置", status_code=409)
     return McpServerSpec(
         name=row.name,
         slug=row.slug,
@@ -1092,6 +1417,123 @@ def _task_card_spec() -> McpServerSpec:
     )
 
 
+async def _selection_reader(
+    scope: McpScope, item: McpSelection
+) -> McpServerSpec:
+    """受限读取：重新核对归属、启用、版本、绑定与凭据，然后才解密。
+
+    用**短读会话**：它能看到已提交的最新数据，不会拿旧快照里的凭据继续跑。
+    """
+    if not scope.same_run(item.scope):
+        raise McpError("本轮选择的范围对不上，请重试", status_code=409)
+    async with SessionLocal() as short:
+        profile = await short.get(AgentProfile, scope.profile_id)
+        # 历史对话可继续使用共享项，已软删智能体不能再用身份授权。
+        if profile is None or (item.is_identity and profile.deleted_at is not None):
+            raise McpError("这个智能体已不存在，请重新分配", status_code=409)
+        if profile.owner_id != scope.owner_id:
+            raise McpError("智能体归属已变化，请重新选择", status_code=403)
+        if int(profile.mcp_revision or 0) != int(item.profile_revision):
+            # 选择之后有人改了分配：这一轮的选择已经过期。
+            raise McpError("这个智能体的 MCP 分配已经变了，请重试", status_code=409)
+        server = await short.get(McpServer, item.service_id)
+        if server is None or server.deleted_at is not None:
+            raise McpError("这个 MCP 服务已不存在，请重新分配", status_code=409)
+        if (
+            server.auth_mode != item.auth_mode or server.type_id != item.source_type_id
+            or server.source_kind != item.source_kind or server.slug != item.slug
+            or server.transport != item.transport
+        ):
+            raise McpError("MCP 服务配置已变化，请重新准备", status_code=409)
+        # 扫描项的共享边界是本轮已匹配的内核。平台服务和独立身份仍严格归属。
+        shared_scan = (
+            server.auth_mode == "shared" and server.type_id is not None
+            and server.builtin_key is None
+        )
+        if not shared_scan and server.owner_id != scope.owner_id:
+            raise McpError("这个 MCP 服务不再属于你，请重新分配", status_code=403)
+        if not server.enabled or not server.available:
+            raise McpError(f"「{server.name}」已停用，请先在「MCP」页启用", status_code=409)
+        if int(server.endpoint_revision or 1) != int(item.endpoint_revision):
+            raise McpError(f"「{server.name}」的地址已变更，请重新分配", status_code=409)
+        if item.is_identity:
+            return await _read_identity_spec(short, scope, item, server)
+        # 共享 / 无鉴权：沿用旧的构造与解密语义。
+        spec = spec_from_row(server)
+        spec.required = bool(item.required)
+        return spec
+
+
+async def _read_identity_spec(
+    session: AsyncSession, scope: McpScope, item: McpSelection, server: McpServer
+) -> McpServerSpec:
+    """身份级连接的受限读取：只解密**当前那一枚**凭据，绝不退回匿名。"""
+    link = (
+        await session.execute(
+            select(AgentMcpServer).where(
+                AgentMcpServer.agent_profile_id == scope.profile_id,
+                AgentMcpServer.mcp_server_id == item.service_id,
+                AgentMcpServer.identity_id == item.identity_id,
+            )
+        )
+    ).scalars().first()
+    if link is None or bool(link.exclusive) != (server.binding_policy == "exclusive"):
+        raise McpError("这个身份的绑定已经变了，请重试", status_code=409)
+    identity = await session.get(McpIdentity, item.identity_id)
+    if identity is None or identity.deleted_at is not None:
+        raise McpError("这个身份已不存在，请重新分配", status_code=409)
+    if identity.owner_id != scope.owner_id or identity.mcp_server_id != server.id:
+        raise McpError("这个身份不再属于你，请重新分配", status_code=403)
+    if int(identity.version or 1) != int(item.identity_version):
+        raise McpError("这个身份刚刚变更过，请重试", status_code=409)
+    if not identity.enabled:
+        raise McpError(f"身份「{identity.name}」已停用，请先在「MCP」页启用", status_code=409)
+    credential = (
+        await session.execute(
+            select(McpIdentityCredential).where(
+                McpIdentityCredential.identity_id == item.identity_id,
+                McpIdentityCredential.status == "active",
+            )
+        )
+    ).scalars().first()
+    if credential is None:
+        raise McpError(f"身份「{identity.name}」没有可用的凭据（待换钥）", status_code=409)
+    if credential.id != item.credential_id:
+        raise McpError(f"身份「{identity.name}」的凭据已经换了，请重试", status_code=409)
+    if credential.expires_at is not None and credential.expires_at <= datetime.now(timezone.utc):
+        raise McpError(f"身份「{identity.name}」的凭据已过期（待换钥）", status_code=409)
+    if int(credential.verified_revision) != int(server.endpoint_revision or 1):
+        raise McpError(f"「{server.name}」的地址已变更，请重新验证这个身份", status_code=409)
+    url = (server.url or "").strip()
+    normalize_endpoint(url)
+    secret = decrypt(credential.secret_encrypted)
+    if not secret:
+        # 解不开就停：绝不退回匿名（那等于拿别人的服务在跑）。
+        raise McpError(f"身份「{identity.name}」的凭据无法解密，请重新录入", status_code=422)
+    return McpServerSpec(
+        name=server.name,
+        slug=server.slug,
+        description=server.description or "",
+        transport=server.transport,
+        url=url,
+        headers={"Authorization": f"Bearer {secret}"},
+        source_kind=server.source_kind,
+        required=True,
+    )
+
+
+def _reader_factory(scope: McpScope) -> Callable[[McpSelection], PrepareReader]:
+    """读取闭包工厂：每一项都绑定自己的项与真实范围（不接受任意 id）。"""
+
+    def _for(item: McpSelection) -> PrepareReader:
+        async def _read() -> McpServerSpec:
+            return await _selection_reader(scope, item)
+
+        return _read
+
+    return _for
+
+
 async def prepare_mcp_home(
     session: AsyncSession,
     definition: AgentDefinition,
@@ -1103,6 +1545,10 @@ async def prepare_mcp_home(
     override_ids: list[str] | None = None,
     task_card_context_id: str | None = None,
     include_memory: bool = True,
+    scope: McpScope | None = None,
+    selections: list[McpSelection] | None = None,
+    prepare_one: PrepareOne | None = None,
+    cleanup: mcp_secrets.CleanupRecord | None = None,
 ) -> list[str]:
     """把分配到的 MCP 服务器写进该内核的隔离目录，并把结果写回 ``ctx``。
 
@@ -1113,17 +1559,55 @@ async def prepare_mcp_home(
     只是不可分配的展示项，不参与这里的物化。
     ``include_memory=False`` 用于平台内部的一次性调用：不需要知识库，也不该为它
     起一个 bm 子进程 / 查项目。
+    ``scope`` / ``selections`` 是本轮**已经选好**的 MCP 选择（见
+    :mod:`app.runtime.mcp_execution`）：给了就直接用，不再重新查询分配。
     返回需要提示给用户的说明/告警（由运行层作为 ``log`` 事件暴露）。
     ``ctx.auxiliary=True``（平台内部一次性调用）直接不挂任何 MCP：既不查分配，
     也不写配置，避免 CLI 内核因读到配置而启动一堆子进程。
     """
-    if ctx.auxiliary:
+    if ctx.auxiliary or (scope is not None and scope.scenario is McpScenario.AUXILIARY):
         ctx.mcp_servers = []
         return []
-    ctx.mcp_servers = await mcp_servers_for_agent(session, profile, override_ids=override_ids)
+    if scope is not None:
+        if (
+            profile is None or scope.profile_id != profile.id
+            or ctx.agent_id != scope.profile_id or scope.owner_id != profile.owner_id
+        ):
+            raise McpError("本轮智能体与执行范围不一致，请刷新重试", status_code=409)
+        if selections is None:
+            selections = await resolve_bindings(session, scope, profile, override_ids=override_ids)
+    internal_task_card = bool(task_card_context_id) and definition.capabilities.mcp
+    add_memory = include_memory and profile is not None and knowledge_base.memory_enabled(profile)
+    if selections is not None:
+        # 传入的选择必须属于本轮：**每一项**都要核对范围（只看第一条不够）。
+        for item in selections:
+            if scope is None or not scope.same_run(item.scope):
+                raise McpError("本轮选择的范围对不上，请重试", status_code=409)
+            if not item.required:
+                continue
+            if internal_task_card and item.slug == INTERNAL_TASK_CARD_SLUG:
+                raise McpError("必需服务与任务进度卡同名，请修改标识", status_code=409)
+            if add_memory and agent_memory.is_memory_spec(
+                McpServerSpec(name=item.name, slug=item.slug)
+            ):
+                raise McpError("必需服务与 Basic Memory 同名，请修改标识", status_code=409)
+        if selections:
+            assert scope is not None
+            ctx.mcp_servers = await prepare_connections(
+                selections,
+                definition=definition,
+                reader_for=_reader_factory(scope),
+                prepare_one=prepare_one or prepare_native,
+            )
+        else:
+            ctx.mcp_servers = []
+    else:
+        # 旧路径：共享服务照旧处理，但**独立身份服务必须走新的受限读取**。
+        # 否则它会被当成没有鉴权材料的普通服务连出去（等于匿名访问）。
+        ctx.mcp_servers = await mcp_servers_for_agent(session, profile, override_ids=override_ids)
     warnings: list[str] = []
     # 平台知识库：智能体开了就按模式自动挂一条 Basic Memory MCP，无需在 MCP 页分配。
-    if include_memory and profile is not None and knowledge_base.memory_enabled(profile):
+    if add_memory:
         if not definition.capabilities.mcp:
             warnings.append(
                 f"「{profile.name}」启用了知识库，但内核 {definition.name} 不支持 MCP，本轮未挂载。"
@@ -1138,30 +1622,48 @@ async def prepare_mcp_home(
                 warnings.append(f"知识库项目准备失败，本轮未挂载：{exc}")
             else:
                 # 旧部署可能手工分配过 Basic Memory；平台知识库启用时以平台这份为准。
+                if any(s.required and agent_memory.is_memory_spec(s) for s in ctx.mcp_servers):
+                    raise McpError("必需服务与 Basic Memory 冲突，请重新分配", status_code=409)
                 ctx.mcp_servers = [
                     spec for spec in ctx.mcp_servers if not agent_memory.is_memory_spec(spec)
                 ]
                 ctx.mcp_servers.append(memory)
-    internal_task_card = bool(task_card_context_id) and definition.capabilities.mcp
     if internal_task_card:
         # 用户若恰好建了同名服务器，内部能力优先（配置里的键会互相覆盖）。
+        # 但**必需项**不能被内部能力挤掉：那会让这一轮悄悄少一个必用的服务。
+        shadowed = [spec for spec in ctx.mcp_servers if spec.slug == INTERNAL_TASK_CARD_SLUG]
+        if any(spec.required for spec in shadowed):
+            raise McpError(
+                "一个必需项与平台内部的任务进度卡同名，无法挂载，请改掉它的标识",
+                status_code=409,
+            )
         ctx.mcp_servers = [
             spec for spec in ctx.mcp_servers if spec.slug != INTERNAL_TASK_CARD_SLUG
         ]
         ctx.mcp_servers.append(_task_card_spec())
-    mount = definition.mcp_mount(ctx)
+    def render_mount() -> McpMount | None:
+        try:
+            return definition.mcp_mount(ctx)
+        except Exception:
+            # 配置渲染可能在异常中携带整份含密配置，不能直接传给接口。
+            raise McpError("生成内核 MCP 配置失败，请检查服务配置", status_code=409) from None
+
+    mount = render_mount()
     if mount is None:
         if internal_task_card:
             ctx.mcp_servers = [
                 spec for spec in ctx.mcp_servers if spec.slug != INTERNAL_TASK_CARD_SLUG
             ]
-        if (
-            include_memory
-            and profile is not None
-            and knowledge_base.memory_enabled(profile)
-            and definition.capabilities.mcp
-        ):
+        if any(spec.required for spec in ctx.mcp_servers):
+            # 必需项没有落点 = 这一轮的必用服务起不来：明确失败，不降级成告警。
+            raise McpError(
+                f"内核「{definition.name}」没有可写入的 MCP 配置位置，必需项无法挂载",
+                status_code=409,
+            )
+        if add_memory and definition.capabilities.mcp:
             warnings.append("内核没有可写入的 MCP 配置位置，知识库本轮未挂载。")
+        elif ctx.mcp_servers:
+            warnings.append(f"内核「{definition.name}」没有 MCP 配置位置，本轮未挂载共享服务。")
         return warnings
     # 内置服务器已分配但参数没填：提前提示，别等模型调用工具时才撞墙。
     # 只有真的分配了服务器才查库（没分配时不必多一次 SELECT，运行链路保持轻）；
@@ -1174,6 +1676,17 @@ async def prepare_mcp_home(
     # 技能物化（prepare_skill_home）已经定过目录时以它为准。只写工作目录的内核
     # （例如 Gemini CLI）不需要这个目录，凭空建一个空目录会被 note_fresh_home
     # 误判成「新家」而清掉会话。
+    required_cli = definition.runtime == Runtime.CLI and any(s.required for s in ctx.mcp_servers)
+    if required_cli and (not mount.files or not mount.sensitive_files or mount.workspace_files):
+        raise McpError("独立身份必须使用内核专用的受管配置，拒绝写入工作目录", status_code=409)
+    # 空分配也要回收崩溃遗留，不能让本轮因清理而失去原有会话。
+    if not mount.files and not ctx.home_dir:
+        previous_scope = scope_id or getattr(conversation, "id", None)
+        if previous_scope:
+            previous = home_for(previous_scope, mount.home_name)
+            if previous.exists():
+                async with mcp_secrets.home_guard(previous):
+                    mcp_secrets.clear_leftovers(previous)
     if mount.files or ctx.home_dir:
         home = (
             Path(ctx.home_dir)
@@ -1188,10 +1701,46 @@ async def prepare_mcp_home(
                 if spec.slug == INTERNAL_TASK_CARD_SLUG:
                     spec.env["CODA_TASK_CARD_HOME"] = str(home)
             # 上面改了 env，配置内容需要按新值重新渲染一次。
-            mount = definition.mcp_mount(ctx) or mount
+            refreshed = render_mount()
+            if refreshed is None and any(s.required for s in ctx.mcp_servers):
+                raise McpError("任务卡配置更新后必需服务无法挂载", status_code=409)
+            mount = refreshed or mount
         first_run = not home.exists()
+        if home.is_symlink():
+            raise McpError("隔离目录不能是软链接，请检查运行配置", status_code=409)
         warnings += ensure_home(home)
-        warnings += _write_files(home, mount.files, label="内核配置")
+        # 含密产物走**受管写入**：私有临时文件 + 校验 + 原子替换，并登记进本轮清理记录。
+        # 普通配置照旧（写完改权限、失败只告警）。
+        sensitive = {str(rel) for rel in (mount.sensitive_files or ())}
+        plain_files = {
+            rel: content for rel, content in mount.files.items() if rel not in sensitive
+        }
+        secret_files = {
+            rel: content for rel, content in mount.files.items() if rel in sensitive
+        }
+        if required_cli and (not sensitive or mount.workspace_files):
+            raise McpError("重渲染后缺少安全的身份配置落点，拒绝启动", status_code=409)
+        if plain_files and any(
+            value in content
+            for spec in ctx.mcp_servers if spec.required
+            for value in mcp_secret_values(spec.env, spec.headers, spec.url)
+            for content in plain_files.values()
+        ):
+            raise McpError("内核把独立身份凭据写入普通配置，已阻止写入", status_code=409)
+        if sensitive and (
+            cleanup is None or (scope is not None and scope.execution_id != cleanup.execution_id)
+            or not sensitive.issubset(mount.files)
+        ):
+            raise McpError("含密 MCP 配置缺少文件或本轮清理记录，拒绝启动", status_code=409)
+        async with mcp_secrets.home_guard(home, record=cleanup if sensitive else None):
+            # 上一轮遗留的含密产物先清掉：清不掉就不许复用这个目录。
+            warnings += mcp_secrets.clear_leftovers(home)
+            warnings += _write_files(home, plain_files, label="内核配置")
+            if secret_files:
+                assert cleanup is not None
+                warnings += mcp_secrets.write_managed_files(
+                    home, secret_files, record=cleanup
+                )
         ctx.home_dir = str(home)
         warnings += note_fresh_home(ctx, first_run=first_run)
     elif internal_task_card:

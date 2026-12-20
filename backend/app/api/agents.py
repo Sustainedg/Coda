@@ -559,8 +559,13 @@ async def update_agent(
         await _ensure_memory_project(profile)
     if data.get("type_id"):
         # 换内核后，原来分配的技能 / 内核专属 MCP 可能不属于新型号，直接丢弃并在响应里体现。
-        await _drop_incompatible_skills(profile, session)
-        await _drop_incompatible_mcp_servers(profile, session)
+        try:
+            await _drop_incompatible_skills(profile, session)
+            await _drop_incompatible_mcp_servers(profile, session)
+        except mcp_service.McpError as exc:
+            # 换到不兼容的内核（例如带着独立身份换内核）：要求先显式解绑。
+            await session.rollback()
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
     profile.updated_at = datetime.now(timezone.utc)
     session.add(profile)
     if "credentials" in payload.model_fields_set:
@@ -684,16 +689,43 @@ async def _drop_incompatible_skills(profile: AgentProfile, session: AsyncSession
 
 
 async def _drop_incompatible_mcp_servers(profile: AgentProfile, session: AsyncSession) -> None:
-    """平台通用的 MCP 服务器与内核无关，保留；从某个内核配置扫来的要跟着内核一起换掉。"""
+    """平台通用的 MCP 服务器与内核无关，保留；从某个内核配置扫来的要跟着内核一起换掉。
+
+    **独立身份**不静默删除：它带着本人的授权，换内核时要求用户先显式解绑
+    （否则一次换内核就把别人的私有项目悄悄解掉了）。目标内核不支持这个组合时，
+    换内核本身要失败并提示先解绑。真删了东西要递增分配版本，
+    让并发的双向编辑能发现冲突。
+    """
+    changed = False
     for link in (
         await session.execute(
             select(AgentMcpServer).where(AgentMcpServer.agent_profile_id == profile.id)
         )
     ).scalars().all():
+        if link.identity_id:
+            # 换到不兼容的内核 → 要求先显式解绑。
+            server = await session.get(McpServer, link.mcp_server_id)
+            transport = (server.transport if server is not None else "http") or "http"
+            compatibility = mcp_service.identity_compatibility(
+                profile.type_id, transport
+            )
+            if not compatibility.ok:
+                raise mcp_service.McpError(
+                    f"这个智能体绑定了独立身份，而内核「{profile.type_id}」"
+                    f"{compatibility.reason or '不支持它'}；请先在「MCP」页解绑再更换内核",
+                    status_code=409,
+                )
+            continue
         row = await session.get(McpServer, link.mcp_server_id)
         if row is None or (row.type_id is not None and row.type_id != profile.type_id):
             await session.delete(link)
+            changed = True
     await session.flush()
+    if changed:
+        profile.mcp_revision = int(profile.mcp_revision or 0) + 1
+        profile.updated_at = datetime.now(timezone.utc)
+        session.add(profile)
+        await session.flush()
 
 
 @router.put("/{profile_id}/mcp-servers")
@@ -703,7 +735,10 @@ async def set_agent_mcp_servers(
     session: AsyncSession = Depends(get_session),
     user: Annotated[User, Depends(current_user)] = None,
 ) -> dict:
-    """整表替换智能体挂着的 MCP 服务器（界面已禁止选错内核，这里是服务端兜底）。"""
+    """整表替换智能体挂着的 MCP 服务器（界面已禁止选错内核，这里是服务端兜底）。
+
+    提交由这个入口统一做：运行层只写关系、不提交，失败时整体回滚。
+    """
     profile = await _active_profile(profile_id, session)
     require_owned(profile, user)
     try:
@@ -714,8 +749,14 @@ async def set_agent_mcp_servers(
             owner_id=None if user.role == "admin" else (profile.owner_id or user.id),
             builtin_owner_id=profile.owner_id or owner_id_for(user),
         )
+    except mcp_service.McpError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
     except ValueError as exc:
+        await session.rollback()
         raise HTTPException(status_code=422, detail=str(exc)) from None
+    await session.commit()
+    await session.refresh(profile)
     statuses = await availability_service.for_types([profile.type_id])
     return (await _to_read(profile, session, statuses.get(profile.type_id))).model_dump()
 
@@ -815,9 +856,14 @@ async def duplicate_agent(
             continue
         if server.type_id is None and server.owner_id != owner_id_for(user):
             continue
+        # 独立身份**不复制**：身份级授权属于本人，副本不能顺带继承。
+        if link.identity_id:
+            continue
         session.add(
             AgentMcpServer(
-                agent_profile_id=clone.id, mcp_server_id=link.mcp_server_id, position=link.position
+                agent_profile_id=clone.id,
+                mcp_server_id=link.mcp_server_id,
+                position=link.position,
             )
         )
     for link in (

@@ -194,7 +194,8 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 另有几个容易漏的声明项：`usage_protocol`（该内核 token 小票的归一化协议，参与计费，
 与 `protocol` 不是一回事；`None` = 未知，归一化层走字段兜底）、`selectable`（是否出现在
 「新建智能体」的内核下拉里）、`supports_accounts()` / `provisioning_note()`（多账号槽位与
-卡片副标题，见 §4.10）。
+卡片副标题，见 §4.10）、`mcp_compatibility(transport, auth_mode)`（这个内核能不能用
+「传输方式 + 认证模式」这一组合，见 §3.9）。
 - `parse_line(line, run)` 里**不要吞异常**：解析不了就 `yield log(...)` 或忽略该行，别让整个运行崩掉。
 - 需要"运行结束时补发事件"的适配器，请覆盖 **`AgentRun.finish()`**（基类钩子）。
   ⚠️ 注意：不要自创 `finalize()` 之类的方法名，运行层的唯一结尾钩子是 `AgentRun.finish()`。
@@ -305,11 +306,22 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
   接口只回掩码，**禁止**写进提示词、日志或事件。
 - `McpMount`：适配器声明的**物化计划**（`home_name`、写进隔离目录的 `files`、写进工作目录的
   `workspace_files`、`notes`）。`home_name` 必须与同一适配器 `skill_mount()` 声明的一致：
-  技能与 MCP 共用同一个隔离目录。
+  技能与 MCP 共用同一个隔离目录。`sensitive_files` 列出**含密**产物（`files` 里的相对路径）：
+  框架用更严的口径写它们（目录 0700、文件 0600、同目录私有临时文件 + 原子替换），
+  并登记进本轮清理记录；没声明的 `files` 仍按旧口径写（写完改权限、失败只告警）。
 - 适配器钩子：`discover_mcp_servers()`（只读扫描本机已有的 MCP 配置，尽力而为、不得抛错）与
   `mcp_mount(ctx)`（返回 `None` 表示该内核不支持 MCP）。解析 / 渲染的共享工具（JSON / TOML 两种
   形状、`safe_slug`）在 `agents/mcp.py`；**「哪个内核把配置放哪、长什么形状」是适配器的知识**，
   框架不硬编码路径、键名或命令行开关（有架构守卫测试）。
+- `McpServerSpec.required`：这一项是不是**必需**的。必需项连接失败 / 被工具上限截断 /
+  一个工具都没有时要**报错**（发 `error` 事件并停止模型请求），不能降级成一条告警 ——
+  否则用户只会看到「模型正常回答，但工具一个都没有」。身份级连接一律是必需项。
+- `AgentDefinition.mcp_compatibility(transport, auth_mode)`：**唯一**的能力判据，回答
+  「这个内核能不能用『传输方式 + 认证模式』这一组合」。返回
+  `McpCompatibility(status, reason)`，`status ∈ {supported, unsupported, unknown}`：
+  `unsupported` = 内核没有 MCP 能力；`unknown` = 尚未实测的组合（**默认**，没有证据就不开放）。
+  分配、换内核、运行与接口读模型都问它，**不允许各处各维护一份内核清单**。
+  共享 / 无鉴权沿用升级前行为；独立身份要求 `supported` 才允许新增绑定与运行。
 - `AgentContext.mcp_servers` / `AgentContext.home_dir`：框架解密后注入的「本次运行生效的服务器」与
   「物化好的隔离目录」。密钥只能写进配置物化的产物（`files` / `workspace_files`）。
 - 声明了 `Capabilities.mcp=True` 的适配器**必须**实现 `mcp_mount()`（有架构守卫测试）。

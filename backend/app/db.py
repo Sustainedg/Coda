@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.schema import CreateIndex
 from sqlmodel import SQLModel
 
 from .settings import get_settings
@@ -98,7 +99,29 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     # 双轨去重键：老库补列后用模型的索引定义建一次（create_all 只对新表建索引）。
     # 多个 NULL 的唯一索引在 SQLite 合法。
     ("usage_records", "uq_usage_records_upstream_request_id"),
+    # MCP 多身份：三个**条件唯一索引**。它们是约束，不是性能优化 ——
+    # 「一个身份只能有一枚 active 凭据」「同一主体只能有一个身份」
+    # 「独占身份只能被一个智能体占用」全靠数据库兜底，少建一条就等于约束失效。
+    ("mcp_identity_credentials", "uq_mcp_active_credential"),
+    ("mcp_identities", "uq_mcp_verified_subject"),
+    ("agent_mcp_servers", "uq_agent_mcp_exclusive_identity"),
 )
+
+
+def _index_exists(connection, table_name: str, index_name: str) -> bool:
+    """索引是否已存在。
+
+    SQLite 上直接查 ``sqlite_master``：SQLAlchemy 的反射**不支持表达式索引**
+    （例如 ``coalesce(owner_id, '__local__')`` 那个条件唯一索引），走
+    ``has_index`` 会误判成「不存在」，然后重复建索引直接报错。
+    """
+    if connection.dialect.name == "sqlite":
+        row = connection.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+            (index_name,),
+        ).first()
+        return row is not None
+    return connection.dialect.has_index(connection, table_name, index_name)
 
 
 def _create_missing_indexes(connection) -> None:
@@ -114,10 +137,12 @@ def _create_missing_indexes(connection) -> None:
         index = next((idx for idx in table.indexes if idx.name == index_name), None)
         if index is None:
             continue
-        if connection.dialect.has_index(connection, table_name, index_name):
+        if _index_exists(connection, table_name, index_name):
             continue
         logger.info("补建索引：%s.%s（老库缺这个索引，大库上要几秒）", table_name, index_name)
-        index.create(connection, checkfirst=True)
+        # 不用 ``index.create(checkfirst=True)``：它内部的反射同样认不出表达式索引，
+        # 会重复建并报错。这里自己判断存在性，再直接发 DDL。
+        connection.execute(CreateIndex(index))
         logger.info("索引补建完成：%s.%s", table_name, index_name)
 
 

@@ -312,7 +312,7 @@ async def stream_cli_run(
     try:
         invocation = agent_run.build_invocation()
     except Exception as exc:  # noqa: BLE001 - 把配置错误显式暴露给用户
-        yield error(f"无法构建启动命令：{exc}")
+        yield scrub_event(error(f"无法构建启动命令：{exc}"), _run_secrets(ctx))
         yield run_finished("error")
         return
 
@@ -358,16 +358,14 @@ async def stream_cli_run(
         """把一次子进程运行的结果（原始 stdout 行 + 退出码）落成一条 response。"""
         if trace is None:
             return
-        secrets = _run_secrets(ctx)
         payload: dict = {
             "transport": "cli",
             "granularity": "run",
             "raw_lines": raw_lines.lines(),
             "exit_code": exit_code,
         }
-        tail = scrub(stderr_text[-4000:], secrets) if stderr_text else None
-        if tail:
-            payload["stderr_tail"] = tail
+        if stderr_text:
+            payload["stderr_tail"] = stderr_text[-4000:]
         if error_text:
             payload["error"] = error_text
         await trace.response(payload, error=error_text, truncated=raw_lines.truncated)
@@ -549,7 +547,8 @@ async def stream_cli_run(
                 timeout=0.05 if process.returncode == 0 else _EXIT_STDERR_SECONDS,
             )
         _close_pipes(process)
-        stderr_text = "".join(stderr_chunks).strip()
+        # 先擦除完整凭据，再截取轨迹、日志和错误尾部，避免截断后残留半枚令牌。
+        stderr_text = scrub("".join(stderr_chunks).strip(), _run_secrets(ctx)) or ""
         shutil.rmtree(run_dir, ignore_errors=True)
 
     # 运行结束 / 取消：把原始 stdout 行与退出码落成一条 response（子进程内部的 HTTP 不可见）。

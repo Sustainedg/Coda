@@ -67,6 +67,10 @@ class McpServerSpec:
     #: 来源内核 id；``None`` 表示「平台通用」（可分配给任意内核）
     type_id: str | None = None
     source_kind: str = PLATFORM_SOURCE
+    #: 这一项是不是**必需**的：必需项连接失败 / 被截断时要**报错**，
+    #: 不能降级成「模型正常回答但没有工具」。身份级连接一律是必需项。
+    #: **不**序列化进内核协议（它只是平台内部的语义）。
+    required: bool = False
 
     @property
     def source_id(self) -> str | None:
@@ -94,6 +98,10 @@ class McpMount:
     files: dict[str, str] = field(default_factory=dict)
     workspace_files: dict[str, str] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    #: 由适配器确认「独占且必须按私有方式处置」的 ``files`` 相对路径。
+    #: 框架据此用更严的权限与原子替换写这些文件（含密产物）。
+    #: 进程内清单不在这里列（它本来就不含密钥）。
+    sensitive_files: tuple[str, ...] = ()
 
 
 # --- 解析（内核配置 → 统一描述）---------------------------------------------

@@ -31,6 +31,7 @@ from .models import (
     Conversation,
     Credential,
     Gateway,
+    McpIdentity,
     McpServer,
     UsageRecord,
     User,
@@ -311,12 +312,69 @@ async def migrate_legacy_runtime_ids(
     await session.commit()
 
 
+async def _backfill_identity_ownership(session: AsyncSession, admin: User) -> int:
+    """把身份的归属按**父服务**对齐（与其它表同一事务）。
+
+    身份不单独拥有归属：它必须和它的父服务属于同一个人。因此回填时先算出父服务
+    的「生效归属」（有真实归属就是它，否则跟着父服务一起回填给管理员），再把
+    无归属的身份对齐过去。
+
+    **发现服务归属与身份归属不一致时不擅自解析**：这类行的主体来源不明，
+    转给管理员等于把别人的私有项目挂到管理员名下。只报告、不改动，
+    并让调用方**不写标记文件**，等用户自己核对后再由下一次启动重试。
+
+    返回未能解析的行数。
+    """
+    rows = (await session.execute(select(McpIdentity))).scalars().all()
+    if not rows:
+        return 0
+    unresolved = 0
+    for identity in rows:
+        parent = await session.get(McpServer, identity.mcp_server_id)
+        if parent is None:
+            # 父服务没了：来源不明，不解析。
+            logger.error(
+                "MCP 身份 %s 的父服务 %s 不存在，无法确定归属；已跳过回填",
+                identity.id,
+                identity.mcp_server_id,
+            )
+            unresolved += 1
+            continue
+        parent_owner = parent.owner_id
+        effective = admin.id if parent_owner in (None, "__system__") else parent_owner
+        current = identity.owner_id
+        if current in (None, "__system__"):
+            identity.owner_id = effective
+            session.add(identity)
+            continue
+        if current != effective:
+            logger.error(
+                "MCP 身份 %s 的归属（%s）与父服务 %s 的归属（%s）不一致；"
+                "来源不明，不做自动回填，请人工核对",
+                identity.id,
+                current,
+                parent.id,
+                effective,
+            )
+            unresolved += 1
+    if unresolved:
+        # 有未解析的行：不能算「回填完成」，否则标记文件会把这批行永久留在半路。
+        await session.rollback()
+        return unresolved
+    await session.commit()
+    return 0
+
+
 async def backfill_ownership(session: AsyncSession, admin: User) -> None:
     """把老库存量行的 ``owner_id`` 回填给管理员。
 
     用 ``.ownership_backfilled`` 标记防重复；回填 ``owner_id IS NULL``（老库）与
     ``owner_id = '__system__'``（鉴权关闭期间以虚拟管理员身份创建）的行，已有真实归属
     （新创建的）不动。幂等。
+
+    MCP 身份单独处理：它的归属必须跟着**父服务**走（见
+    :func:`_backfill_identity_ownership`）；来源不明的身份宁可留着也不硬塞给管理员，
+    这种情况下本次**不写标记文件**，等用户核对后由下一次启动重试。
     """
     settings = get_settings()
     marker = settings.data_dir / ".ownership_backfilled"
@@ -346,6 +404,15 @@ async def backfill_ownership(session: AsyncSession, admin: User) -> None:
                 "WHERE owner_id IS NULL OR owner_id = '__system__'"
             ).bindparams(owner=owner_id)
         )
+    # MCP 身份必须跟着父服务走：先按父服务对齐，再落库（同一事务）。
+    unresolved = await _backfill_identity_ownership(session, admin)
+    if unresolved:
+        # 来源不明的身份不硬塞给管理员：留下标记，等用户核对后重试。
+        logger.error(
+            "归属回填未完成：%s 条 MCP 身份无法确定归属，本次不写入 .ownership_backfilled",
+            unresolved,
+        )
+        return
     await session.commit()
     marker.write_text("done\n", encoding="utf-8")
 

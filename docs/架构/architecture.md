@@ -973,6 +973,8 @@ im_chats(id, connection_id→im_connections, chat_key, kind(direct|group), title
 
 ### 7.1 多用户与鉴权
 
+本节描述单个部署内的用户与资产归属。多个宿主应用与租户共用实例的前提见 [SDK 化与 SaaS 多租户架构审查](sdk-multitenancy-review.md)。
+
 - **会话**：登录 / 注册返回无状态 JWT（HS256，7 天），签名密钥由 `security._load_key()`
   再派生一层（密钥来自 `CODA_SECRET_KEY`，未配置时用 `data/secret.key`）。前端存
   localStorage，`lib/api.ts` 统一附加 `Authorization: Bearer`；`<img src>` 这类不能带请求头
@@ -1003,8 +1005,9 @@ im_chats(id, connection_id→im_connections, chat_key, kind(direct|group), title
   按 id 读取别人的行返回 404（官方网关与扫描来的 MCP 保持与列表一致）。跨用户引用
   （网关 / 凭据 / 平台通用 MCP / 协作图节点上的智能体）在写入或启动运行前拒绝。
   用量与运行表也按归属过滤。
-- **管理员**：可看全部用户资产、管理用户（改角色 / 禁用 / 重置口令）；不能降级或禁用
-  当前登录的自己，系统至少保留一名启用中的管理员。
+- **管理员**：可管理用户及一般配置资产。对话内容仍按本人归属检查，管理员也不能通过对话接口
+  读取他人的消息、附件或轨迹。内置 MCP 按用户隔离。管理员不能降级或禁用当前登录的自己，
+  系统至少保留一名启用中的管理员。
 - **开关**：`CODA_AUTH_ENABLED` 默认开启（多用户形态），单用户部署可显式设为 `false`；
   开启后 `current_user` 校验令牌，未登录返回 401。`CODA_REGISTRATION_OPEN=false` 关闭自助注册，
   只能由管理员建用户。首任管理员可由 `CODA_ADMIN_USERNAME` / `CODA_ADMIN_PASSWORD`

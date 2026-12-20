@@ -12,6 +12,7 @@
 | 文档 | 回答什么 |
 | --- | --- |
 | [`architecture.md`](架构/architecture.md) | 一次运行的完整时序、事件协议、适配器契约、数据模型、扩展点、移动端与协作呈现层 |
+| [SDK 化与 SaaS 多租户架构审查](架构/sdk-multitenancy-review.md) | 12 项原则的源码对照、身份与数据边界、模板复用、托管前提及验证清单 |
 | [`ai-coding-standard.md`](架构/ai-coding-standard.md) | 分层铁律的理由、契约详解、扩展决策树、前端规范、评审清单 |
 | [`usage-normalization.md`](架构/usage-normalization.md) | 各协议 token 用量如何归一化、原始留痕、双轨采集与跨来源幂等 |
 
@@ -81,6 +82,7 @@
 
 | 文档 | 状态 |
 | --- | --- |
+| [MCP 身份与 Memora 接入计划](计划任务/memora-mcp-plan.md) · [零基础交互演示](计划任务/memora-mcp-demo.html) | 设计提案，源码审查、独立身份与多 Token、原生执行边界及未来网关路径，含交互演练 |
 | [`agent-centric-memory-plan.md`](计划任务/agent-centric-memory-plan.md) | 智能体为核心的记忆方案（记忆目录按智能体切 + 跨内核），待决策 / 实施 |
 | [`claude-native-memory-plan.md`](计划任务/claude-native-memory-plan.md) | Claude Code 原生记忆跨会话共享方案，待实施 |
 | [`basic-memory-embedding-plan.md`](计划任务/basic-memory-embedding-plan.md) | Basic Memory 中文语义检索失效，切换多语言 / API embedding，待选服务商 |

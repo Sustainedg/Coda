@@ -19,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from ..agents import AgentContext, AgentDefinition, EventType, Runtime, get_agent
 from ..agents.events import AgentEvent, error, log, run_finished
 from ..attachments import AttachmentError, attachment_relative_path, compose_with_attachments
+from ..credentials import scrub
 from ..db import SessionLocal
 from ..devices import dispatch as device_dispatch
 from ..devices import service as device_service
@@ -37,6 +38,8 @@ from .credentials import decrypt_for_profile
 from .gateway import GatewayBinding, bind_gateway, bind_recording
 from .manager import ActiveRun, registry
 from .mcp import prepare_mcp_home
+from . import mcp_execution
+from . import mcp_secrets
 from .profile_snapshot import conversation_profile
 from .runner import resolve_timeout_limit, run_secrets, stream_run
 from .skills import prepare_skill_home
@@ -63,6 +66,11 @@ class PreparedRun:
     skill_warnings: list[str] = field(default_factory=list)
     #: MCP 物化过程中的说明/告警，同为 log 事件
     mcp_warnings: list[str] = field(default_factory=list)
+    #: 本轮的**可信范围**与**已选好的 MCP 项**（没有秘密）。
+    mcp_scope: mcp_execution.McpScope | None = None
+    mcp_selections: list[mcp_execution.McpSelection] = field(default_factory=list)
+    #: 本轮含密 MCP 产物的清理记录（相对路径 + 执行 id + 文件指纹，没有正文）。
+    mcp_cleanup: mcp_secrets.CleanupRecord | None = None
     #: 上下文自动压缩的说明（成功 / 失败 / 正在压缩），以 log 事件推给界面
     context_notices: list[str] = field(default_factory=list)
     #: 这条对话是不是「刚开头」（标题还是兜底值）：是就交给调用方安排一次自动起标题
@@ -557,6 +565,25 @@ async def _prepare_turn(
         registry.release(conversation_id)
 
 
+async def _cleanup_managed_files(record: mcp_secrets.CleanupRecord | None) -> None:
+    """清掉本轮登记过的含密产物（幂等；只删登记过的文件）。
+
+    运行结束（正常 / 取消 / 异常）都要调用它：含密配置不该在隔离目录里留一辈子。
+    """
+    if record is None or record.is_empty():
+        return
+    home = Path(record.home) if record.home else None
+    if home is None:
+        record.files.clear()
+        return
+    try:
+        for warning in mcp_secrets.cleanup_managed_files(home, record):
+            logger.warning("清理含密 MCP 产物未完成：%s", warning)
+    except (OSError, mcp_execution.McpError):
+        # 保留清单阻止再次使用，不能让清理故障覆盖原异常或取消。
+        logger.warning("清理含密 MCP 产物失败，请检查隔离目录和清单")
+
+
 async def _prepare_reserved(
     session: AsyncSession, conversation_id: str, payload: Any, trace_enabled: bool
 ) -> PreparedRun:
@@ -614,6 +641,30 @@ async def _prepare_reserved(
         and get_settings().task_card_mcp
     )
     mcp_task_context_id: str | None = None
+
+    # —— 范围与选择：先确定「这一轮是谁在跑、能用什么」，再读历史 / 取密 / 物化 ——
+    # 范围**只由后端构造**：对话归属是可信来源，绝不从请求字段推导。
+    scenario = (
+        mcp_execution.McpScenario.SUMMON
+        if summon_profile_id
+        else (
+            mcp_execution.McpScenario.REGENERATE
+            if regenerate
+            else mcp_execution.McpScenario.CHAT
+        )
+    )
+    scope = mcp_execution.build_scope(
+        owner_id=conversation.owner_id,
+        profile_id=profile.id,
+        scenario=scenario,
+        conversation_id=conversation.id,
+        device_id=device.id if device is not None else None,
+    )
+    cleanup_record = mcp_secrets.CleanupRecord(execution_id=scope.execution_id)
+    try:
+        selections = await mcp_execution.resolve_bindings(session, scope, profile)
+    except mcp_execution.McpError as exc:
+        raise ConfigurationError(str(exc)) from None
 
     try:
         workspace = getattr(payload, "workspace_dir", None) or resolve_workspace(conversation)
@@ -681,15 +732,22 @@ async def _prepare_reserved(
         skill_warnings = await prepare_skill_home(
             session, definition, profile, conversation, ctx, scope_id=home_scope
         )
-        mcp_warnings = await prepare_mcp_home(
-            session,
-            definition,
-            profile,
-            conversation,
-            ctx,
-            scope_id=home_scope,
-            task_card_context_id=mcp_task_context_id,
-        )
+        try:
+            mcp_warnings = await prepare_mcp_home(
+                session,
+                definition,
+                profile,
+                conversation,
+                ctx,
+                scope_id=home_scope,
+                task_card_context_id=mcp_task_context_id,
+                scope=scope,
+                selections=selections,
+                cleanup=cleanup_record,
+            )
+        except mcp_execution.McpError as exc:
+            # 运行前的 MCP 失败要转成配置错误：接口层据此给 409，而不是 500。
+            raise ConfigurationError(str(exc)) from None
         if mcp_task_context_id:
             # 家目录已物化：把令牌落进 task-card/，MCP 子进程才读得到。
             root = (
@@ -787,12 +845,17 @@ async def _prepare_reserved(
             persist_session=persist_session,
             trace=trace,
             mcp_task_context_id=mcp_task_context_id,
+            mcp_scope=scope,
+            mcp_selections=selections,
+            mcp_cleanup=cleanup_record,
         )
     except BaseException:
         # begin() 之后到返回之间的任何异常都不会走到 consume_run 的 finally：
         # 在这里补一次收口，避免失败轮泄漏 active binding 与凭据目录（finish 幂等）。
         if mcp_task_context_id:
             task_card_mcp.finish(mcp_task_context_id, "failed")
+        # 含密产物：本轮没跑起来 → 当场清掉（只删本轮登记过的文件）。
+        await _cleanup_managed_files(cleanup_record)
         raise
 
 
@@ -1035,6 +1098,8 @@ async def _execute_prepared(prepared: PreparedRun) -> None:
             async for event in consume_run(session, prepared):
                 run.publish(event.to_dict())
     except asyncio.CancelledError:
+        # 读取对话阶段也可能被取消，此时还没进入 consume_run 的收尾。
+        await _cleanup_managed_files(prepared.mcp_cleanup)
         # 服务关闭：consume_run 的 finally 已经落库并登记结束，这里只补齐事件流。
         # 取消可能打断 consume_run 的 flush，这里再补一次，避免丢最后一批轨迹。
         if prepared.trace is not None:
@@ -1045,8 +1110,10 @@ async def _execute_prepared(prepared: PreparedRun) -> None:
         registry.finish(run, "cancelled")
         raise
     except Exception as exc:  # noqa: BLE001 - 后台任务绝不能静默消失
-        run.publish(error(str(exc)).to_dict())
-        run.publish(run_finished("error", detail=str(exc)).to_dict())
+        await _cleanup_managed_files(prepared.mcp_cleanup)
+        detail = scrub(str(exc), run.secrets) or "智能体运行失败"
+        run.publish(error(detail).to_dict())
+        run.publish(run_finished("error", detail=detail).to_dict())
         registry.finish(run, "error")
         # 运行还没进入 consume_run 就失败时，占位消息会一直停在 streaming，补一次终态。
         try:
@@ -1054,7 +1121,7 @@ async def _execute_prepared(prepared: PreparedRun) -> None:
                 assistant = await session.get(Message, prepared.assistant_message.id)
                 if assistant is not None and assistant.status == "streaming":
                     assistant.status = "error"
-                    assistant.error = str(exc)
+                    assistant.error = detail
                     await session.commit()
         except Exception:  # noqa: BLE001 - 收尾失败不能掩盖上面已经上报的错误
             logger.warning("运行失败后补写助手消息终态失败", exc_info=True)
@@ -1302,10 +1369,11 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         status = "cancelled"
         raise
     except Exception as exc:  # noqa: BLE001 - 绝不让异常静默地中断整条事件流
-        error_text = str(exc)
+        # 抛出的异常不经过 runner 的事件脱敏。SSE 和消息落库共用同一份安全文案。
+        error_text = scrub(str(exc), prepared.run.secrets) or "智能体运行失败"
         status = "error"
-        yield error(str(exc))
-        yield run_finished("error", detail=str(exc))
+        yield error(error_text)
+        yield run_finished("error", detail=error_text)
     finally:
         # 先把事件流关掉（正常结束是空操作）：取消 / 客户端断连时也要让内核的
         # finally 执行，别把 MCP 子进程留成孤儿（铁律 10）。
@@ -1372,6 +1440,8 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
 
         # 本轮结束：吊销代理 token（在途代理请求已持有目标对象，不受影响）。
         recording_gateway.registry.revoke_run(prepared.run.id)
+        # 含密产物：内核已经用完配置 → 当场清掉（只删本轮登记过的文件）。
+        await _cleanup_managed_files(prepared.mcp_cleanup)
 
         raw_text = "".join(text_parts)
         # 任务卡协议块永远不展示给用户：运行失败 / 解析失败也要剥掉原文再落库。

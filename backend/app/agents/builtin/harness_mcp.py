@@ -9,8 +9,8 @@
 * ``sse``：旧版 HTTP + SSE（GET 事件流 + POST 消息端点）。
 
 只做 ``tools``：不声明 sampling / roots / elicitation，服务端发来的请求一律回
-``-32601 Method not found``。实现以「失败只告警、不拖垮整轮」为原则：单个服务器
-连不上时由 :class:`McpPool` 记录告警并跳过，其余服务器照常工作。
+``-32601 Method not found``。可选服务器失败时只告警，必需服务器失败时关闭本轮
+连接并阻止模型启动。
 """
 from __future__ import annotations
 
@@ -21,12 +21,12 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Protocol
+from typing import Any, AsyncIterator, Callable, Iterable, Protocol
 from urllib.parse import urljoin
 
 import httpx
 
-from ...credentials import mcp_secret_values
+from ...credentials import mcp_secret_values, scrub
 from ...egress import blocked_message, host_allowed, wrap_client
 from ..base import AgentContext
 from ..mcp import McpServerSpec
@@ -34,6 +34,10 @@ from .util import kernel_http_client, kernel_net_env, spawn_argv, terminate_proc
 
 #: 客户端请求的协议版本；服务端回显任何版本都接受（含 2025-03-26）。
 PROTOCOL_VERSION = "2024-11-05"
+
+#: **已验证**的协议版本集合：必需项（身份级连接）只接受这里的版本。
+#: 共享服务沿用旧行为（服务端回什么就用什么），避免打断既有部署。
+VERIFIED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26"})
 
 #: 单行 stdout 上限；超限视为协议错误并关闭该连接。
 MAX_LINE_BYTES = 8 << 20
@@ -99,7 +103,9 @@ def wire_name(slug: str, tool: str) -> str:
     return base
 
 
-def normalize_call_result(result: dict[str, Any]) -> McpCallResult:
+def normalize_call_result(
+    result: dict[str, Any], *, secrets: Iterable[str] = ()
+) -> McpCallResult:
     """把 MCP ``tools/call`` 结果归一成一段文本 + 错误标记。
 
     图片 / 音频只给占位说明（不把 base64 塞回上下文）；只有 ``structuredContent``
@@ -142,6 +148,8 @@ def normalize_call_result(result: dict[str, Any]) -> McpCallResult:
             if result
             else "（MCP 工具没有返回内容）"
         )
+    # 先擦除再截断，否则截到一半的令牌无法被后续整串匹配识别。
+    text = scrub(text, secrets) or ""
     if len(text) > MAX_RESULT:
         text = text[:MAX_RESULT] + f"\n…（已截断 {len(text) - MAX_RESULT} 个字符）"
     return McpCallResult(text=text, is_error=is_error)
@@ -150,9 +158,14 @@ def normalize_call_result(result: dict[str, Any]) -> McpCallResult:
 # --- JSON-RPC 公共层 ---------------------------------------------------------
 
 
-def _result_of(message: dict[str, Any]) -> dict[str, Any]:
+def _result_of(message: dict[str, Any], *, required: bool = False) -> dict[str, Any]:
     error = message.get("error")
     if error:
+        if required:
+            # 上游的 message 和 data 可能包含原始请求，只保留数值错误码。
+            code = error.get("code") if isinstance(error, dict) else None
+            suffix = f"（错误码 {code}）" if isinstance(code, int) else ""
+            raise McpError(f"MCP 服务器返回 JSON-RPC 错误{suffix}")
         detail = error.get("message") if isinstance(error, dict) else error
         raise McpError(str(detail or "MCP 服务器返回错误"))
     result = message.get("result")
@@ -184,6 +197,8 @@ async def _iter_sse(lines: AsyncIterator[str]) -> AsyncIterator[tuple[str, str]]
 
 class _PendingRpc:
     """stdio / SSE 共用的「请求 id → Future」调度。"""
+
+    spec: McpServerSpec
 
     def __init__(self) -> None:
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -290,7 +305,7 @@ class _PendingRpc:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _initialize(self, timeout: float) -> None:
-        await self._rpc(
+        result = await self._rpc(
             "initialize",
             {
                 "protocolVersion": PROTOCOL_VERSION,
@@ -299,6 +314,7 @@ class _PendingRpc:
             },
             timeout,
         )
+        _check_protocol_version(getattr(self, "spec", None), result)
         await self._notify("notifications/initialized", timeout=timeout)
 
     async def list_tools(self, timeout: float) -> list[dict[str, Any]]:
@@ -314,6 +330,9 @@ class _PendingRpc:
             if not isinstance(next_cursor, str) or not next_cursor:
                 break
             cursor = next_cursor
+        else:
+            if self.spec.required:
+                raise McpError("必需服务的工具清单超过分页上限，未能完整加载")
         return tools
 
     async def call_tool(
@@ -322,13 +341,33 @@ class _PendingRpc:
         result = await self._rpc(
             "tools/call", {"name": name, "arguments": arguments}, timeout
         )
-        return normalize_call_result(result)
+        spec = self.spec
+        return normalize_call_result(
+            result, secrets=mcp_secret_values(spec.env, spec.headers, spec.url)
+        )
 
     async def _send(self, payload: dict[str, Any]) -> None:  # pragma: no cover - 抽象
         raise NotImplementedError
 
 
 # --- stdio 传输 --------------------------------------------------------------
+
+
+def _check_protocol_version(spec: Any, result: dict[str, Any]) -> str:
+    """核对服务端回传的协议版本；返回本轮采用的版本。
+
+    * **必需项**（身份级连接）：版本必须存在，且属于**已验证**的集合；
+      缺失或陌生都拒绝连接 —— 不能拿一个没验证过的协议去碰别人的私有服务。
+    * 共享服务：沿用旧行为（服务端回什么就用什么）。
+    """
+    negotiated = str(result.get("protocolVersion") or "").strip()
+    if not getattr(spec, "required", False):
+        return negotiated or PROTOCOL_VERSION
+    if not negotiated:
+        raise McpError("必需 MCP 服务没有回协议版本，拒绝连接")
+    if negotiated not in VERIFIED_PROTOCOL_VERSIONS:
+        raise McpError("必需 MCP 服务回了未经验证的协议版本，拒绝连接")
+    return negotiated
 
 
 class StdioConnection(_PendingRpc):
@@ -503,7 +542,7 @@ class HttpConnection(_PendingRpc):
             timeout,
             expect_response=True,
         )
-        self._negotiated = str(result.get("protocolVersion") or PROTOCOL_VERSION)
+        self._negotiated = _check_protocol_version(self.spec, result)
         await self._post(
             {
                 "jsonrpc": "2.0",
@@ -567,10 +606,13 @@ class HttpConnection(_PendingRpc):
                     await response.aread()
                     return {}
                 if response.status_code >= 400:
-                    body = (await response.aread())[:500].decode("utf-8", "replace")
-                    raise McpError(
-                        f"MCP HTTP 返回 {response.status_code}：{body}"
-                    )
+                    # 身份服务可能把 Authorization 回显在响应正文中，只报告状态码。
+                    if self.spec.required:
+                        raise McpError(f"MCP HTTP 返回 {response.status_code}")
+                    body = (await response.aread()).decode("utf-8", "replace")
+                    secrets = mcp_secret_values(self.spec.env, self.spec.headers, url)
+                    detail = (scrub(body, secrets) or "")[:500]
+                    raise McpError(f"MCP HTTP 返回 {response.status_code}：{detail}")
                 content_type = response.headers.get("content-type", "")
                 if "text/event-stream" in content_type:
                     async for event, data in _iter_sse(response.aiter_lines()):
@@ -583,7 +625,7 @@ class HttpConnection(_PendingRpc):
                         if not isinstance(message, dict):
                             continue
                         if message.get("id") == payload.get("id"):
-                            return _result_of(message)
+                            return _result_of(message, required=self.spec.required)
                     raise McpError("MCP 事件流结束前没有收到响应")
                 body = await response.aread()
                 if not body or not expect_response:
@@ -594,7 +636,7 @@ class HttpConnection(_PendingRpc):
                     raise McpError(f"MCP 返回了非法 JSON：{exc}") from exc
                 if not isinstance(message, dict):
                     raise McpError("MCP 返回的 JSON 不是对象")
-                return _result_of(message)
+                return _result_of(message, required=self.spec.required)
         except httpx.HTTPError as exc:
             raise McpError(f"MCP HTTP 请求失败：{exc}") from exc
 
@@ -791,10 +833,28 @@ class McpPool:
         self._secrets: list[str] = []
 
     async def connect_all(self) -> list[str]:
-        """并行连接所有服务器；返回需要提示给用户的告警（单个失败不影响其它）。"""
+        """并行连接所有服务器；返回需要提示给用户的告警（单个失败不影响其它）。
+
+        **必需项**（身份级连接）失败时**不降级成告警**：直接报错并关掉已经打开的
+        连接。否则用户只会看到「模型正常回答，但工具一个都没有」。
+        """
+        try:
+            return await self._connect_all()
+        except BaseException:
+            # 包括并行握手部分成功、工具注册失败和取消。close 可重复调用。
+            await self.close()
+            raise
+
+    async def _connect_all(self) -> list[str]:
         warnings: list[str] = []
         specs = list(getattr(self.ctx, "mcp_servers", None) or [])
         if len(specs) > MAX_SERVERS:
+            dropped = [spec for spec in specs[MAX_SERVERS:] if spec.required]
+            if dropped:
+                raise McpError(
+                    f"本轮分配了 {len(specs)} 个 MCP 服务器，超过上限 {MAX_SERVERS}，"
+                    f"必需服务「{dropped[0].name}」被截断"
+                )
             warnings.append(
                 f"本轮分配了 {len(specs)} 个 MCP 服务器，"
                 f"超过上限 {MAX_SERVERS}，多余的已跳过"
@@ -817,9 +877,14 @@ class McpPool:
                 if not isinstance(result, Exception):
                     # KeyboardInterrupt / SystemExit 不能被当成「某个服务器连不上」。
                     raise result
-                warnings.append(f"「{spec.name}」连接失败：{_short_error(result)}")
+                message = f"「{spec.name}」连接失败：{_short_error(result, self._secrets)}"
+                if spec.required:
+                    raise McpError(message)
+                warnings.append(message)
                 continue
             if result.warning:
+                if spec.required:
+                    raise McpError(result.warning)
                 warnings.append(result.warning)
             connected.append(result)
         self._register_tools(connected, warnings)
@@ -847,21 +912,41 @@ class McpPool:
             return _Connected(
                 connection=None,
                 spec=spec,
-                warning=f"「{spec.name}」连接失败：{_short_error(exc)}",
+                warning=f"「{spec.name}」连接失败：{_short_error(exc, self._secrets)}",
             )
 
     def _register_tools(
         self, connected: list[_Connected], warnings: list[str]
     ) -> None:
-        for item in connected:
+        for index, item in enumerate(connected):
             count = 0
             for raw in item.tools:
                 if count >= MAX_TOOLS_PER_SERVER:
+                    if item.spec.required:
+                        raise McpError(
+                            f"「{item.spec.name}」的工具超过 {MAX_TOOLS_PER_SERVER} 个，"
+                            "必需服务被截断"
+                        )
                     warnings.append(
                         f"「{item.spec.name}」工具超过 {MAX_TOOLS_PER_SERVER} 个，多余的已跳过"
                     )
                     break
                 if len(self._tools) >= self.max_tools:
+                    # 额度用完了：如果后面还有**必需**服务，它会一个工具都注册不上 ——
+                    # 那就整体失败，绝不静默把它挤掉。
+                    pending_required = [
+                        other.spec.name
+                        for other in connected[index + 1:]
+                        if other.spec.required
+                    ]
+                    if item.spec.required or pending_required:
+                        names = "、".join(
+                            [item.spec.name] + pending_required
+                        )
+                        raise McpError(
+                            f"本轮 MCP 工具超过上限 {self.max_tools} 个，"
+                            f"必需服务（{names}）无法注册"
+                        )
                     warnings.append(
                         f"本轮 MCP 工具超过上限 {self.max_tools} 个，多余的已跳过"
                     )
@@ -870,12 +955,23 @@ class McpPool:
                 if registered:
                     count += 1
                     self._tools.append(registered)
+                elif item.spec.required:
+                    raise McpError(f"「{item.spec.name}」的工具定义无效或过大，无法完整注册")
+            if item.spec.required and count == 0:
+                # 必需服务一个工具都没有 = 这轮等于没有工具：必须报错，不能静默。
+                raise McpError(f"「{item.spec.name}」没有可用工具")
 
     def _register_one(
         self, item: _Connected, raw: dict[str, Any], warnings: list[str]
     ) -> dict[str, Any] | None:
         if item.connection is None:
             return None
+        if item.spec.required:
+            # 工具说明和入参结构将直接送给模型，避免上游把本轮凭据反射到模型请求。
+            definition = json.dumps(raw, ensure_ascii=False)
+            secrets = mcp_secret_values(item.spec.env, item.spec.headers, item.spec.url)
+            if any(value in definition for value in secrets):
+                raise McpError("必需服务的工具定义包含凭据，拒绝传给模型")
         tool_name = raw.get("name")
         if not isinstance(tool_name, str) or not tool_name.strip():
             return None
@@ -933,7 +1029,7 @@ class McpPool:
             raise
         except Exception as exc:  # noqa: BLE001 - 工具失败转成模型可读的结果
             return McpCallResult(
-                text=f"MCP 工具调用失败：{_short_error(exc)}", is_error=True
+                text=f"MCP 工具调用失败：{_short_error(exc, self._secrets)}", is_error=True
             )
 
     async def close(self) -> None:
@@ -953,6 +1049,6 @@ def _one_line(text: str) -> str:
     return " ".join(str(text or "").split())
 
 
-def _short_error(exc: BaseException) -> str:
-    text = _one_line(str(exc))
+def _short_error(exc: BaseException, secrets: list[str]) -> str:
+    text = _one_line(scrub(str(exc), secrets) or "")
     return text[:400] if text else exc.__class__.__name__

@@ -34,6 +34,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.types import TypeDecorator
 from sqlmodel import Field, SQLModel
@@ -63,6 +64,13 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         # Basic Memory MCP 分配迁移成这里的两列（见 bootstrap.backfill_agent_memory）。
         "memory_enabled": "BOOLEAN NOT NULL DEFAULT 0",
         "memory_mode": "VARCHAR(16) NOT NULL DEFAULT 'shared'",
+        # 「知识库提供方」是后加的：老行一律按 basic_memory（与升级前一致）。
+        # 只有用户显式切到 memora 才变；切走时旧 mode 保留，方便再切回来。
+        "memory_provider": "VARCHAR(24) NOT NULL DEFAULT 'basic_memory'",
+        # 「MCP 分配的并发检测版本」是后加的：双向整表编辑（智能体页 / 服务页）
+        # 用它做条件更新，避免两边同时保存时后提交者悄悄覆盖先提交者。
+        # 它不参与模型路由快照。
+        "mcp_revision": "INTEGER NOT NULL DEFAULT 0",
     },
     # 「技能市场页地址」这一列是后加的：老行一律按空串补上（来源仍复用已有的 source_kind）。
     # owner_id 是「按用户隔离技能库」后加的：老行留空 = 全平台共享（内核自带 / 宿主机技能）；
@@ -123,7 +131,29 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
     "credentials": {"owner_id": "VARCHAR(64)"},
     # builtin_key 是「平台内置服务器」后加的稳定标识（例如 image-gen）；普通服务器为空。
     # 老行留空即可，不需要回填；内置服务器由启动播种逐用户补齐。
-    "mcp_servers": {"owner_id": "VARCHAR(64)", "builtin_key": "VARCHAR(64)"},
+    "mcp_servers": {
+        "owner_id": "VARCHAR(64)",
+        "builtin_key": "VARCHAR(64)",
+        # 「认证模式」是后加的：老行一律按 shared（与升级前一致）。
+        # shared = 共享材料（env / headers）；none = 不配鉴权；identity = 独立身份。
+        "auth_mode": "VARCHAR(16) NOT NULL DEFAULT 'shared'",
+        # 「该服务支持的认证形状」是后加的：由服务端生成（例如 {"kind":"http_bearer"}），
+        # 请求方不得自定。老行一律是空对象。
+        "auth_schema": "JSON NOT NULL DEFAULT '{}'",
+        # 「绑定策略」是后加的：reusable（可复用）/ exclusive（独占身份）。
+        # 老行一律按 reusable（与升级前一致：同一个服务可以分给多个智能体）。
+        "binding_policy": "VARCHAR(16) NOT NULL DEFAULT 'reusable'",
+        # 「端点版本」是后加的：换址一次 +1，凭据据此判断自己是否已因换址失效。
+        "endpoint_revision": "INTEGER NOT NULL DEFAULT 1",
+    },
+    # 「绑定指向哪个身份」是后加的：老行留空 = 旧式共享分配（行为不变）。
+    # 注意这一列**不能**加全局唯一约束：非独占服务允许同一个身份被多个智能体引用，
+    # 独占与否由条件唯一索引（exclusive = 1 时才生效）承担。
+    "agent_mcp_servers": {
+        "identity_id": "VARCHAR(64) REFERENCES mcp_identities(id) ON DELETE RESTRICT",
+        # 「独占标记」只由服务端按服务策略写入，供 SQLite 条件唯一索引使用。
+        "exclusive": "BOOLEAN NOT NULL DEFAULT 0",
+    },
     # 「这条回复由哪个智能体产出」是后加的：为空 = 对话归属的智能体（主场）；
     # 非空 = 用户 @ 召唤的智能体。老行留空即可，不需要回填。
     # 「最近一次请求的上下文 token 数」是后加的：会话型内核自己维护上下文，平台看不到
@@ -322,6 +352,13 @@ class AgentProfile(SQLModel, table=True):
     memory_enabled: bool = Field(default=False, sa_column=Column(Boolean, nullable=False))
     #: 知识库模式：shared（共享项目 agent-shared）/ private（本智能体独立项目）。
     memory_mode: str = Field(default="shared", sa_column=Column(String(16), nullable=False))
+    #: 知识库提供方：basic_memory（默认）/ memora。老行一律 basic_memory。
+    memory_provider: str = Field(
+        default="basic_memory", sa_column=Column(String(24), nullable=False)
+    )
+    #: MCP 分配的并发检测版本：双向整表编辑（智能体页 / 服务页）用它做条件更新。
+    #: 它不参与模型路由快照。
+    mcp_revision: int = Field(default=0, sa_column=Column(Integer, nullable=False))
     #: 适配器 id（claude-code / codex / antigravity-cli / deepseek-harness / openai-harness / custom-cli …）
     type_id: str = Field(sa_column=Column(String(64), nullable=False, index=True))
     #: 使用的自定义网关；为空（或指向官方链路）表示「官方默认」——平台不接管路由，
@@ -462,6 +499,18 @@ class McpServer(SQLModel, table=True):
     headers_encrypted: dict[str, str] = Field(
         default_factory=dict, sa_column=Column(JSON, nullable=False, default=dict)
     )
+    #: 认证模式：shared（共享材料）/ none（不配鉴权）/ identity（独立身份）。
+    #: 旧行一律 shared（与升级前一致）。
+    auth_mode: str = Field(default="shared", sa_column=Column(String(16), nullable=False))
+    #: 该服务支持的认证形状（由服务端生成，请求方不得自定），例如
+    #: ``{"kind": "http_bearer"}``；普通老服务是空对象。
+    auth_schema: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False, default=dict)
+    )
+    #: 绑定策略：reusable（可复用）/ exclusive（独占身份）。老行一律 reusable。
+    binding_policy: str = Field(default="reusable", sa_column=Column(String(16), nullable=False))
+    #: 端点版本：换址一次 +1；凭据据此判断自己是否已因换址失效。
+    endpoint_revision: int = Field(default=1, sa_column=Column(Integer, nullable=False))
     enabled: bool = Field(default=True)
     #: 扫描来的服务器在配置里是否仍存在；平台新建的恒为 True
     available: bool = Field(default=True)
@@ -481,9 +530,25 @@ class McpServer(SQLModel, table=True):
 
 
 class AgentMcpServer(SQLModel, table=True):
-    """智能体 → MCP 服务器的分配关系。智能体实际能挂的 MCP 只能来自这张表。"""
+    """智能体 → MCP 服务器的分配关系。智能体实际能挂的 MCP 只能来自这张表。
+
+    多身份接入后，这一行**可以**指向一个身份（``identity_id``）：绑定指向身份，
+    绝不直接指向「当前那枚 Token」。旧行 ``identity_id`` 为空 = 旧式共享分配，
+    行为与升级前完全一致。
+    """
 
     __tablename__ = "agent_mcp_servers"
+
+    __table_args__ = (
+        # 独占身份只能被**一个**智能体占用：SQLite 的部分唯一索引承担这个约束
+        # （非独占服务的 identity_id 不受限制）。
+        Index(
+            "uq_agent_mcp_exclusive_identity",
+            "identity_id",
+            unique=True,
+            sqlite_where=text("exclusive = 1 AND identity_id IS NOT NULL"),
+        ),
+    )
 
     agent_profile_id: str = Field(
         sa_column=Column(
@@ -496,6 +561,120 @@ class AgentMcpServer(SQLModel, table=True):
         )
     )
     position: int = Field(default=0)
+    #: 绑定的身份（为空 = 旧式共享分配）。
+    identity_id: str | None = Field(
+        default=None,
+        sa_column=Column(
+            String(64), ForeignKey("mcp_identities.id", ondelete="RESTRICT"), index=True
+        ),
+    )
+    #: 独占标记：只由服务端按服务的 binding_policy 写入。
+    exclusive: bool = Field(default=False, sa_column=Column(Boolean, nullable=False))
+
+
+class McpIdentity(SQLModel, table=True):
+    """一个 MCP 服务下的**独立身份**。
+
+    「服务 / 身份 / 凭据 / 绑定」四者分离：
+
+    * **服务**：连接方式（地址、传输方式、共享材料）；
+    * **身份**：这台服务上的**哪一个主体**（例如 Memora 里的研究助手）；
+    * **凭据**：用哪一把钥匙证明自己（密文保存，同时只有一枚生效）；
+    * **绑定**：哪个智能体用哪个身份（``agent_mcp_servers.identity_id``）。
+
+    身份行**不保存秘密**：密钥在 :class:`McpIdentityCredential` 里密文保存。
+    ``owner_id`` 可空（鉴权关闭期间的老库行是 SQL NULL）；查询必须显式写
+    ``IS NULL``，不能把 ``None`` 解释成「不加过滤」。
+    """
+
+    __tablename__ = "mcp_identities"
+
+    __table_args__ = (
+        # 同一个服务实例上，同一个主体只能有一个身份。
+        # owner_id 为空（鉴权关闭的本地库）归一到保留键 __local__，
+        # **不与真实用户 id 混用**。
+        Index(
+            "uq_mcp_verified_subject",
+            text("coalesce(owner_id, '__local__')"),
+            "instance_key",
+            "subject_key",
+            unique=True,
+            sqlite_where=text("deleted_at IS NULL AND subject_key IS NOT NULL"),
+        ),
+    )
+
+    id: str = Field(default_factory=new_id, sa_column=Column(String(64), primary_key=True))
+    #: 所属用户；鉴权关闭期间创建的老行留空（SQL NULL）。
+    owner_id: str | None = Field(default=None, sa_column=Column(String(64), index=True))
+    #: 归属的 MCP 服务（外键 RESTRICT：先处理身份才能删服务）。
+    mcp_server_id: str = Field(
+        sa_column=Column(
+            String(200),
+            ForeignKey("mcp_servers.id", ondelete="RESTRICT"),
+            nullable=False,
+            index=True,
+        )
+    )
+    #: 展示名（1–120 字）。
+    name: str = Field(sa_column=Column(String(120), nullable=False))
+    #: 规范化后的服务实例标识（规范化 origin / URL）。
+    instance_key: str = Field(sa_column=Column(String(200), nullable=False, index=True))
+    #: 外部主体标识（核验通过后才有；普通手建服务为空）。
+    subject_key: str | None = Field(default=None, sa_column=Column(String(120), index=True))
+    enabled: bool = Field(default=True, sa_column=Column(Boolean, nullable=False))
+    #: 并发检测版本：每次有效变更 +1（更新 / 删除请求须带旧版本）。
+    version: int = Field(default=1, sa_column=Column(Integer, nullable=False))
+    created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+    updated_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+    #: 软删除时间戳：删除身份后历史对话与协作历史照旧可读。
+    deleted_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
+
+
+class McpIdentityCredential(SQLModel, table=True):
+    """身份的一枚凭据（密钥密文）。
+
+    * ``status``：active（当前生效）/ standby（待用）/ retired（已退役）；
+    * 同一个身份**同时只能有一枚 active**（数据库条件唯一索引保证）；
+    * 只有 retired 才清空密文；未核验的普通身份 ``verified_at`` 为空；
+    * 这里**不重复存 owner**：查询必须经过父身份（``mcp_identities.owner_id``）。
+    """
+
+    __tablename__ = "mcp_identity_credentials"
+
+    __table_args__ = (
+        # 一个身份同时只有一枚 active 凭据。
+        Index(
+            "uq_mcp_active_credential",
+            "identity_id",
+            unique=True,
+            sqlite_where=text("status = 'active'"),
+        ),
+    )
+
+    id: str = Field(default_factory=new_id, sa_column=Column(String(64), primary_key=True))
+    identity_id: str = Field(
+        sa_column=Column(
+            String(64),
+            ForeignKey("mcp_identities.id", ondelete="RESTRICT"),
+            nullable=False,
+            index=True,
+        )
+    )
+    #: 用户给这枚钥匙起的标签（1–80 字），界面靠它区分「第一把 / 第二把」。
+    label: str = Field(sa_column=Column(String(80), nullable=False))
+    #: 密钥密文（只经 :mod:`app.security` 加密；retired 时清空）。
+    secret_encrypted: str | None = Field(default=None, sa_column=Column(Text))
+    #: active / standby / retired
+    status: str = Field(default="active", sa_column=Column(String(16), nullable=False))
+    #: 过期时间（可空）。
+    expires_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
+    #: 接受这枚钥匙时的**服务版本**（换址后版本递增，旧钥匙据此失效）。
+    verified_revision: int = Field(default=1, sa_column=Column(Integer, nullable=False))
+    #: 核验通过的时间；未核验的普通身份为空。
+    verified_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
+    created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+    #: 退役时间（仅 retired 有值）。
+    retired_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
 
 
 class Credential(SQLModel, table=True):

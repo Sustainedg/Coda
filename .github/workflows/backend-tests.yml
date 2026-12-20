@@ -1,7 +1,7 @@
 name: backend-tests
 
 # 后端测试主干（AGENTS.md 铁律 8 的强制执行层）：
-#   PR / push 到 main 且改动涉及 backend/** 或测试自身时，在干净 runner 上跑
+#   PR / push 到 main 且改动涉及前后端、规范或守卫脚本时，在干净 runner 上跑
 #   全量 pytest（1324+ 用例，含架构守卫、隔离守卫与真实子进程集成测试）。
 #
 #   之前测试只能靠开发者本地自觉跑 `bash scripts/test.sh`，这里补上强制力：
@@ -20,10 +20,20 @@ on:
     branches: [main]
     paths:
       - 'backend/**'
+      - 'frontend/**'
+      - 'AGENTS.md'
+      - 'docs/架构/**'
+      - 'scripts/test.sh'
+      - 'scripts/gen_*.py'
       - '.github/workflows/backend-tests.yml'
   pull_request:
     paths:
       - 'backend/**'
+      - 'frontend/**'
+      - 'AGENTS.md'
+      - 'docs/架构/**'
+      - 'scripts/test.sh'
+      - 'scripts/gen_*.py'
       - '.github/workflows/backend-tests.yml'
   workflow_dispatch:
 
@@ -61,29 +71,20 @@ jobs:
         working-directory: backend
         run: pip install -r requirements-dev.txt
 
-      - name: 跑全量 pytest
-        working-directory: backend
-        run: python -m pytest tests -q
+      # 应用导入时就决定是否挂载静态路由，必须在收集测试前完成构建。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
 
-      - name: 检出 PR 是否牵动前端
-        id: frontend
-        if: github.event_name == 'pull_request'
-        # scripts/test.sh 的口径：前端 tsc 只在真的改了前端时才跑（paths 过滤
-        # 已把纯前端 PR 挡在外面；后端 PR 偶尔会牵动前端类型——事件协议等——
-        # 此时补跑 tsc，别让后端合并把前端类型错误放进来）。
-        run: |
-          if gh pr diff "$PR" --name-only | grep -q '^frontend/'; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
-        env:
-          PR: ${{ github.event.pull_request.number }}
-          GH_TOKEN: ${{ github.token }}
-
-      - name: 前端类型检查（PR 牵动前端时）
-        if: steps.frontend.outputs.changed == 'true'
+      - name: 前端类型检查与生产构建
         working-directory: frontend
         run: |
           npm ci --no-audit --no-fund
           npm run typecheck
+          npm run build
+
+      - name: 跑全量 pytest（含网页入口与协议文档守卫）
+        working-directory: backend
+        run: python -m pytest tests -q

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -24,6 +25,14 @@ RETRY_DELAYS = (0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0)
 def retry_delay(attempt: int) -> float:
     index = min(max(attempt, 0), len(RETRY_DELAYS) - 1)
     return RETRY_DELAYS[index]
+
+
+async def close_socket(socket: Any) -> None:
+    """断线后尽力释放传输层，避免清理异常打断后续回收或泄露连接内容。"""
+    try:
+        await socket.close()
+    except Exception as exc:
+        logging.getLogger(__name__).debug("IM 连接关闭失败（%s）", type(exc).__name__)
 
 
 class AdapterError(Exception):

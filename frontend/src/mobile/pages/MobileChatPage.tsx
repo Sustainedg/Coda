@@ -37,6 +37,7 @@ import type {
   Message,
   TaskCard,
 } from '../../lib/types'
+import { useConversationQueue } from '../../lib/useConversationQueue'
 import { sameMessageList, sameTaskCard, useAutoRefresh } from '../../lib/useAutoRefresh'
 import { summarizeUsage } from '../../lib/usage'
 import { AgentIcon, FolderIcon, ModelIcon, PencilIcon, PlugIcon, PlusIcon, ShareIcon, SpeakerIcon } from '../../components/Icons'
@@ -67,13 +68,6 @@ interface LiveTurn extends AgentStreamState {
   summonAvatarPreset?: string | null
   summonAvatarFile?: string | null
   summonAgentId?: string | null
-}
-
-/** 待发送消息：AI 回复期间先攒着，本轮结束后按顺序自动发出。 */
-interface QueuedMessage {
-  content: string
-  attachments: AttachmentRef[]
-  conversationId: string
 }
 
 /**
@@ -126,7 +120,6 @@ export function MobileChatPage() {
   const [resolving, setResolving] = useState(true)
 
   /** AI 回复期间按下的消息：本轮结束后自动发出（只针对当前这条对话） */
-  const [queue, setQueue] = useState<QueuedMessage[]>([])
   /** 导出弹层开没开：顶栏按钮只负责打开它，格式 / 范围在弹层里选 */
   const [exportOpen, setExportOpen] = useState(false)
   /** 正在生成导出文件（长图要几百毫秒，期间按钮置灰避免连点出两份） */
@@ -609,6 +602,11 @@ export function MobileChatPage() {
 
   /** 这条对话是否正在出一轮回复（本端读流 / 另一台设备在跑 / 服务端还有 active_run）。 */
   const runActive = busy || remoteRunning || Boolean(activeRun)
+  const { activeQueue, enqueue, cancelQueue } = useConversationQueue(
+    active?.id,
+    runActive,
+    (content, pending) => send(content, false, pending),
+  )
 
   // 输入框上方的上下文用量（与桌面端共用组件与取数口径；预览 /m 入口自带一份 mobile.css）。
   const contextMeter = useContextMeter(
@@ -661,7 +659,7 @@ export function MobileChatPage() {
         setError('正在回复时不能 @ 召唤：等这一轮结束再发')
         return
       }
-      setQueue((prev) => [...prev, { content: draft, attachments, conversationId: active.id }])
+      enqueue(draft, attachments)
       setDraft('')
       setAttachments([])
       return
@@ -719,20 +717,6 @@ export function MobileChatPage() {
     setMentionQuery(null)
   }
 
-  // 待发送队列：本轮回复结束后按顺序自动发出。
-  // 只挑属于当前对话的条目：队列里可能还留着别的对话切走前排下的消息，
-  // 不能因为「队首属于别人」就把当前对话的消息也一直堵着。
-  useEffect(() => {
-    if (queue.length === 0 || !active || runActive) return
-    const next = queue.find((item) => item.conversationId === active.id)
-    if (!next) return
-    setQueue((prev) => prev.filter((item) => item !== next))
-    // 发送失败时由 `send` 把正文与附件还回输入区（只还「一个事件都没收到」的那种）；
-    // 这里不再兜一次，免得消息其实已经落库、却把内容重复挂回输入框。
-    void send(next.content, false, next.attachments)
-    // send / runActive 每次渲染都是新的，这里只盯队列与运行状态
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queue, runActive, active?.id])
 
   /** 输入区共享组件把读好的 base64 交回来，这里只负责调接口。 */
   const uploadAttachment = async (name: string, contentBase64: string): Promise<AttachmentRef> => {
@@ -1100,14 +1084,6 @@ export function MobileChatPage() {
   // 不再做「短对话贴输入区」的 margin-top:auto —— 用户要求默认从顶部开始）。
   const hasThreadContent = chatMessages.length > 0 || liveMessage !== null
 
-  /**
-   * 当前对话的待发送队列：队列按消息各自归属的对话保留（切走再切回来不丢），
-   * 界面只显示 / 取消属于当前对话的那几条，别的对话的条目交给各自的归属守卫发送。
-   */
-  const activeQueue = useMemo(
-    () => queue.filter((item) => item.conversationId === active?.id),
-    [queue, active?.id],
-  )
 
   const usage = useMemo(() => {
     const assistants = messages.filter((m) => m.role === 'assistant')
@@ -1439,7 +1415,7 @@ export function MobileChatPage() {
                     type="button"
                     className="m-queued-cancel"
                     onClick={() =>
-                      setQueue((prev) => prev.filter((item) => item.conversationId !== active?.id))
+                      cancelQueue()
                     }
                     aria-label="取消全部待发送消息"
                     title="取消全部待发送消息"

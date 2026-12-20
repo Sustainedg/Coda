@@ -62,7 +62,7 @@ model_catalog.py                                                   models.dev �
 
 | 规则 | 理由 |
 | --- | --- |
-| 适配器**不得** import `api/runtime/db/models/settings`；只能依赖 `agents/` 内的叶子（base/events/skills/mcp/metering/builtin/util）、明确声明为叶子的 `app.egress` / `app.credentials`、标准库与 `httpx`；**其余 `app.*` 一律禁止** | 适配器是叶子。一旦它能读数据库或读全局配置，就无法独立测试，也无法保证"新增智能体不动框架"。`egress` / `credentials` 是平台级的两个叶子工具（网络出口过滤 / 密钥擦除），内部只依赖更底层的 `settings` / `security`，不反向依赖上层；把这两个例外显式写进白名单，比留一个漏风的黑名单可审查 |
+| 适配器**不得** import `api/runtime/db/models/settings`；只能依赖 `agents/` 内的叶子（base/events/skills/mcp/metering、注册器和同层实现辅助模块）、明确声明为叶子的 `app.egress` / `app.credentials`、标准库、`httpx`、`yaml` 与登录助手的 `segno`；**其余 `app.*` 一律禁止** | 适配器是叶子。一旦它能读数据库或读全局配置，就无法独立测试，也无法保证"新增智能体不动框架"。`egress` / `credentials` 是平台级的两个叶子工具（网络出口过滤 / 密钥擦除），内部只依赖更底层的 `settings` / `security`，不反向依赖上层；把这两个例外显式写进白名单，比留一个漏风的黑名单可审查 |
 | IM 平台适配器**不得** import 上层；`cryptography` 只允许经 `im/crypto.py` | 与智能体适配器同理；把平台协议细节（企业微信 AES）收进一个叶子工具模块，依赖清单才精确可控 |
 | 适配器**不得**自己持久化 | 持久化是 `service.consume_run` 的职责；适配器只产出事件。这样才能保证"换个存储不影响任何适配器" |
 | `api/` 保持薄 | 参数校验用 `schemas.py`，业务决策在 `runtime/`。这样同一套逻辑既能被 REST 复用，也能被未来的 WebSocket/CLI 复用 |
@@ -251,7 +251,9 @@ Codex `-c` 覆盖），为空 = 不干预。
   写入或启动运行前拒绝。**对话内容（消息 / 附件 / 轨迹 / 上下文用量）只对本人可见，管理员
   也不豁免**（`require_owned_strict`）；其余资产管理员可看全部。鉴权开关默认开启，单用户
   部署可显式关闭。
-- **Conversation 快照 `agent_profile_id`**：历史对话必须可复现，即使智能体之后改了内核 / 网关 / 模型。
+- **历史路由**：`agent_profile_id` 为引用，改内核、网关、模型前用 `freeze_before_edit` 冻结旧对话的 `route_snapshot`，授权实时读取。
+- **事务**：跨表操作由外层统一提交，内部用 flush。失败测试需重新读库验证完整状态，不能只断言 HTTP 状态码。
+- **并发**：对话在首次异步准备前预占，准备与执行分别负责释放。竞争测试用事件控制时序，覆盖失败、取消和重试。
 - 外键 `ON DELETE RESTRICT`：仍被**未删除**的智能体引用的网关删除返回 409（避免历史断裂）；
   智能体与自定义网关本身用 `deleted_at` 软删除 —— 被历史引用时只打标记，从可选列表消失但不打断历史。
 - `parts` / `usage` / `parameters` / `options` 用 JSON 列：智能体之间形态差异极大，不为其建表。
@@ -478,7 +480,7 @@ class AcmeHarness(OpenAIHarnessBase):
   （共享段逐字一致，守卫见 `tests/test_mobile_web.py::test_composer_styles_are_identical_on_both_ends`；
   两端的尺寸微调写在共享段之后）。**回复期间继续输入**用 `queueWhenBusy`：两端对话页都开着它，
   框里有内容时右侧按钮是「排队发送」（点一下交给页面入队），空着时才是「停止」；队列与
-  「本轮结束自动发出」的逻辑属于页面（`ChatPage` / `MobileChatPage`），组件只提供开关。
+  「本轮结束自动发出」由两端共用的 `lib/useConversationQueue.ts` 管理，组件只提供开关。
 - **移动端锁定缩放**：它是「固定外壳」的应用形态，入口视口写 `maximum-scale=1.0, user-scalable=no`，
   并在 `mobile.css` 用 `touch-action: pan-x pan-y` 兜底（iOS Safari 忽略 `user-scalable=no`）；
   因此移动端输入框字号必须 ≥ 16px（iOS 聚焦小于 16px 的输入框会强制放大页面）。桌面端不禁用缩放。

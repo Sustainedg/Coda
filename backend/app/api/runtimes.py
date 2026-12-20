@@ -29,6 +29,7 @@ from ..models import (
 )
 from ..runtime import availability as availability_service
 from ..runtime import custom_kernels, kernel_network, provisioning
+from ..runtime.accounts import use_account
 from ..schemas import (
     CustomKernelCreate,
     KernelNetworkSettings,
@@ -379,12 +380,12 @@ async def activate_runtime_account(type_id: str, account_id: str) -> dict:
     if not definition.supports_accounts():
         raise HTTPException(status_code=409, detail=f"{definition.name} 不支持多账号切换")
     try:
-        await asyncio.to_thread(definition.activate_account, account_id)
+        async with use_account(definition, account_id, manual=True):
+            return await _auth_payload(type_id, include_accounts=True)
     except KeyError:
         raise HTTPException(status_code=404, detail="账号不存在或槽位已损坏") from None
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    return await _auth_payload(type_id, include_accounts=True)
 
 
 @router.delete("/{type_id}/accounts/{account_id}", dependencies=[Depends(require_admin)])

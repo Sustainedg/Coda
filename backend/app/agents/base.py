@@ -357,6 +357,9 @@ class AgentContext:
     #: 可选的轨迹采集器（``None`` = 本轮没开调试，适配器零开销、零写库）。
     #: 协议见 :class:`TraceSink`，实现见 ``runtime.trace.TraceRecorder``。
     trace: TraceSink | None = None
+    #: 使用共享登录态的官方链路由执行层统一保护，空槽位表示沿用当前账号。
+    use_kernel_login: bool = False
+    account_id: str | None = None
 
     def option(self, key: str, default: Any = None) -> Any:
         value = self.options.get(key, default)

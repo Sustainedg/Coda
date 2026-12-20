@@ -59,6 +59,7 @@ import type {
   Message,
   TaskCard,
 } from '../lib/types'
+import { useConversationQueue } from '../lib/useConversationQueue'
 import { sameMessageList, sameTaskCard, useAutoRefresh } from '../lib/useAutoRefresh'
 import { summarizeUsage } from '../lib/usage'
 
@@ -78,13 +79,6 @@ interface LiveTurn extends AgentStreamState {
   agentProfileId?: string | null
   /** 这一轮是 @ 召唤的：气泡上方亮「某某正在回答」 */
   summoned?: boolean
-}
-
-/** 待发送消息：AI 回复期间先攒着，本轮结束后按顺序自动发出。 */
-interface QueuedMessage {
-  content: string
-  attachments: AttachmentRef[]
-  conversationId: string
 }
 
 /**
@@ -130,7 +124,6 @@ export function ChatPage() {
    */
   const { text: draft, setText: setDraft, attachments, setAttachments } = useComposerDraft(conversationId)
   /** AI 回复期间按下的消息：本轮结束后自动发出（只针对当前这条对话） */
-  const [queue, setQueue] = useState<QueuedMessage[]>([])
   const [error, setError] = useState<string | null>(null)
   /** 后台同步（轮询）产生的提示：下一次同步成功就撤掉，不长期占着界面 */
   const [syncError, setSyncError] = useState<string | null>(null)
@@ -611,6 +604,11 @@ export function ChatPage() {
 
   /** 这条对话是否正在出一轮回复（本端读流 / 另一台设备在跑 / 服务端还有 active_run）。 */
   const runActive = busy || remoteRunning || Boolean(activeRun)
+  const { activeQueue, enqueue, cancelQueue } = useConversationQueue(
+    active?.id,
+    runActive,
+    send,
+  )
 
   // 输入框上方的上下文用量：消息增减 / 本轮结束就重新取；运行中轻量轮询（压缩状态、已用量）。
   // 取数口径只在后端（见 lib/contextUsage），这里只负责把变化时机告诉它。
@@ -646,7 +644,7 @@ export function ChatPage() {
         setError('正在回复时不能 @ 召唤：等这一轮结束再发')
         return
       }
-      setQueue((prev) => [...prev, { content: draft, attachments, conversationId: active.id }])
+      enqueue(draft, attachments)
       setDraft('')
       setAttachments([])
       return
@@ -705,20 +703,6 @@ export function ChatPage() {
     setMentionQuery(null)
   }
 
-  // 待发送队列：本轮回复结束后按顺序自动发出。
-  // 只挑属于当前对话的条目：队列里可能还留着别的对话切走前排下的消息，
-  // 不能因为「队首属于别人」就把当前对话的消息也一直堵着。
-  useEffect(() => {
-    if (queue.length === 0 || !active || runActive) return
-    const next = queue.find((item) => item.conversationId === active.id)
-    if (!next) return
-    setQueue((prev) => prev.filter((item) => item !== next))
-    // 发送失败时由 `send` 把正文与附件还回输入区（只还「一个事件都没收到」的那种）；
-    // 这里不再兜一次，免得消息其实已经落库、却把内容重复挂回输入框。
-    void send(next.content, next.attachments)
-    // send / runActive 每次渲染都是新的，这里只盯队列与运行状态
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queue, runActive, active?.id])
 
   const stop = async () => {
     if (!active) return
@@ -1085,14 +1069,6 @@ export function ChatPage() {
     }
   }, [active, scopeAgents])
 
-  /**
-   * 当前对话的待发送队列：队列按消息各自归属的对话保留（切走再切回来不丢），
-   * 界面只显示 / 取消属于当前对话的那几条，别的对话的条目交给各自的归属守卫发送。
-   */
-  const activeQueue = useMemo(
-    () => queue.filter((item) => item.conversationId === active?.id),
-    [queue, active?.id],
-  )
 
   // 历史消息的线程项同样用 useMemo 固定：对象引用稳定，memo 后的 MessageView
   // 在流式输出时才不会把整条历史全部重画一遍（live 两项每次渲染重建，代价可忽略）。
@@ -1396,7 +1372,7 @@ export function ChatPage() {
                             type="button"
                             className="chat-queued-cancel"
                             onClick={() =>
-                              setQueue((prev) => prev.filter((item) => item.conversationId !== active?.id))
+                              cancelQueue()
                             }
                             aria-label="取消全部待发送消息"
                             title="取消全部待发送消息"

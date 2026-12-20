@@ -499,8 +499,10 @@ class ConnectionManager:
             while True:
                 try:
                     await live.handle.typing(chat)
-                except Exception:  # noqa: BLE001 - 「正在输入」失败无所谓
-                    pass
+                except Exception as exc:
+                    # 提示失败不影响回复，停止本轮心跳，避免反复请求和刷日志。
+                    logger.debug("IM 输入提示已停用（%s）", type(exc).__name__)
+                    return
                 await asyncio.sleep(TYPING_INTERVAL)
 
         live.typing_task = asyncio.create_task(beat())

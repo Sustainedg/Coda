@@ -96,6 +96,7 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         "device_id": "VARCHAR(64)",
         # 「远端那条对话的 id」是后加的：老行留空 = 没在远端跑过。
         "device_session_id": "VARCHAR(64)",
+        "route_snapshot": "JSON",
         # 「这条对话在**远端**用哪个智能体」：远端智能体的 id 属于**对面**的库，
         # 本地不存在，所以单独存一列（老行为留空 = 按内核类型让对端自己挑）。
         "device_agent_profile_id": "VARCHAR(64)",
@@ -545,7 +546,9 @@ class Conversation(SQLModel, table=True):
 
     id: str = Field(default_factory=new_id, primary_key=True)
     title: str = Field(default="新对话", sa_column=Column(String(200), nullable=False))
-    #: 创建时对智能体做的快照；历史对话必须可复现
+    #: 未改过路由时读智能体原值，首次修改前冻结。空值必须写 SQL NULL。
+    route_snapshot: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON(none_as_null=True)))
+    #: 归属智能体的稳定引用
     agent_profile_id: str = Field(
         sa_column=Column(
             String(64), ForeignKey("agent_profiles.id", ondelete="RESTRICT"), nullable=False, index=True

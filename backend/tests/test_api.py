@@ -160,10 +160,9 @@ async def test_agent_account_slot_only_on_official_route(client: httpx.AsyncClie
     assert "不支持指定内核账号" in bad.json()["detail"]
 
 
-async def test_activate_selected_account_best_effort():
-    """运行时切换账号：官方链路才切；槽位失效只告警，不阻断运行。"""
-    from app.models import AgentProfile
-    from app.runtime.service import activate_selected_account
+async def test_shared_account_conflicts_fail_before_launch():
+    """同账号共享占用，其他账号和人工切换被拒绝，失效槽位不能回退。"""
+    from app.runtime.accounts import AccountError, use_account
 
     class FakeKernel:
         id = "codebuddy-cli"
@@ -180,23 +179,21 @@ async def test_activate_selected_account_best_effort():
             if self.error is not None:
                 raise self.error
 
-    def profile(account_id: str | None) -> AgentProfile:
-        return AgentProfile(
-            name="x", system_prompt="", type_id="codebuddy-cli", account_id=account_id
-        )
-
     kernel = FakeKernel()
-    assert await activate_selected_account(profile("slot-a"), None, kernel) == []
-    assert kernel.calls == ["slot-a"]
-
-    # 自定义网关不碰内核登录态
-    gateway = type("G", (), {"kind": "custom"})()
-    assert await activate_selected_account(profile("slot-b"), gateway, kernel) == []
-    assert kernel.calls == ["slot-a"]
-
+    async with use_account(kernel, "slot-a"):
+        async with use_account(kernel, "slot-a"):
+            assert kernel.calls == ["slot-a"]
+        for manual in (False, True):
+            with pytest.raises(AccountError, match="正在"):
+                async with use_account(kernel, "slot-b", manual=manual):
+                    pytest.fail("运行中不应允许切换账号")
     kernel.error = KeyError("slot")
-    warnings = await activate_selected_account(profile("gone"), None, kernel)
-    assert warnings and "已不存在" in warnings[0]
+    with pytest.raises(AccountError, match="已不存在"):
+        async with use_account(kernel, "gone"):
+            pytest.fail("失效账号不应继续运行")
+    kernel.error = None
+    async with use_account(kernel, "slot-b"):
+        assert kernel.calls == ["slot-a", "gone", "slot-b"]
 
 
 async def test_gateway_delete_blocked_while_an_agent_uses_it(client: httpx.AsyncClient):
@@ -933,7 +930,10 @@ async def test_removed_kernel_gives_a_readable_error(client: httpx.AsyncClient):
     assert response.status_code == 409
     assert "未知的智能体类型" in response.json()["detail"]
 
-    regen = await client.post(f"/api/conversations/{conversation['id']}/regenerate")
+    path = f"/api/conversations/{conversation['id']}"
+    original = (await client.get(path)).json()["messages"]
+    regen = await client.post(path + "/regenerate")
+    assert (await client.get(path)).json()["messages"] == original
     assert regen.status_code == 409
     assert "未知的智能体类型" in regen.json()["detail"]
 

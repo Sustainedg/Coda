@@ -75,7 +75,7 @@ def _adapter_modules() -> list[Path]:
             AGENTS_DIR / "skills.py",
             AGENTS_DIR / "mcp.py",
             AGENTS_DIR / "metering.py",
-            *BUILTIN_DIR.glob("*.py"),
+            *BUILTIN_DIR.rglob("*.py"),
         ]
     )
 
@@ -91,6 +91,12 @@ def _forbidden_imports(path: Path) -> list[str]:
     violations: list[str] = []
 
     def check_absolute(module: str) -> None:
+        root = module.split(".")[0]
+        allowed = {"app", "httpx", "yaml"}
+        if path.stem.endswith("_login"):
+            allowed.add("segno")
+        if root not in sys.stdlib_module_names and root not in allowed:
+            violations.append(f"import {module}")
         if module.startswith("app."):
             head = module.split(".")[1]
             if head not in ALLOWED_APP_ROOTS:
@@ -124,7 +130,7 @@ def _forbidden_imports(path: Path) -> list[str]:
 def test_adapters_do_not_depend_on_upper_layers(path: Path):
     assert _forbidden_imports(path) == [], (
         f"{path.name} 反向依赖了非白名单模块：{_forbidden_imports(path)}。"
-        "适配器只能依赖 agents/*、app.egress / app.credentials、标准库与 httpx"
+        "适配器只能依赖 agents/*、app.egress / app.credentials、标准库、httpx、yaml 与登录助手用的 segno"
         "（AGENTS.md 铁律 2）。"
     )
 
@@ -139,6 +145,9 @@ def test_architecture_guard_rejects_non_whitelisted_app_imports(tmp_path, monkey
 
     sample.write_text("from ...collab import engine\n", encoding="utf-8")
     assert arch._forbidden_imports(sample) == ["from ...collab import ..."]
+
+    sample.write_text("from sqlalchemy import select\n", encoding="utf-8")
+    assert arch._forbidden_imports(sample) == ["import sqlalchemy"]
 
     sample.write_text("import app.settings\n", encoding="utf-8")
     assert arch._forbidden_imports(sample) == ["import app.settings"]
@@ -234,7 +243,7 @@ def test_event_protocol_matches_the_documented_contract():
 def test_framework_layers_do_not_hardcode_agent_ids():
     """框架层（api/runtime）不得为具体智能体开分支（AGENTS.md 铁律 1）。"""
     offenders: list[str] = []
-    for path in sorted(list((APP_DIR / "api").glob("*.py")) + list((APP_DIR / "runtime").glob("*.py"))):
+    for path in sorted(list((APP_DIR / "api").rglob("*.py")) + list((APP_DIR / "runtime").rglob("*.py"))):
         text = path.read_text(encoding="utf-8")
         for agent_id in BUILTIN_IDS:
             if f'"{agent_id}"' in text or f"'{agent_id}'" in text:
@@ -258,8 +267,8 @@ KERNEL_SKILL_MARKERS = (
 def test_framework_layers_do_not_hardcode_kernel_skills():
     """框架层不得知道「哪个内核把技能放在哪」（那是适配器的知识）。"""
     offenders: list[str] = []
-    framework_files = list((APP_DIR / "api").glob("*.py"))
-    framework_files += list((APP_DIR / "runtime").glob("*.py"))
+    framework_files = list((APP_DIR / "api").rglob("*.py"))
+    framework_files += list((APP_DIR / "runtime").rglob("*.py"))
     for path in sorted(framework_files):
         text = path.read_text(encoding="utf-8")
         for marker in KERNEL_SKILL_MARKERS:
@@ -282,8 +291,8 @@ KERNEL_MCP_MARKERS = (
 def test_framework_layers_do_not_hardcode_kernel_mcp():
     """框架层不得知道「哪个内核把 MCP 配置放在哪、长什么形状」（那是适配器的知识）。"""
     offenders: list[str] = []
-    framework_files = list((APP_DIR / "api").glob("*.py"))
-    framework_files += list((APP_DIR / "runtime").glob("*.py"))
+    framework_files = list((APP_DIR / "api").rglob("*.py"))
+    framework_files += list((APP_DIR / "runtime").rglob("*.py"))
     for path in sorted(framework_files):
         text = path.read_text(encoding="utf-8")
         for marker in KERNEL_MCP_MARKERS:

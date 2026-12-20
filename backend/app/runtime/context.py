@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer, load_only
 from sqlmodel import select
 from starlette.concurrency import run_in_threadpool
 
@@ -521,6 +522,28 @@ async def _running_ledger_tokens(
     return int(row.context_tokens)
 
 
+async def load_history(session: AsyncSession, conversation: Conversation) -> list[Message]:
+    """只为上下文读取消息。无会话时只回放正文，空正文仍需识别纯工具轮次。"""
+    query = (
+        select(Message)
+        .where(Message.conversation_id == conversation.id)
+        .order_by(Message.created_at)
+        .options(defer(Message.usage, raiseload=True))
+    )
+    if not conversation.session_id:
+        query = query.options(defer(Message.parts, raiseload=True))
+    rows = list((await session.execute(query)).scalars())
+    if not conversation.session_id and any(not row.content for row in rows):
+        # 在同一会话中批量补齐空正文行的 parts，压缩偏移量仍然包含纯工具轮次。
+        empty_rows = await session.scalars(
+            select(Message)
+            .where(Message.conversation_id == conversation.id, Message.content == "")
+            .options(load_only(Message.id, Message.parts))
+        )
+        empty_rows.all()
+    return rows
+
+
 async def conversation_usage(
     session: AsyncSession,
     conversation: Conversation,
@@ -542,13 +565,7 @@ async def conversation_usage(
         if ledger_tokens is not None:
             return ledger_tokens, True
 
-    rows = (
-        await session.execute(
-            select(Message)
-            .where(Message.conversation_id == conversation.id)
-            .order_by(Message.created_at)
-        )
-    ).scalars().all()
+    rows = await load_history(session, conversation)
     # 估算要逐字扫全量正文，长对话时是纯 CPU 活：丢到线程池，别堵住事件循环
     # （这个接口会被前端在运行中定时轮询，堵住会拖慢正在推送的 SSE）。
     return await run_in_threadpool(

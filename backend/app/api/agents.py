@@ -45,6 +45,7 @@ from ..runtime import mcp as mcp_service
 from ..runtime import memory_settings as memory_service
 from ..runtime import skills as skill_service
 from ..runtime.gateway import bind_gateway
+from ..runtime.profile_snapshot import freeze_before_edit
 from ..schemas import (
     AgentCredentialBrief,
     AgentMcpBrief,
@@ -435,16 +436,18 @@ async def create_agent(
     session.add(profile)
     if profile.is_default:
         await _clear_other_defaults(profile.id, session, target_owner)
-    await session.commit()
-    await session.refresh(profile)
-    _warn_memory_length(profile)
+    await session.flush()
     if payload.credentials:
         try:
             await credential_service.set_agent_credentials(
                 session, profile, payload.credentials, owner_id=owner_id_for(user)
             )
         except CredentialError as exc:
+            await session.rollback()
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    await session.commit()
+    await session.refresh(profile)
+    _warn_memory_length(profile)
     statuses = await availability_service.for_types([profile.type_id])
     return (await _to_read(profile, session, statuses.get(profile.type_id))).model_dump()
 
@@ -532,6 +535,7 @@ async def update_agent(
             data["options"] = get_definition(type_id).coerce_options(data["options"])
         except KeyError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
+    await freeze_before_edit(session, profile, data)
     for field, value in data.items():
         # 记忆两字段**刻意不进**可置 None 白名单：`None`（老客户端没带 / 显式 null）按
         # 「不改」处理，`""`（用户清空）经 value is not None 自然放行——语义见方案 §2.7。
@@ -559,16 +563,17 @@ async def update_agent(
         await _drop_incompatible_mcp_servers(profile, session)
     profile.updated_at = datetime.now(timezone.utc)
     session.add(profile)
-    await session.commit()
-    _warn_memory_length(profile)
     if "credentials" in payload.model_fields_set:
         try:
             await credential_service.set_agent_credentials(
                 session, profile, credentials, owner_id=profile.owner_id or user.id
             )
         except CredentialError as exc:
+            await session.rollback()
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    await session.commit()
     await session.refresh(profile)
+    _warn_memory_length(profile)
     statuses = await availability_service.for_types([profile.type_id])
     return (await _to_read(profile, session, statuses.get(profile.type_id))).model_dump()
 

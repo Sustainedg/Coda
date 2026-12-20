@@ -16,6 +16,7 @@ import httpx
 import websockets
 
 from ..base import (
+    close_socket,
     Account,
     Adapter,
     AdapterError,
@@ -84,10 +85,7 @@ class WeComAdapter(Adapter):
                 raise AdapterError(str(packet.get("errmsg") or f"企业微信返回 {code}"))
             raise AdapterError("企业微信没有回应这次订阅")
         finally:
-            try:
-                await socket.close()
-            except Exception:  # noqa: BLE001 - 探测用的连接关不掉也无所谓
-                pass
+            await close_socket(socket)
 
     async def connect(
         self,
@@ -355,10 +353,7 @@ class WeComConnection(ConnectionBase):
         socket = self.socket
         self.socket = None
         if socket is not None:
-            try:
-                await socket.close()
-            except Exception:  # noqa: BLE001 - 已断开的 socket 关不掉也无所谓
-                pass
+            await close_socket(socket)
         await self.client.aclose()
 
 

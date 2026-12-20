@@ -6,13 +6,16 @@
 """
 from __future__ import annotations
 
+import base64
 import importlib.util
+import io
 import re
 import struct
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from PIL import Image
 
 REPO = Path(__file__).resolve().parent.parent.parent
 FRONTEND = REPO / "frontend"
@@ -208,14 +211,25 @@ def test_committed_app_icons_are_up_to_date():
     module = _load_icon_generator()
     svg_file = ICON_DIR / "icon.svg"
     assert svg_file.is_file(), "缺少 frontend/public/icons/icon.svg"
-    assert svg_file.read_text(encoding="utf-8") == module.build_svg(), (
-        "icon.svg 与 scripts/gen_icons.py 的产物不一致，请重新执行 python3 scripts/gen_icons.py"
+    # PNG 编码器的压缩结果可能跨平台不同。仍逐字核对 SVG 外壳，并逐像素核对图标。
+    def pixels(blob: bytes) -> tuple[tuple[int, int], bytes]:
+        with Image.open(io.BytesIO(blob)) as image:
+            assert image.format == "PNG"
+            return image.size, image.convert("RGBA").tobytes()
+
+    def svg_parts(text: str) -> tuple[str, tuple[tuple[int, int], bytes]]:
+        match = re.search(r'data:image/png;base64,([A-Za-z0-9+/=]+)', text)
+        assert match is not None
+        body = base64.b64decode(match[1], validate=True)
+        return text[:match.start(1)] + text[match.end(1):], pixels(body)
+
+    assert svg_parts(svg_file.read_text(encoding="utf-8")) == svg_parts(module.build_svg()), (
+        "icon.svg 与生成脚本的外壳或像素不一致，请重新执行 python3 scripts/gen_icons.py"
     )
-    # PNG 只比 192 这一张（生成最快），其余几张同一趟脚本一起产出。
     png_file = ICON_DIR / "icon-192.png"
     assert png_file.is_file(), "缺少 frontend/public/icons/icon-192.png"
-    assert png_file.read_bytes() == _png_bytes(module, 192), (
-        "icon-192.png 与生成脚本的产物不一致，请重新执行 python3 scripts/gen_icons.py"
+    assert pixels(png_file.read_bytes()) == pixels(_png_bytes(module, 192)), (
+        "icon-192.png 与生成脚本的像素不一致，请重新执行 python3 scripts/gen_icons.py"
     )
     for name, size in (
         ("icon-512.png", 512),

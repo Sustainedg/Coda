@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 from starlette.concurrency import run_in_threadpool
@@ -36,6 +37,7 @@ from .credentials import decrypt_for_profile
 from .gateway import GatewayBinding, bind_gateway, bind_recording
 from .manager import ActiveRun, registry
 from .mcp import prepare_mcp_home
+from .profile_snapshot import conversation_profile
 from .runner import resolve_timeout_limit, run_secrets, stream_run
 from .skills import prepare_skill_home
 from .trace import TraceRecorder
@@ -43,58 +45,6 @@ from .trace import TraceRecorder
 DEFAULT_TITLE = "新对话"
 
 logger = logging.getLogger(__name__)
-
-#: 账号切换是内核级动作（同一台机器只有一份登录态）：按内核串行化「切换」这个动作本身，
-#: 避免两个请求同时写 session 文件把它写成半截。
-#: ⚠️ 它**不串行化整个运行**，也**不保证**「子进程启动那一瞬间登录态仍是目标账号」：
-#: 切换完到这里真正起进程之间，另一个并发请求完全可以又切了号。这是本功能的固有限制，
-#: 要彻底避免只能把锁一直持有到进程启动（会明显牺牲并发），这里不做。
-_account_locks: dict[str, asyncio.Lock] = {}
-
-
-def _account_lock(type_id: str) -> asyncio.Lock:
-    lock = _account_locks.get(type_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _account_locks[type_id] = lock
-    return lock
-
-
-async def activate_selected_account(
-    profile: AgentProfile,
-    gateway: Gateway | None,
-    definition: AgentDefinition,
-) -> list[str]:
-    """把本轮要用的内核账号切到智能体选定的槽位，返回告警文案。
-
-    只对「官方默认」链路的账号型内核生效：自定义网关自带地址与密钥，不看内核登录态。
-    切换失败（槽位被删 / 文件损坏）不阻断运行 —— 沿用当前登录的账号并告警，
-    否则删掉一个账号就会让整个智能体不可用。
-    """
-    return await activate_account_for_kernel(
-        profile,
-        definition,
-        official_route=gateway is None or gateway.kind == "official",
-    )
-
-
-async def activate_account_for_kernel(
-    profile: AgentProfile,
-    definition: AgentDefinition,
-    *,
-    official_route: bool,
-) -> list[str]:
-    """按「这条运行走不走官方链路」切换账号；协作域等拿不到 Gateway 行的调用方用它。"""
-    if not (profile.account_id and definition.supports_accounts() and official_route):
-        return []
-    try:
-        async with _account_lock(definition.id):
-            await asyncio.to_thread(definition.activate_account, profile.account_id)
-    except KeyError:
-        return ["指定的内核账号已不存在，本轮沿用当前登录的账号"]
-    except RuntimeError as exc:
-        return [f"切换到指定内核账号失败：{exc}（沿用当前登录的账号）"]
-    return []
 
 
 @dataclass
@@ -107,12 +57,12 @@ class PreparedRun:
     run: ActiveRun
     user_message: Message
     assistant_message: Message
+    #: 仅在重生成成功提交时删除这些旧回复，失败和取消保留原文。
+    replaced_ids: tuple[str, ...] = ()
     #: 技能物化过程中的说明/告警，运行开始时以 log 事件暴露
     skill_warnings: list[str] = field(default_factory=list)
     #: MCP 物化过程中的说明/告警，同为 log 事件
     mcp_warnings: list[str] = field(default_factory=list)
-    #: 指定内核账号切换失败的说明；成功时为空
-    account_warnings: list[str] = field(default_factory=list)
     #: 上下文自动压缩的说明（成功 / 失败 / 正在压缩），以 log 事件推给界面
     context_notices: list[str] = field(default_factory=list)
     #: 这条对话是不是「刚开头」（标题还是兜底值）：是就交给调用方安排一次自动起标题
@@ -222,6 +172,8 @@ async def build_context(
     return AgentContext(
         agent_id=profile.id,
         agent_name=profile.name,
+        use_kernel_login=gateway is None or gateway.kind == "official",
+        account_id=profile.account_id,
         options=options,
         gateway_url=gateway_url,
         api_key=api_key,
@@ -525,10 +477,15 @@ def prior_context_prompt(history: list[dict[str, str]], prompt: str) -> str:
 
 
 async def load_profile(
-    session: AsyncSession, profile_id: str
+    session: AsyncSession, profile_id: str, *, conversation: Conversation | None = None
 ) -> tuple[AgentProfile, Gateway | None, AgentDefinition]:
     profile = await _load(session, AgentProfile, profile_id)
-    if profile.deleted_at is not None:
+    if conversation is not None:
+        try:
+            profile = conversation_profile(conversation, profile, for_run=True)
+        except ValueError as exc:
+            raise ConfigurationError("原内核配置无法读取，请重新选择智能体") from exc
+    elif profile.deleted_at is not None:
         raise ConfigurationError(f"智能体「{profile.name}」已删除")
     if not profile.enabled:
         raise ConfigurationError(f"智能体「{profile.name}」已停用")
@@ -571,6 +528,39 @@ async def prepare_run(
     *,
     trace_enabled: bool = False,
 ) -> PreparedRun:
+    return await _prepare_turn(session, conversation_id, payload, trace_enabled)
+
+
+async def regenerate_last(
+    session: AsyncSession, conversation_id: str, *, trace_enabled: bool = False
+) -> PreparedRun:
+    """复用最后一条用户消息，与普通发送共用执行端、上下文和运行登记。"""
+    return await _prepare_turn(session, conversation_id, None, trace_enabled)
+
+
+async def _prepare_turn(
+    session: AsyncSession, conversation_id: str, payload: Any, trace_enabled: bool
+) -> PreparedRun:
+    if not registry.reserve(conversation_id):
+        raise ConfigurationError("这条对话正在回复，请等本轮结束后再发送")
+    try:
+        return await _prepare_reserved(session, conversation_id, payload, trace_enabled)
+    except BaseException:
+        # 注册之后初始化轨迹等步骤仍可能失败，此时还没有后台任务负责清理。
+        run = registry.active_for(conversation_id)
+        if run is not None:
+            recording_gateway.registry.revoke_run(run.id)
+            registry.finish(run, "error")
+            run.close()
+        raise
+    finally:
+        registry.release(conversation_id)
+
+
+async def _prepare_reserved(
+    session: AsyncSession, conversation_id: str, payload: Any, trace_enabled: bool
+) -> PreparedRun:
+    regenerate = payload is None
     conversation = await _load(session, Conversation, conversation_id)
 
     # —— @ 召唤：这一轮换被召唤的智能体作答，对话归属与会话记忆保持主场 ——————————
@@ -587,12 +577,22 @@ async def prepare_run(
         persist_session = False
         home_scope = f"summon-{uuid.uuid4().hex}"
     else:
-        profile, gateway, definition = await load_profile(session, conversation.agent_profile_id)
+        profile, gateway, definition = await load_profile(
+            session, conversation.agent_profile_id, conversation=conversation
+        )
         persist_session = True
         home_scope = None
 
     #: 这条对话绑在哪台执行端上（方案 07）：本机照旧；远程设备走「转发」路径。
-    device = await _bound_device(session, conversation, kernel_type_id=definition.id)
+    try:
+        device = await _bound_device(session, conversation, kernel_type_id=definition.id)
+    except device_service.DeviceError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    if regenerate and (
+        (device is not None and device.kind == "remote")
+        or (conversation.device_id == device_service.AUTO_DEVICE_ID and conversation.device_session_id)
+    ):
+        raise ConfigurationError("远程执行的对话暂不支持重新生成，请先转移执行端")
     if device is not None and device.kind == "remote":
         if summon_profile_id:
             raise ConfigurationError("绑在远程设备上的对话暂不支持 @ 召唤")
@@ -616,53 +616,52 @@ async def prepare_run(
     mcp_task_context_id: str | None = None
 
     try:
-        account_warnings = await activate_selected_account(profile, gateway, definition)
-
-        workspace = payload.workspace_dir or resolve_workspace(conversation)
-        if payload.reset_session:
+        workspace = getattr(payload, "workspace_dir", None) or resolve_workspace(conversation)
+        if regenerate or payload.reset_session:
             conversation.session_id = None
 
-        existing = (
-            await session.execute(
-                select(Message)
-                .where(Message.conversation_id == conversation.id)
-                .order_by(Message.created_at)
-            )
-        ).scalars().all()
-        #: 本轮是该对话第几条用户消息（0 起）；只写进轨迹，不改 Message 表结构。
+        existing = await context_service.load_history(session, conversation)
+        replaced_ids: tuple[str, ...] = ()
+        if regenerate:
+            last = next((i for i in reversed(range(len(existing))) if existing[i].role == "user"), None)
+            if last is None:
+                raise ConfigurationError("没有可用于重新生成的用户消息")
+            user_message = existing[last]
+            replaced_ids = tuple(m.id for m in existing[last + 1:] if m.role == "assistant")
+            existing = existing[:last]
+            content = request_text = user_message.content
+        else:
+            request_text = payload.content
+            content = compose_user_content(request_text, getattr(payload, "attachments", None), workspace)
+            user_message = Message(conversation_id=conversation.id, role="user", content=content)
         turn_index = sum(1 for row in existing if row.role == "user")
-
-        content = compose_user_content(
-            payload.content, getattr(payload, "attachments", None), workspace
-        )
         # 任务卡协议与凭据说明块都要在估算之前并进提示词：它们同样占窗口。
         notice = ""
         if mcp_task_card_enabled:
             mcp_task_context_id, notice = await _begin_task_card_context(
-                session, conversation, payload.content
+                session, conversation, request_text
             )
         if not notice and persist_session:
-            notice = await _task_card_notice(session, conversation.id, payload.content)
+            notice = await _task_card_notice(session, conversation.id, request_text)
         prompt_text = f"{content}\n\n{notice}" if notice else content
         credentials = await decrypt_for_profile(session, profile.id)
         # 估算口径与 ① 实际发送同一份拼装：记忆块同样计入「会不会触发压缩」的判断。
         effective_system_prompt = compose_system_prompt(profile, credentials)
 
         # 落库的仍是用户原文 + 附件说明；任务卡协议只进本轮请求，不污染对话记录。
-        user_message = Message(conversation_id=conversation.id, role="user", content=content)
-        session.add(user_message)
+        if not regenerate:
+            session.add(user_message)
 
         # —— 上下文自动压缩：先量一量这一轮会不会顶到阈值，再决定历史怎么裁 ————————
-        existing_rows = list(existing)
         context_settings = await context_service.resolve_settings(session, conversation)
         context_notices = await _auto_compact_context(
             conversation,
-            existing_rows,
+            existing,
             system_prompt=effective_system_prompt,
             prompt=prompt_text,
             settings=context_settings,
         )
-        history = context_service.build_history(existing_rows, conversation)
+        history = context_service.build_history(existing, conversation)
         if summon_profile_id:
             # 召唤轮：无可续接会话是常态，共享对话历史（只含最终回复）作为前置上下文。
             ctx = await build_context(
@@ -724,7 +723,7 @@ async def prepare_run(
 
         # 标题还是兜底值＝这条对话刚开头：先用首行当临时标题（侧边栏立刻有名字），
         # 之后由调用方安排一次「自动起标题」把它换成概括得更准的名字（见 runtime/titles.py）。
-        title_pending = conversation.title in (DEFAULT_TITLE, "")
+        title_pending = not regenerate and conversation.title in (DEFAULT_TITLE, "")
         if title_pending and payload.content.strip():
             conversation.title = payload.content.strip().splitlines()[0][:80]
         conversation.updated_at = datetime.now(timezone.utc)
@@ -782,8 +781,8 @@ async def prepare_run(
             assistant_message=assistant_message,
             skill_warnings=skill_warnings,
             mcp_warnings=mcp_warnings,
-            account_warnings=account_warnings,
             context_notices=context_notices,
+            replaced_ids=replaced_ids,
             title_pending=title_pending,
             persist_session=persist_session,
             trace=trace,
@@ -855,14 +854,12 @@ async def prepare_remote_run(
             f"（这一轮带了 {len(attachments)} 个附件，但附件留在本机工作目录，远程设备读不到。）"
         )
 
-    existing = (
-        await session.execute(
-            select(Message)
-            .where(Message.conversation_id == conversation.id)
-            .order_by(Message.created_at)
+    # 远端自己管理上下文，本机只需要轮次，不加载整段历史和工具轨迹。
+    turn_index = await session.scalar(
+        select(func.count()).select_from(Message).where(
+            Message.conversation_id == conversation.id, Message.role == "user"
         )
-    ).scalars().all()
-    turn_index = sum(1 for row in existing if row.role == "user")
+    )
 
     user_message = Message(conversation_id=conversation.id, role="user", content=content)
     session.add(user_message)
@@ -1189,8 +1186,6 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         yield log(f"技能：{warning}", "warn")
     for warning in prepared.mcp_warnings:
         yield log(f"MCP：{warning}", "warn")
-    for warning in prepared.account_warnings:
-        yield log(f"账号：{warning}", "warn")
     for notice in prepared.context_notices:
         # 上下文自动压缩的说明：成功 / 失败都要让用户看得到（按钮与详情面板也会展示）。
         yield log(notice, "info")
@@ -1303,6 +1298,9 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                     status = extra["status"]
 
             yield event
+    except (asyncio.CancelledError, GeneratorExit):
+        status = "cancelled"
+        raise
     except Exception as exc:  # noqa: BLE001 - 绝不让异常静默地中断整条事件流
         error_text = str(exc)
         status = "error"
@@ -1414,12 +1412,23 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
             prepared.conversation.device_session_id = prepared.remote_state.conversation_id
         session.add(message)
         session.add(prepared.conversation)
-        committed = False
         try:
+            if (
+                prepared.replaced_ids
+                and status == "complete"
+                and extra.get("status") == "ok"
+                and not prepared.run.cancel_event.is_set()
+            ):
+                for old_id in prepared.replaced_ids:
+                    old = await session.get(Message, old_id)
+                    if old is not None and old.conversation_id == message.conversation_id:
+                        await session.delete(old)
             await session.commit()
-            committed = True
-        except Exception:  # noqa: BLE001 - 落库失败也要保持客户端事件流不断
+        except Exception:
             await session.rollback()
+            if prepared.mcp_task_context_id:
+                task_card_mcp.finish(prepared.mcp_task_context_id, "failed")
+            raise RuntimeError("回复保存失败，请刷新对话确认历史记录") from None
         # 任务进度卡片只在「消息已提交 + 本轮成功结束 + 主场运行」时应用。
         # 卡片写入内部吞异常（独立会话），绝不影响上面的消息落库。
         #
@@ -1430,7 +1439,7 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
             prepared.mcp_task_context_id
             and task_card_mcp.was_used(prepared.mcp_task_context_id)
         )
-        if committed and status == "complete" and prepared.persist_session and not used_mcp:
+        if status == "complete" and prepared.persist_session and not used_mcp:
             block, parse_error = task_card_service.parse_task_card(raw_text)
             if block is not None:
                 block = task_card_service.scrub_block(block, prepared.run.secrets)
@@ -1486,173 +1495,6 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                 await prepared.trace.flush()
             except Exception:  # noqa: BLE001 - 轨迹落盘失败不能影响运行收尾
                 logger.warning("轨迹落盘失败", exc_info=True)
-
-
-async def regenerate_last(
-    session: AsyncSession, conversation_id: str, *, trace_enabled: bool = False
-) -> PreparedRun:
-    """用当前智能体配置重跑最近一轮用户消息。"""
-    conversation = await _load(session, Conversation, conversation_id)
-    # 绑在远程设备上的对话，重生成要走远端那条链路（远端要丢掉上一轮再跑），
-    # 这条路还没做 —— 与其悄悄在本机跑（强绑定就破了），不如明说。
-    device = await session.get(Device, conversation.device_id) if conversation.device_id else None
-    if device is not None and device.kind == "remote":
-        raise ConfigurationError("绑在远程设备上的对话暂不支持重新生成，先转移执行端再试")
-    rows = (
-        await session.execute(
-            select(Message)
-            .where(Message.conversation_id == conversation.id)
-            .order_by(Message.created_at.desc())
-        )
-    ).scalars().all()
-    last_user = next((m for m in rows if m.role == "user"), None)
-    if last_user is None:
-        raise ConfigurationError("没有可用于重新生成的用户消息")
-
-    # 丢弃最后一轮用户消息之后的内容，然后重新重放这一轮
-    stale = [m for m in rows if m.created_at >= last_user.created_at and m.role != "user"]
-    for message in stale:
-        await session.delete(message)
-    await session.commit()
-
-    profile, gateway, definition = await load_profile(session, conversation.agent_profile_id)
-    #: 重生成恒为主场运行（persist_session=True），只需再看 MCP 内核与灰度开关。
-    mcp_task_card_enabled = bool(
-        definition.capabilities.mcp and get_settings().task_card_mcp
-    )
-    mcp_task_context_id: str | None = None
-
-    try:
-        account_warnings = await activate_selected_account(profile, gateway, definition)
-        workspace = resolve_workspace(conversation)
-        history_rows = (
-            await session.execute(
-                select(Message)
-                .where(Message.conversation_id == conversation.id, Message.created_at < last_user.created_at)
-                .order_by(Message.created_at)
-            )
-        ).scalars().all()
-        history_rows = list(history_rows)
-        # 重生成同样把任务卡协议并入本轮提示词，再参与估算（与正常发送一致）。
-        notice = ""
-        if mcp_task_card_enabled:
-            mcp_task_context_id, notice = await _begin_task_card_context(
-                session, conversation, last_user.content
-            )
-        if not notice:
-            notice = await _task_card_notice(session, conversation.id, last_user.content)
-        prompt_text = f"{last_user.content}\n\n{notice}" if notice else last_user.content
-        credentials = await decrypt_for_profile(session, profile.id)
-        # 重生成与正常发送共用同一套拼装与压缩判定（重跑一轮也要守住上限）。
-        effective_system_prompt = compose_system_prompt(profile, credentials)
-        #: 与正常发送同一套上下文压缩判定（重跑一轮也要守住上限）。
-        context_settings = await context_service.resolve_settings(session, conversation)
-        context_notices = await _auto_compact_context(
-            conversation,
-            history_rows,
-            system_prompt=effective_system_prompt,
-            prompt=prompt_text,
-            settings=context_settings,
-        )
-        history = context_service.build_history(history_rows, conversation)
-        #: 重生成复用「被重跑那条用户消息」的序号（0 起），与下一次正常发送的 turn_index 对齐。
-        turn_index = sum(1 for row in history_rows if row.role == "user")
-        ctx = await build_context(
-            session, definition, profile, gateway, conversation, prompt_text, history, workspace,
-            credentials=credentials,
-        )
-        apply_context_policy(ctx, context_settings, conversation)
-        ctx.task_card_mcp = bool(mcp_task_context_id)
-        skill_warnings = await prepare_skill_home(session, definition, profile, conversation, ctx)
-        mcp_warnings = await prepare_mcp_home(
-            session,
-            definition,
-            profile,
-            conversation,
-            ctx,
-            task_card_context_id=mcp_task_context_id,
-        )
-        if mcp_task_context_id:
-            root = (
-                task_card_mcp.write_credentials(mcp_task_context_id, ctx.home_dir)
-                if ctx.home_dir
-                else None
-            )
-            if root is None:
-                logger.warning("任务卡 MCP 凭据无法落盘，本轮工具调用会失败")
-                task_card_mcp.finish(mcp_task_context_id, "failed")
-                mcp_task_context_id = None
-        if not supports_sessions(definition, ctx):
-            ctx.session_id = None
-            if not definition.capabilities.native_system_prompt:
-                ctx.prompt = transcript_prompt(ctx.system_prompt, history, prompt_text)
-                ctx.system_prompt = None
-        elif ctx.session_id is None:
-            # 与 prepare_run 同一条兜底：无可续接会话时用最终回复做前置上下文，防止重生成失忆。
-            ctx.prompt = prior_context_prompt(history, ctx.prompt)
-
-        assistant_message = Message(
-            conversation_id=conversation.id, role="assistant", content="", status="streaming"
-        )
-        session.add(assistant_message)
-        await session.commit()
-        await session.refresh(assistant_message)
-
-        run = registry.register(
-            conversation.id,
-            profile.name,
-            conversation.owner_id,
-            agent_profile_id=profile.id,
-            agent_avatar=profile.avatar,
-            agent_avatar_preset=profile.avatar_preset,
-        )
-        run.user_message_id = last_user.id
-        run.assistant_message_id = assistant_message.id
-        if mcp_task_context_id:
-            task_card_mcp.bind(
-                mcp_task_context_id,
-                conversation.id,
-                conversation.owner_id,
-                run.id,
-                assistant_message.id,
-            )
-        # 重生成同样走记录网关（与正常发送一致）。
-        _apply_recording_gateway(
-            ctx,
-            _recording_gateway_binding(
-                definition, gateway, profile, conversation, run, ctx.model,
-                run_started_at=assistant_message.created_at,
-            ),
-        )
-        trace = await _start_trace(
-            session,
-            conversation=conversation,
-            run=run,
-            ctx=ctx,
-            turn_index=turn_index,
-            user_message_id=last_user.id,
-            trace_enabled=trace_enabled,
-        )
-        return PreparedRun(
-            conversation=conversation,
-            profile=profile,
-            gateway=gateway,
-            definition=definition,
-            ctx=ctx,
-            run=run,
-            user_message=last_user,
-            assistant_message=assistant_message,
-            skill_warnings=skill_warnings,
-            mcp_warnings=mcp_warnings,
-            account_warnings=account_warnings,
-            context_notices=context_notices,
-            trace=trace,
-            mcp_task_context_id=mcp_task_context_id,
-        )
-    except BaseException:
-        if mcp_task_context_id:
-            task_card_mcp.finish(mcp_task_context_id, "failed")
-        raise
 
 
 def new_conversation(profile: AgentProfile, title: str | None, workspace_dir: str | None) -> Conversation:

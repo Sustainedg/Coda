@@ -16,6 +16,7 @@ import httpx
 import websockets
 
 from ..base import (
+    close_socket,
     Account,
     Adapter,
     AdapterError,
@@ -255,10 +256,7 @@ class QQConnection(ConnectionBase):
         socket = self.socket
         self.socket = None
         if socket is not None:
-            try:
-                await socket.close()
-            except Exception:  # noqa: BLE001 - 已经断开的 socket 关不掉也无所谓
-                pass
+            await close_socket(socket)
 
     async def _on_message(self, kind: str, data: dict[str, Any]) -> None:
         c2c = kind == "C2C_MESSAGE_CREATE"

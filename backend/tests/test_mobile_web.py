@@ -394,7 +394,7 @@ def test_replying_keeps_input_usable_and_queues_messages():
     """AI 回复期间仍能打字：右侧按钮按「框里有没有内容」在停止 / 排队发送之间切换，消息入队后本轮结束自动发出。
 
     实现在两端共用组件 + 各自的页面里：`Composer` 只提供 `queueWhenBusy` 开关（不锁输入、按内容切按钮），
-    「待发送队列」与「本轮结束自动发出」的 effect 在 `ChatPage`（桌面）与 `MobileChatPage`（移动端）。
+    两端通过 useConversationQueue 共用队列和自动发送逻辑。
     """
     composer = (FRONTEND / "src" / "components" / "Composer.tsx").read_text(encoding="utf-8")
     assert "queueWhenBusy" in composer, "输入区要能声明「回复期间继续输入」"
@@ -403,25 +403,22 @@ def test_replying_keeps_input_usable_and_queues_messages():
     assert "busy && (!queueWhenBusy || !canSend)" in composer, "空输入时才显示停止"
     assert "(queueWhenBusy && canSend)" in composer, "有内容时显示排队发送"
 
+    queue = (FRONTEND / "src/lib/useConversationQueue.ts").read_text(encoding="utf-8")
+    assert "interface QueuedMessage" in queue
+    assert "item.conversationId === conversationId" in queue
+    assert "item.conversationId !== conversationId" in queue
+    assert "const next = activeQueue[0]" in queue
+    assert "[activeQueue, runActive, send]" in queue
+    assert "setQueue([])" not in queue
     for page, chip in (
         (FRONTEND / "src" / "pages" / "ChatPage.tsx", "chat-queued-row"),
         (MOBILE_SRC / "pages" / "MobileChatPage.tsx", "m-queued-row"),
     ):
         text = page.read_text(encoding="utf-8")
         assert "queueWhenBusy" in text, f"{page.name} 应当开启排队输入"
-        assert "interface QueuedMessage" in text, f"{page.name} 缺少待发送消息类型"
-        # 自动发出的 effect 盯着「队列 + 运行状态 + 当前对话」；只写 queue 会漏掉运行结束的时机。
-        assert re.search(r"\}, \[queue, runActive, active\?\.id\]\)", text), (
-            f"{page.name} 的自动发送 effect 依赖不对"
-        )
-        # 队列按消息归属的对话保留：换对话不清空（切走再切回来，排队的消息不丢），
-        # 只在界面里按 activeQueue 过滤显示 / 取消。
-        assert "activeQueue" in text, f"{page.name} 待发送队列要按对话过滤显示"
-        assert "setQueue([])" not in text, f"{page.name} 换对话时不应清空整个待发送队列"
-        # 自动发送要挑当前对话的条目，不能只看队首 —— 否则会被别的对话排在前面的消息堵住。
-        assert re.search(
-            r"queue\.find\(\(item\) => item\.conversationId === active\.id\)", text
-        ), f"{page.name} 自动发送应只挑当前对话的队列条目"
+        assert "useConversationQueue(" in text and "enqueue(draft, attachments)" in text
+        assert "activeQueue" in text and "cancelQueue()" in text
+        assert "interface QueuedMessage" not in text
         assert chip in text, f"{page.name} 缺少待发送提示条（{chip}）"
 
 

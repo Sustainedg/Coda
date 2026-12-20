@@ -25,4 +25,6 @@ fi
 if [ -d "$ROOT/frontend/node_modules" ]; then
   echo "→ 前端类型检查"
   (cd "$ROOT/frontend" && npm run typecheck)
+else
+  echo "→ 未安装 frontend/node_modules，已跳过类型检查。请先在 frontend 执行 npm ci" >&2
 fi

@@ -15,6 +15,7 @@ from ..agents.events import AgentEvent, error, log, run_finished, run_started
 from ..credentials import mcp_secret_values, scrub, scrub_event
 from ..egress import proxy_env_for_subprocess
 from ..settings import get_settings
+from .accounts import AccountError, use_account
 from .kernel_network import apply_to_run_env
 from .manager import ActiveRun
 from .processes import kill_tree_async
@@ -242,6 +243,27 @@ async def stream_run(
     0 表示沿用全局默认（默认为空 = 不限时）；负数表示本次不限时。
     """
     yield run_started(run.id)
+    login = (
+        use_account(definition, ctx.account_id)
+        if ctx.use_kernel_login and definition.supports_accounts()
+        else contextlib.nullcontext()
+    )
+    try:
+        async with login:
+            if definition.runtime is Runtime.CLI and run.cancel_event.is_set():
+                yield run_finished("cancelled")
+                return
+            async with contextlib.aclosing(_stream_active(definition, ctx, run)) as stream:
+                async for event in stream:
+                    yield event
+    except AccountError as exc:
+        yield error(str(exc))
+        yield run_finished("error")
+
+
+async def _stream_active(
+    definition: AgentDefinition, ctx: AgentContext, run: ActiveRun
+) -> AsyncIterator[AgentEvent]:
     limit = resolve_timeout_limit(run)
     deadline = None if limit is None else asyncio.get_event_loop().time() + limit
     if definition.runtime is Runtime.API:

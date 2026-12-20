@@ -33,6 +33,7 @@ from ..runtime.conversations import (
     participant_brief,
     participants_by_conversation,
 )
+from ..runtime.profile_snapshot import conversation_profile
 from ..runtime.service import (
     DEFAULT_TITLE,
     ConfigurationError,
@@ -82,6 +83,7 @@ def _conversation_read(
     unread: bool = False,
     participants: list[AgentProfile] | None = None,
 ) -> ConversationRead:
+    profile = conversation_profile(conversation, profile)
     return ConversationRead(
         id=conversation.id,
         title=conversation.title,
@@ -339,7 +341,7 @@ async def get_conversation_context(
     已折叠的摘要与条数则持久化在对话上。
     """
     conversation = await _owned_conversation(conversation_id, session, user)
-    profile = await session.get(AgentProfile, conversation.agent_profile_id)
+    profile = conversation_profile(conversation, await _related(session, conversation))
     settings = await context_service.resolve_settings(session, conversation)
     # 运行中优先读一手账本：网关 / 原生在请求终态就写了 context_tokens，
     # 消息还没落库时面板也能看到最新数字（见 runtime.context.conversation_usage）。
@@ -423,6 +425,7 @@ async def update_conversation(
             raise HTTPException(status_code=422, detail="指定的智能体不存在")
         require_owned(profile, user)
         conversation.agent_profile_id = profile.id
+        conversation.route_snapshot = None
         scope_changed = True
         agent_changed = True
     if "device_agent_profile_id" in data:
@@ -445,7 +448,7 @@ async def update_conversation(
         # 自定义网关必须守着白名单这条服务端不变量；官方默认链路允许直接填模型名。
         model = (data.pop("model") or "").strip()
         if model:
-            profile = await session.get(AgentProfile, conversation.agent_profile_id)
+            profile = conversation_profile(conversation, await _related(session, conversation))
             gateway = (
                 await session.get(Gateway, profile.gateway_id)
                 if profile is not None and profile.gateway_id
@@ -460,7 +463,7 @@ async def update_conversation(
             ):
                 raise HTTPException(status_code=422, detail="模型不在该网关的白名单里")
         conversation.model = model or None
-    if scope_changed and registry.active_for(conversation_id):
+    if scope_changed and registry.busy(conversation_id):
         raise HTTPException(status_code=409, detail="这条对话正在运行，先停止或等它结束再改")
     if scope_changed:
         conversation.session_id = None
@@ -492,7 +495,7 @@ async def transfer_device(
     历史一直在库里；丢的只是「在哪台机器上接着聊」这件事，所以要显式转移。
     """
     conversation = await _owned_conversation(conversation_id, session, user)
-    if registry.active_for(conversation_id):
+    if registry.busy(conversation_id):
         raise HTTPException(status_code=409, detail="这条对话正在运行，先停止或等它结束再转移")
     previous = conversation.device_id
     try:
@@ -589,7 +592,7 @@ async def upload_attachment(
     （见 `runtime/service.compose_user_content`），因此每个内核都自动支持。
     """
     conversation = await _owned_conversation(conversation_id, session, user)
-    profile = await session.get(AgentProfile, conversation.agent_profile_id)
+    profile = await _related(session, conversation)
     if profile is None:
         raise HTTPException(status_code=409, detail="对话绑定的智能体已不存在，无法保存附件")
 
@@ -686,7 +689,7 @@ async def conversation_models(
     允许直接填写模型名（与「智能体」页的默认模型输入一致）。
     """
     conversation = await _owned_conversation(conversation_id, session, user)
-    profile = await session.get(AgentProfile, conversation.agent_profile_id)
+    profile = conversation_profile(conversation, await _related(session, conversation))
     gateway = (
         await session.get(Gateway, profile.gateway_id)
         if profile is not None and profile.gateway_id

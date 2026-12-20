@@ -40,7 +40,8 @@ class ActiveRun:
     #: 已产生的事件。新订阅者（刷新页面 / 另一台设备）先从这份缓冲重放，
     #: 再接着收实时事件，因此晚到也能看到完整的一轮输出。
     events: list[dict[str, Any]] = field(default_factory=list)
-    subscribers: set[asyncio.Queue] = field(default_factory=set)
+    #: 各订阅者只持有游标，共享一份历史和下一次更新通知。
+    changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     ended: bool = False
     #: 本次运行的单次执行时限（秒）：``0`` 表示「这次没指定」（对话域走全局默认，
     #: 而全局默认为空 = 不限时）；正数 = 限死；负数 = 本次不限时。
@@ -76,46 +77,46 @@ class ActiveRun:
         if self.ended:
             return
         self.events.append(event)
-        for queue in list(self.subscribers):
-            queue.put_nowait(event)
+        if not self.changed.is_set():
+            self.changed.set()
 
     def close(self) -> None:
-        """运行结束：唤醒所有订阅者，让它们的 SSE 流正常收尾。"""
-        if self.ended:
-            return
+        """唤醒所有订阅者，读完已发布的事件后结束。"""
         self.ended = True
-        for queue in list(self.subscribers):
-            queue.put_nowait(None)
-        self.subscribers.clear()
+        self.changed.set()
 
     async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
-        """订阅这一轮的事件：先重放已有事件，再接收实时事件。
-
-        订阅登记与「快照长度」在同一个同步片段里完成（中间没有 ``await``），
-        所以不会漏掉登记期间产生的事件，也不会把同一条事件发两遍。
-        """
-        queue: asyncio.Queue = asyncio.Queue()
-        start = len(self.events)
-        live = not self.ended
-        if live:
-            self.subscribers.add(queue)
-        try:
-            for event in self.events[:start]:
+        """按游标读取共享事件，慢客户端不再积压独立队列或复制历史。"""
+        cursor = 0
+        while True:
+            while cursor < len(self.events):
+                event = self.events[cursor]
+                cursor += 1
                 yield event
-            if not live:
+            if self.ended:
                 return
-            while True:
-                item = await queue.get()
-                if item is None:
-                    return
-                yield item
-        finally:
-            self.subscribers.discard(queue)
+            # 当前事件循环中检查长度到登记等待之间没有挂起点。
+            self.changed.clear()
+            await self.changed.wait()
 
 
 class RunRegistry:
     def __init__(self) -> None:
         self._runs: dict[str, ActiveRun] = {}
+        self._preparing: set[str] = set()
+
+    def busy(self, conversation_id: str) -> bool:
+        return conversation_id in self._preparing or self.active_for(conversation_id) is not None
+
+    def reserve(self, conversation_id: str) -> bool:
+        """单事件循环内同步检查并占用，覆盖首次查库到登记运行之间的空档。"""
+        if self.busy(conversation_id):
+            return False
+        self._preparing.add(conversation_id)
+        return True
+
+    def release(self, conversation_id: str) -> None:
+        self._preparing.discard(conversation_id)
 
     def register(
         self,
@@ -127,6 +128,8 @@ class RunRegistry:
         agent_avatar: str | None = None,
         agent_avatar_preset: str | None = None,
     ) -> ActiveRun:
+        if self.active_for(conversation_id) is not None:
+            raise RuntimeError("这条对话已有活动运行，不能重复登记")
         run = ActiveRun(
             id=uuid.uuid4().hex[:12],
             conversation_id=conversation_id,

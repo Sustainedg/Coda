@@ -190,7 +190,8 @@ async def set_agent_credentials(
         session.add(
             AgentCredential(agent_profile_id=profile.id, credential_id=row.id, position=position)
         )
-    await session.commit()
+    # 字段、默认项和凭据引用由智能体写入入口统一提交。
+    await session.flush()
     return [row.id for row in resolved]
 
 

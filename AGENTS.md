@@ -42,8 +42,8 @@
    禁止在 `runtime/`、`api/`、前端里为某个具体 `type_id` 写分支。
 2. **适配器是叶子节点。** 适配器**禁止** `import` 任何 `app.api.*`、`app.runtime.*`、`app.db.*`、`app.models`。
    它只能依赖 `agents/base.py`、`agents/events.py`、`agents/skills.py`、`agents/mcp.py`、
-   `agents/metering.py`、`agents/builtin/util.py`、明确声明为叶子的 `app.egress` / `app.credentials`
-   （网络出口过滤 / 密钥擦除）、标准库与 `httpx`。**白名单之外的一切 `app.*` 都算反向依赖**，
+   `agents/metering.py`、`agents/registry.py` 的注册器、同层实现辅助模块、明确声明为叶子的 `app.egress` / `app.credentials`
+   （网络出口过滤 / 密钥擦除）、标准库、`httpx`、`yaml`（配置解析）与仅登录助手使用的 `segno`。**白名单之外的一切 `app.*` 都算反向依赖**，
    例如 `app.collab`、`app.im`、`app.settings`、`app.security`（有架构守卫测试）。
 3. **适配器无状态、不碰数据库。** 一次运行所需的一切都从 `AgentContext` 取；解析过程的状态放进 `AgentRun.state`。
 4. **所有可配置项必须声明为 `ConfigField`。** 禁止在 React 里为某个智能体硬编码表单字段。
@@ -70,6 +70,15 @@
     框架层禁止硬编码技能目录或内核配置变量。
 
 ---
+
+## 1.1 写入、运行与回归测试
+
+- 一次跨表写入由一个入口提交。内部函数默认只 flush，失败回滚后用独立会话验证字段、引用及默认项未变。需要分段提交的长任务必须说明每段失败后的恢复方式。
+- 发消息和重生成统一经过 `runtime/service.py:_prepare_turn`。在读取历史、物化工作目录前按对话占用，准备异常、取消和终态必须释放。只有新回复成功提交时才能替换旧回复。
+- 配置引用要说明哪些实时生效、哪些冻结，覆盖修改、禁用、软删除、旧库迁移。快照不复制网关密钥或凭据授权。
+- 主路径错误显式返回。提示、清理等辅助操作降级时注明影响范围并记录脱敏诊断。取消信号必须向上传播。
+- 双端相同的业务逻辑提取到 `frontend/src/lib/`，界面交互留在各自页面。对话排队统一用 `useConversationQueue`。
+- 验证区分通过、跳过和未执行。涉及前端先构建，再启动或重启应用和收集依赖 dist 的测试。不要并行改写正在测试的构建目录。
 
 ## 2. 功能分层与依赖方向
 
@@ -227,8 +236,9 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 ### 3.6 领域模型不变量（`models.py`）
 - `Gateway`（网关，API 密钥的唯一来源）→ `AgentProfile`（智能体：内核 + 网关 + 模型 + 人格 + 技能）
   → `Conversation`（对话绑定一个智能体）。原「角色」与「智能体实例」已合并为 `AgentProfile`。
-- **Conversation 快照 `agent_profile_id`**：智能体改了内核 / 网关 / 模型后，历史对话仍按原智能体复现，
-  别改成实时跟随。
+- **Conversation 的 `agent_profile_id` 是归属引用**。编辑智能体内核、网关或模型之前，由
+  `runtime/profile_snapshot.py` 在同一事务为旧对话冻结 `route_snapshot`。显式换智能体清空旧快照。
+  人格、技能、MCP 与凭据授权实时读取。
 - 外键 `ON DELETE RESTRICT`：**不要**为了"方便"改成级联删除。删智能体 / 删自定义网关走**软删除**
   （写 `deleted_at`，新列登记在 `models.py` 的 `ADDITIVE_COLUMNS`）：实体从所有可选列表消失，
   但历史对话与协作历史照旧可读（历史对话仍能显示当时的名字/头像，也仍可继续）。
@@ -434,8 +444,7 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
    写回登录子进程的 stdin，参考 `builtin/antigravity_login.py`）。
 3. 多账号：内核若只维护「当前这一个」登录态，适配器可以把每次登录的凭据存档成平台侧槽位，
    在 `auth_status()` 的 `accounts` 里列出（`RuntimeAccount`），并覆盖
-   `activate_account()` / `remove_account()`（参考 `builtin/codebuddy_accounts.py`）。切换只影响
-   之后启动的对话，正在跑的不换号。
+   `activate_account()` / `remove_account()`（参考 `builtin/codebuddy_accounts.py`）。同一内核同一槽位可并行。运行期间拒绝冲突切换，指定账号不可用时终止本轮。
 4. 不要把「怎么装」写进 `api/` 或 `runtime/`（框架层不得硬编码包管理器或内核 id）。
 5. 不支持由平台代管的适配器（进程内 API 内核、用户自备的 `custom-cli`）保持 `provisioner = None`，
    卡片副标题会写明「进程内运行」/「自备可执行文件」。

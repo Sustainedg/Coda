@@ -13,6 +13,7 @@ import httpx
 import websockets
 
 from ..base import (
+    close_socket,
     Account,
     Adapter,
     AdapterError,
@@ -244,10 +245,7 @@ class DiscordConnection(ConnectionBase):
         socket = self.socket
         self.socket = None
         if socket is not None:
-            try:
-                await socket.close()
-            except Exception:  # noqa: BLE001 - 已经断开的 socket 关不掉也无所谓
-                pass
+            await close_socket(socket)
 
     # -- 入站 ---------------------------------------------------------------
     async def _on_message(self, data: dict[str, Any]) -> None:

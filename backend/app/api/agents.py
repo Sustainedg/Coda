@@ -32,6 +32,7 @@ from ..models import (
     Credential,
     CustomKernel,
     Gateway,
+    McpIdentity,
     McpServer,
     Skill,
     User,
@@ -168,8 +169,14 @@ async def _skill_briefs(
     return briefs
 
 
-async def _mcp_briefs(profile_id: str, session: AsyncSession) -> list[AgentMcpBrief]:
-    """智能体挂着的 MCP 服务器摘要（只有名字、标识与开关，没有密钥）。"""
+async def _mcp_briefs(
+    profile_id: str, session: AsyncSession, *, viewer: User, hide_identity: bool
+) -> list[AgentMcpBrief]:
+    """智能体挂着的 MCP 服务器摘要（只有名字、标识、开关与身份，没有密钥）。
+
+    ``hide_identity=True`` 时**不带**身份摘要：管理员读别人的智能体时，
+    不能通过这个读模型看到（更不能回写）他人的独立授权。
+    """
     links = (
         await session.execute(
             select(AgentMcpServer)
@@ -184,11 +191,41 @@ async def _mcp_briefs(profile_id: str, session: AsyncSession) -> list[AgentMcpBr
         row.id: row
         for row in (await session.execute(select(McpServer).where(McpServer.id.in_(ids)))).scalars().all()
     }
+    identity_ids = [] if hide_identity else [link.identity_id for link in links if link.identity_id]
+    identities = {
+        row.id: row
+        for row in (
+            (
+                await session.execute(
+                    select(McpIdentity).where(
+                        McpIdentity.id.in_(set(identity_ids)),
+                        McpIdentity.owner_id == owner_id_for(viewer),
+                        McpIdentity.deleted_at.is_(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    } if identity_ids else {}
+    # 身份状态批量算一次（凭据表只查一遍）。
+    states = await mcp_service.identity_states(
+        session,
+        [
+            (identities[link.identity_id], rows[link.mcp_server_id])
+            for link in links
+            if link.identity_id
+            and link.identity_id in identities
+            and link.mcp_server_id in rows
+        ],
+    )
     briefs: list[AgentMcpBrief] = []
-    for mcp_id in ids:
+    for link in links:
+        mcp_id = link.mcp_server_id
         row = rows.get(mcp_id)
         if row is None:
             continue
+        identity = identities.get(link.identity_id) if link.identity_id else None
         briefs.append(
             AgentMcpBrief(
                 id=row.id,
@@ -198,6 +235,17 @@ async def _mcp_briefs(profile_id: str, session: AsyncSession) -> list[AgentMcpBr
                 type_id=row.type_id,
                 available=row.available,
                 enabled=row.enabled,
+                identity_id=(
+                    identity.id if identity is not None and not hide_identity else None
+                ),
+                identity_name=(
+                    identity.name if identity is not None and not hide_identity else None
+                ),
+                identity_state=(
+                    states.get(identity.id)
+                    if identity is not None and not hide_identity
+                    else None
+                ),
             )
         )
     return briefs
@@ -213,6 +261,8 @@ async def _to_read(
     profile: AgentProfile,
     session: AsyncSession,
     availability: Availability | None = None,
+    *,
+    viewer: User,
 ) -> AgentProfileRead:
     type_name = runtime = None
     try:
@@ -222,8 +272,13 @@ async def _to_read(
         availability = None
     gateway = await _gateway_for(profile, session)
     briefs = await _skill_briefs(profile.id, session, profile.owner_id)
-    mcp_briefs = await _mcp_briefs(profile.id, session)
+    # 管理员读别人的智能体时隐藏身份摘要（不能借此看到或回写他人的独立授权）。
+    hide_identity = profile.owner_id != owner_id_for(viewer)
+    mcp_briefs = await _mcp_briefs(
+        profile.id, session, viewer=viewer, hide_identity=hide_identity
+    )
     credentials = await _credential_briefs(profile.id, session)
+    identity_support, identity_reason = mcp_service.identity_support_for(profile.type_id)
     return AgentProfileRead(
         id=profile.id,
         name=profile.name,
@@ -262,6 +317,11 @@ async def _to_read(
         skills=briefs,
         mcp_ids=[brief.id for brief in mcp_briefs],
         mcp_servers=mcp_briefs,
+        # 分配版本：双向整表编辑用它做条件更新（缺字段会让前端整包 PATCH 静默清空）。
+        mcp_revision=int(profile.mcp_revision or 0),
+        # 这个内核能不能用「独立身份」：能力判断只有适配器一处来源。
+        mcp_identity_support=identity_support,
+        mcp_identity_reason=identity_reason,
     )
 
 
@@ -374,7 +434,10 @@ async def list_agents(
     # 已有分组名（去重、排序）：编辑表单的「分组」输入框点开时给这些快捷选项。
     groups = sorted({row.group_name for row in rows if row.group_name})
     return {
-        "items": [(await _to_read(row, session, statuses.get(row.type_id))).model_dump() for row in rows],
+        "items": [
+            (await _to_read(row, session, statuses.get(row.type_id), viewer=user)).model_dump()
+            for row in rows
+        ],
         "groups": groups,
     }
 
@@ -449,7 +512,7 @@ async def create_agent(
     await session.refresh(profile)
     _warn_memory_length(profile)
     statuses = await availability_service.for_types([profile.type_id])
-    return (await _to_read(profile, session, statuses.get(profile.type_id))).model_dump()
+    return (await _to_read(profile, session, statuses.get(profile.type_id), viewer=user)).model_dump()
 
 
 @router.get("/{profile_id}")
@@ -461,7 +524,9 @@ async def get_agent(
     profile = await _active_profile(profile_id, session)
     require_owned(profile, user)
     statuses = await availability_service.for_types([profile.type_id])
-    return (await _to_read(profile, session, statuses.get(profile.type_id))).model_dump()
+    return (
+        await _to_read(profile, session, statuses.get(profile.type_id), viewer=user)
+    ).model_dump()
 
 
 @router.patch("/{profile_id}")
@@ -580,7 +645,7 @@ async def update_agent(
     await session.refresh(profile)
     _warn_memory_length(profile)
     statuses = await availability_service.for_types([profile.type_id])
-    return (await _to_read(profile, session, statuses.get(profile.type_id))).model_dump()
+    return (await _to_read(profile, session, statuses.get(profile.type_id), viewer=user)).model_dump()
 
 
 @router.put("/{profile_id}/avatar")
@@ -613,7 +678,7 @@ async def upload_agent_avatar(
     session.add(profile)
     await session.commit()
     statuses = await availability_service.for_types([profile.type_id])
-    return (await _to_read(profile, session, statuses.get(profile.type_id))).model_dump()
+    return (await _to_read(profile, session, statuses.get(profile.type_id), viewer=user)).model_dump()
 
 
 @router.delete("/{profile_id}/avatar")
@@ -632,7 +697,7 @@ async def delete_agent_avatar(
     await session.commit()
     avatars.remove_avatar(get_settings().data_dir, previous)
     statuses = await availability_service.for_types([profile.type_id])
-    return (await _to_read(profile, session, statuses.get(profile.type_id))).model_dump()
+    return (await _to_read(profile, session, statuses.get(profile.type_id), viewer=user)).model_dump()
 
 
 @router.get("/{profile_id}/avatar")
@@ -737,28 +802,58 @@ async def set_agent_mcp_servers(
 ) -> dict:
     """整表替换智能体挂着的 MCP 服务器（界面已禁止选错内核，这里是服务端兜底）。
 
+    两种请求形态**恰有一项**：
+
+    * ``mcp_ids``（旧）：只有服务 id —— 不能新建、换绑或隐式删除身份；
+    * ``bindings``（新）：服务 + 身份，可以显式指定身份，也可以显式清空。
+
+    ``expected_revision`` 不一致返回 409（并发编辑的乐观锁）。
+
     提交由这个入口统一做：运行层只写关系、不提交，失败时整体回滚。
     """
     profile = await _active_profile(profile_id, session)
     require_owned(profile, user)
+    # 整表替换也能隐式移除授权。先查原绑定和目标集合，保留管理员管理纯共享项的权限。
+    if profile.owner_id != owner_id_for(user):
+        requested = [item.mcp_server_id for item in payload.bindings or []] or payload.mcp_ids or []
+        if await mcp_service.involves_identity(session, profile.id, requested):
+            raise HTTPException(status_code=404, detail="资源不存在或无权访问")
+    owner_id = None if user.role == "admin" else (profile.owner_id or user.id)
+    builtin_owner_id = profile.owner_id or owner_id_for(user)
     try:
-        await mcp_service.set_agent_mcp_servers(
-            session,
-            profile,
-            payload.mcp_ids,
-            owner_id=None if user.role == "admin" else (profile.owner_id or user.id),
-            builtin_owner_id=profile.owner_id or owner_id_for(user),
-        )
+        if payload.bindings is not None:
+            await mcp_service.set_agent_mcp_bindings(
+                session,
+                profile,
+                [
+                    mcp_service.Binding(
+                        item.mcp_server_id, item.identity_id
+                    )
+                    for item in payload.bindings
+                ],
+                owner_id=owner_id,
+                builtin_owner_id=builtin_owner_id,
+                expected_revision=payload.expected_revision,
+            )
+        else:
+            await mcp_service.set_agent_mcp_servers(
+                session,
+                profile,
+                payload.mcp_ids or [],
+                owner_id=owner_id,
+                builtin_owner_id=builtin_owner_id,
+                expected_revision=payload.expected_revision,
+            )
     except mcp_service.McpError as exc:
         await session.rollback()
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
-    except ValueError as exc:
+    except ValueError:
         await session.rollback()
-        raise HTTPException(status_code=422, detail=str(exc)) from None
+        raise HTTPException(status_code=422, detail="MCP 分配参数不合法，请检查后重试") from None
     await session.commit()
     await session.refresh(profile)
     statuses = await availability_service.for_types([profile.type_id])
-    return (await _to_read(profile, session, statuses.get(profile.type_id))).model_dump()
+    return (await _to_read(profile, session, statuses.get(profile.type_id), viewer=user)).model_dump()
 
 
 @router.put("/{profile_id}/skills")
@@ -776,7 +871,7 @@ async def set_agent_skills(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     statuses = await availability_service.for_types([profile.type_id])
-    return (await _to_read(profile, session, statuses.get(profile.type_id))).model_dump()
+    return (await _to_read(profile, session, statuses.get(profile.type_id), viewer=user)).model_dump()
 
 
 @router.post("/{profile_id}/duplicate", status_code=201)
@@ -887,7 +982,7 @@ async def duplicate_agent(
         )
     await session.commit()
     statuses = await availability_service.for_types([clone.type_id])
-    return (await _to_read(clone, session, statuses.get(clone.type_id))).model_dump()
+    return (await _to_read(clone, session, statuses.get(clone.type_id), viewer=user)).model_dump()
 
 
 @router.post("/{profile_id}/test")

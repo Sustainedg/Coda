@@ -1139,6 +1139,28 @@ def _carry_file(home: Path, source_path: str, dest_rel: str, warnings: list[str]
         warnings.append(f"携带内核配置 {dest_rel} 失败：{exc}")
 
 
+def _apply_json_patch(data: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    """把补丁合并进配置字典：字典逐层合并，值为 ``None`` 表示删除对应的键。
+
+    删除语义用于让平台注入的配置覆盖用户本机配置里同名的项：内核读配置文件
+    的优先级高于子进程环境变量，只靠注入环境变量压不住配置里的旧值。
+    """
+    result = dict(data)
+    for key, value in patch.items():
+        if value is None:
+            result.pop(key, None)
+            continue
+        if isinstance(value, dict):
+            existing = result.get(key)
+            merged = _apply_json_patch(existing if isinstance(existing, dict) else {}, value)
+            # 全部都只是删除项、且原配置里没有这一节时，不凭空造出空字典。
+            if merged or isinstance(existing, dict):
+                result[key] = merged
+            continue
+        result[key] = value
+    return result
+
+
 def _patch_json(path: Path, patch: dict[str, Any], warnings: list[str]) -> None:
     data: dict[str, Any] = {}
     if path.is_file():
@@ -1148,13 +1170,7 @@ def _patch_json(path: Path, patch: dict[str, Any], warnings: list[str]) -> None:
         except (OSError, ValueError):
             warnings.append(f"内核配置 {path.name} 无法解析，已按空配置重建")
             data = {}
-    for key, value in patch.items():
-        if isinstance(value, dict) and isinstance(data.get(key), dict):
-            merged = dict(data[key])
-            merged.update(value)
-            data[key] = merged
-        else:
-            data[key] = value
+    data = _apply_json_patch(data, patch)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

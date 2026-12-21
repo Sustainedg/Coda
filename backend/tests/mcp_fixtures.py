@@ -462,8 +462,13 @@ def counting_verifier(subject: str = "PA", instance: str = "https://memora.examp
 
 @pytest_asyncio.fixture
 async def auth_client(monkeypatch):
-    """开启鉴权的测试客户端：每个用户各自带令牌，库每次都重置。"""
+    """开启鉴权的测试客户端：每个用户各自带令牌，库每次都重置。
+
+    ``registration_open`` 也一并打开：宿主机可能把注册关掉（例如桌面壳的环境变量），
+    用例不该依赖外部环境 —— 显式写清楚。
+    """
     monkeypatch.setattr(get_settings(), "auth_enabled", True)
+    monkeypatch.setattr(get_settings(), "registration_open", True)
     await reset_database()
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"

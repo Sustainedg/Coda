@@ -26,7 +26,8 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Protocol, Sequence
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
@@ -111,6 +112,27 @@ class IdentityVerifier(Protocol):
         instance_key: str,
         endpoint_revision: int,
     ) -> IdentityProof: ...
+
+
+#: 只读工厂表，后续内置服务在此显式声明，不接受运行时覆盖或数据库模块路径。
+_VERIFIERS: Mapping[str, Callable[[], IdentityVerifier]] = MappingProxyType({})
+
+
+def _verification_kind(server: McpServer) -> str:
+    """未声明核验的手建服务才可以只录入首枚本地凭据。"""
+    schema = server.auth_schema if isinstance(server.auth_schema, dict) else {}
+    return str(schema.get("verification") or "").strip()
+
+
+def verifier_for(server: McpServer) -> IdentityVerifier | None:
+    """查找核验器；声明需要核验但工厂缺失时拒绝操作。"""
+    kind = _verification_kind(server)
+    if not kind:
+        return None
+    factory = _VERIFIERS.get(kind)
+    if factory is None:
+        raise McpError("这个服务需要核验外部身份，但当前没有可用的核验方式")
+    return factory()
 
 
 # --- 归属与载入 ---------------------------------------------------------------
@@ -279,15 +301,34 @@ def _validate_token(token: object) -> str:
     return normalize_secret(token)
 
 
-def _requires_verification(server: McpServer) -> bool:
-    """这个服务是否**声明**了必须核验外部主体。
+async def _guard_endpoint(
+    session: AsyncSession, owner_id: str | None, server_id: str, revision: int
+) -> None:
+    """外部核验结束后才取得 SQLite 写锁，同时确认端点未被换址、停用或删除。"""
+    result = await session.execute(
+        update(McpServer)
+        .where(
+            McpServer.id == server_id,
+            McpServer.owner_id == owner_id,
+            McpServer.deleted_at.is_(None),
+            McpServer.enabled.is_(True),
+            McpServer.auth_mode == "identity",
+            McpServer.endpoint_revision == revision,
+        )
+        .values(endpoint_revision=revision)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        raise McpError("服务地址或状态已变更，请刷新后重试", status_code=409)
 
-    声明来自服务的 ``auth_schema``（由服务端生成，请求方不得自定）：
-    ``{"kind": "http_bearer"}`` 表示不要求核验；
-    ``{"kind": "http_bearer", "verification": "required"}`` 表示必须核验。
-    """
-    schema = server.auth_schema if isinstance(server.auth_schema, dict) else {}
-    return str(schema.get("verification") or "").lower() == "required"
+
+async def _ensure_endpoint_current(
+    session: AsyncSession, identity: McpIdentity, server: McpServer
+) -> None:
+    """即使凭据已全部退役，也不能把旧身份转接到新地址。"""
+    credentials = await list_credentials(session, identity)
+    if any(item.verified_revision != server.endpoint_revision for item in credentials):
+        raise McpError("服务地址已变更，请解绑旧身份并在新地址重新创建", status_code=409)
 
 
 def _ensure_identity_service(server: McpServer) -> None:
@@ -337,7 +378,7 @@ async def create_identity(
     server = await _load_server(session, owner_id, server_id)
     _ensure_identity_service(server)
     endpoint, instance_key = normalize_endpoint(server.url)
-    requires_verification = _requires_verification(server)
+    requires_verification = bool(_verification_kind(server))
 
     # --- 快照：核验前记下服务版本 ---
     snapshot_revision = int(server.endpoint_revision or 1)
@@ -346,20 +387,13 @@ async def create_identity(
     # --- 外部核验（写事务之外）---
     proof: IdentityProof | None = None
     if verifier is not None:
-        proof = await verifier(
+        proof = await _verify_secret(
+            verifier=verifier,
             endpoint=endpoint,
             secret=secret,
             instance_key=instance_key,
             endpoint_revision=snapshot_revision,
         )
-        if proof is None:
-            raise McpError("核验没有返回结果", status_code=502)
-        if proof.subject_key != proof.subject_key.strip() or not proof.subject_key:
-            raise McpError("核验没有确认外部身份", status_code=502)
-        if proof.instance_key and proof.instance_key != instance_key:
-            raise McpError("核验返回的服务实例与当前地址不一致", status_code=409)
-        if proof.endpoint_revision != snapshot_revision:
-            raise McpError("服务地址已变更，请重新提交", status_code=409)
     elif requires_verification:
         # 声明了必须核验却没有核验器：直接失败，不建「未核实」的身份。
         raise McpError(
@@ -367,12 +401,13 @@ async def create_identity(
         )
 
     # --- 写事务：重新限定归属 / 服务 / 版本 / 可用性 ---
+    await _guard_endpoint(session, owner_id, server_id, snapshot_revision)
     server = await _load_server(session, owner_id, server_id)
     _ensure_identity_service(server)
     if int(server.endpoint_revision or 1) != snapshot_revision:
         raise McpError("服务地址已变更，请重新提交", status_code=409)
     if proof is not None and proof.instance_key:
-        current_endpoint, current_instance = normalize_endpoint(server.url)
+        _, current_instance = normalize_endpoint(server.url)
         if current_instance != instance_key:
             raise McpError("服务地址已变更，请重新提交", status_code=409)
 
@@ -403,7 +438,9 @@ async def create_identity(
         )
         session.add(credential)
         await session.flush()
-    except IntegrityError:
+    except IntegrityError as exc:
+        if "uq_mcp_verified_subject" not in str(exc.orig):
+            raise
         # 唯一约束冲突（同一服务实例上的同一主体已经有身份了）：
         # 回滚后用一句安全的中文映射成 409，不把 SQL 参数带给用户。
         await session.rollback()
@@ -433,18 +470,17 @@ async def update_identity(
     identity = await load_identity(session, owner_id, server_id, identity_id)
     if int(identity.version) != int(version):
         raise McpError("身份已被修改，请刷新后重试", status_code=409)
-    changed = False
-    if name is not None:
-        identity.name = normalize_name(name, label="身份名称", max_length=120)
-        changed = True
+    if name is None and enabled is None:
+        raise McpError("请指定身份名称或启用状态")
+    if name is not None or enabled:
+        server = await _load_server(session, owner_id, server_id)
+        await _ensure_endpoint_current(session, identity, server)
+    label = normalize_name(name, label="身份名称", max_length=120) if name is not None else None
+    await _bump_identity_version(session, identity, version)
+    if label is not None:
+        identity.name = label
     if enabled is not None:
-        identity.enabled = bool(enabled)
-        changed = True
-    if not changed:
-        return identity
-    identity.version = int(identity.version) + 1
-    identity.updated_at = datetime.now(timezone.utc)
-    session.add(identity)
+        identity.enabled = enabled
     await session.flush()
     return identity
 
@@ -465,6 +501,7 @@ async def delete_identity(
     identity = await load_identity(session, owner_id, server_id, identity_id)
     if int(identity.version) != int(version):
         raise McpError("身份已被修改，请刷新后重试", status_code=409)
+    await _bump_identity_version(session, identity, version)
     bindings = await identity_bindings(session, identity)
     if bindings:
         raise McpError(
@@ -478,7 +515,6 @@ async def delete_identity(
         session.add(credential)
     identity.deleted_at = now
     identity.updated_at = now
-    identity.version = int(identity.version) + 1
     session.add(identity)
     await session.flush()
 
@@ -493,22 +529,24 @@ async def _verify_secret(
     secret: str,
     instance_key: str,
     endpoint_revision: int,
-) -> IdentityProof | None:
-    """跑一次核验（没有核验器时返回 ``None``，表示「不核验」）。
+) -> IdentityProof:
+    """校验外部主体与端点，核验器缺失时拒绝执行。
 
     核验器抛出的 :class:`McpError` 原样上抛：超时 / 5xx **不能**被当成
     「主体变了」，更不能因此删掉旧密钥。
     """
     if verifier is None:
-        return None
+        raise McpError("这个服务不支持核验外部身份")
     proof = await verifier(
         endpoint=endpoint,
         secret=secret,
         instance_key=instance_key,
         endpoint_revision=endpoint_revision,
     )
-    if proof is None or not str(proof.subject_key or "").strip():
+    if proof is None or not proof.subject_key or proof.subject_key != proof.subject_key.strip():
         raise McpError("核验没有确认外部身份", status_code=502)
+    if proof.instance_key != instance_key or proof.endpoint_revision != endpoint_revision:
+        raise McpError("核验结果与当前服务地址或版本不匹配，请刷新重试", status_code=409)
     return proof
 
 
@@ -542,6 +580,7 @@ async def add_credential(
         raise McpError(
             "这个身份还没有核验过外部主体，不能添加第二枚凭据", status_code=422
         )
+    await _ensure_endpoint_current(session, identity, server)
     credential_label = normalize_name(label, label="凭据标签", max_length=80)
     secret = _validate_token(token)
     expiry = normalize_expiry(expires_at)
@@ -561,10 +600,11 @@ async def add_credential(
         instance_key=instance_key,
         endpoint_revision=snapshot_revision,
     )
-    if proof is not None and proof.subject_key != expected_subject:
+    if proof.subject_key != expected_subject:
         raise McpError("这枚凭据属于另一个主体，不能加到这个身份上", status_code=409)
 
     # 写事务：重新限定归属 / 服务 / 版本 / 端点版本。
+    await _guard_endpoint(session, owner_id, server_id, snapshot_revision)
     identity = await load_identity(session, owner_id, server_id, identity_id)
     server = await _load_server(session, owner_id, server_id)
     if int(identity.version) != int(version):
@@ -587,28 +627,26 @@ async def add_credential(
         status=CREDENTIAL_STANDBY,
         expires_at=expiry,
         verified_revision=snapshot_revision,
-        verified_at=proof.verified_at if proof is not None else now,
+        verified_at=proof.verified_at,
         created_at=now,
     )
     session.add(credential)
-    try:
-        await session.flush()
-    except IntegrityError:
-        await session.rollback()
-        raise McpError("这枚凭据已经录入过了", status_code=409) from None
-    await _bump_identity_version(session, identity_id, version)
+    await session.flush()
+    await _bump_identity_version(session, identity, version)
     return credential
 
 
 async def _bump_identity_version(
-    session: AsyncSession, identity_id: str, expected_version: int
+    session: AsyncSession, identity: McpIdentity, expected_version: int
 ) -> None:
     """条件递增身份版本：命中不到就是别人抢先改了 → 409。"""
     now = datetime.now(timezone.utc)
     result = await session.execute(
         update(McpIdentity)
         .where(
-            McpIdentity.id == identity_id,
+            McpIdentity.id == identity.id,
+            McpIdentity.owner_id == identity.owner_id,
+            McpIdentity.mcp_server_id == identity.mcp_server_id,
             McpIdentity.version == expected_version,
             McpIdentity.deleted_at.is_(None),
         )
@@ -687,9 +725,16 @@ async def activate_credential(
         raise McpError("这枚凭据已经退役，不能激活", status_code=422)
     if credential.expires_at is not None and credential.expires_at <= datetime.now(timezone.utc):
         raise McpError("这枚凭据已过期，不能激活", status_code=422)
+    _ensure_identity_service(server)
+    if not identity.enabled:
+        raise McpError("这个身份已停用，请先启用再激活凭据", status_code=409)
+    if credential.verified_revision != server.endpoint_revision:
+        raise McpError("服务地址已变更，请解绑旧身份并在新地址重新创建", status_code=409)
     if credential.status == CREDENTIAL_ACTIVE:
         return identity  # 无变化：直接返回当前结果
 
+    if verifier is None or not identity.subject_key:
+        raise McpError("这个服务不支持核验外部身份")
     endpoint, instance_key = normalize_endpoint(server.url)
     snapshot_revision = int(server.endpoint_revision or 1)
     secret = decrypt(credential.secret_encrypted)
@@ -705,10 +750,11 @@ async def activate_credential(
         instance_key=instance_key,
         endpoint_revision=snapshot_revision,
     )
-    if proof is not None and proof.subject_key != expected_subject:
+    if proof.subject_key != expected_subject:
         raise McpError("这枚凭据属于另一个主体，不能激活", status_code=409)
 
     # 写事务：条件更新保证「同一时刻只有一个赢家」。
+    await _guard_endpoint(session, owner_id, server_id, snapshot_revision)
     identity = await load_identity(session, owner_id, server_id, identity_id)
     server = await _load_server(session, owner_id, server_id)
     if int(identity.version) != int(version):
@@ -739,7 +785,7 @@ async def activate_credential(
         if promoted.rowcount != 1:
             raise McpError("身份已被修改，请刷新后重试", status_code=409)
         await session.flush()
-        await _bump_identity_version(session, identity_id, version)
+        await _bump_identity_version(session, identity, version)
     except McpError:
         await session.rollback()
         raise
@@ -772,7 +818,7 @@ async def retire_credential(
     credential.retired_at = now
     session.add(credential)
     await session.flush()
-    await _bump_identity_version(session, identity_id, version)
+    await _bump_identity_version(session, identity, version)
     return await session.get(McpIdentity, identity_id)
 
 
@@ -800,6 +846,9 @@ async def verify_identity(
     if int(identity.version) != int(version):
         raise McpError("身份已被修改，请刷新后重试", status_code=409)
     credential = await current_credential(session, identity, server=server)
+    if verifier is None or not identity.subject_key:
+        raise McpError("这个服务不支持核验外部身份")
+    _ensure_identity_service(server)
     endpoint, instance_key = normalize_endpoint(server.url)
     snapshot_revision = int(server.endpoint_revision or 1)
     secret = decrypt(credential.secret_encrypted)
@@ -816,12 +865,11 @@ async def verify_identity(
         instance_key=instance_key,
         endpoint_revision=snapshot_revision,
     )
-    if proof is None:
-        raise McpError("这个服务不支持核验外部身份", status_code=422)
     projects = tuple(proof.projects)
 
     now = datetime.now(timezone.utc)
     # 写事务：重新限定归属 / 服务 / 版本 / 端点版本。
+    await _guard_endpoint(session, owner_id, server_id, snapshot_revision)
     identity = await load_identity(session, owner_id, server_id, identity_id)
     server = await _load_server(session, owner_id, server_id)
     if int(identity.version) != int(version):
@@ -848,6 +896,8 @@ async def verify_identity(
                 update(McpIdentity)
                 .where(
                     McpIdentity.id == identity_id,
+                    McpIdentity.owner_id == owner_id,
+                    McpIdentity.mcp_server_id == server_id,
                     McpIdentity.version == version,
                     McpIdentity.deleted_at.is_(None),
                 )
@@ -870,7 +920,7 @@ async def verify_identity(
     credential.verified_revision = snapshot_revision
     session.add(credential)
     await session.flush()
-    await _bump_identity_version(session, identity_id, version)
+    await _bump_identity_version(session, identity, version)
     return await session.get(McpIdentity, identity_id), projects
 
 
@@ -901,11 +951,21 @@ async def change_endpoint(
     normalized, _origin = normalize_endpoint(url)
     if normalized == (server.url or "").strip():
         return server  # 规范化结果相同：不必失效
-    server.url = normalized
-    server.endpoint_revision = int(server.endpoint_revision or 1) + 1
-    server.updated_at = datetime.now(timezone.utc)
-    session.add(server)
-    await session.flush()
+    result = await session.execute(
+        update(McpServer)
+        .where(
+            McpServer.id == server_id,
+            McpServer.owner_id == owner_id,
+            McpServer.deleted_at.is_(None),
+            McpServer.endpoint_revision == expected_endpoint_revision,
+        )
+        .values(
+            url=normalized, endpoint_revision=expected_endpoint_revision + 1,
+            updated_at=datetime.now(timezone.utc),
+        )
+    )
+    if result.rowcount != 1:
+        raise McpError("服务地址已被修改，请刷新后重试", status_code=409)
     return server
 
 

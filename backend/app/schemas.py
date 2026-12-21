@@ -4,7 +4,14 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 
 
 # --- 网关 -------------------------------------------------------------------
@@ -223,6 +230,11 @@ class AgentMcpBrief(BaseModel):
     type_id: str | None = None
     available: bool = True
     enabled: bool = True
+    #: 这一项绑的是哪个**独立身份**（共享服务为空）。
+    identity_id: str | None = None
+    identity_name: str | None = None
+    #: 身份状态：endpoint_changed / disabled / needs_key / unverified / ready
+    identity_state: str | None = None
 
 
 class AgentProfileRead(BaseModel):
@@ -270,6 +282,11 @@ class AgentProfileRead(BaseModel):
     skills: list[AgentSkillBrief] = Field(default_factory=list)
     mcp_ids: list[str] = Field(default_factory=list)
     mcp_servers: list[AgentMcpBrief] = Field(default_factory=list)
+    #: MCP 分配的并发检测版本：双向整表编辑用它做条件更新。
+    mcp_revision: int = 0
+    #: 这个内核能不能用「独立身份」：supported / unsupported / unknown
+    mcp_identity_support: str = "unknown"
+    mcp_identity_reason: str | None = None
 
 
 class AgentTestResult(BaseModel):
@@ -284,10 +301,47 @@ class AgentSkillsUpdate(BaseModel):
     skill_ids: list[str] = Field(default_factory=list)
 
 
-class AgentMcpUpdate(BaseModel):
-    """整表替换智能体的 MCP 分配。"""
+class AgentMcpBinding(BaseModel):
+    """一项绑定：一个 MCP 服务 + 可选的**独立身份**。
 
-    mcp_ids: list[str] = Field(default_factory=list)
+    绑定指向**身份**，绝不指向「当前那枚 Token」——换钥只改身份里的凭据。
+    共享服务的 ``identity_id`` 必须为空。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mcp_server_id: str = Field(min_length=1, max_length=200)
+    identity_id: str | None = Field(default=None, max_length=64)
+
+
+class AgentMcpUpdate(BaseModel):
+    """整表替换智能体的 MCP 分配。
+
+    ``mcp_ids``（旧形态：服务 id 数组）与 ``bindings``（新形态：服务 + 身份）
+    **必须且只能传一项**：两个都传、都不传、或传 ``null`` 都算非法 ——
+    缺省绝不能被当成「清空分配」。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mcp_ids: list[str] | None = None
+    bindings: list[AgentMcpBinding] | None = None
+    #: 分配版本（并发检测）；新客户端必须带上，旧客户端可不带。
+    expected_revision: int | None = Field(default=None, ge=0, strict=True)
+
+    @model_validator(mode="after")
+    def _exactly_one_form(self) -> "AgentMcpUpdate":
+        if "expected_revision" in self.model_fields_set and self.expected_revision is None:
+            raise ValueError("分配版本不能为 null")
+        has_ids = "mcp_ids" in self.model_fields_set
+        has_bindings = "bindings" in self.model_fields_set
+        if has_ids == has_bindings:
+            raise ValueError("mcp_ids 与 bindings 必须且只能传一项")
+        if has_ids and self.mcp_ids is None:
+            raise ValueError("mcp_ids 不能是 null")
+        if has_bindings and self.bindings is None:
+            raise ValueError("bindings 不能是 null")
+        return self
 
 
 class RuntimeAction(BaseModel):
@@ -453,6 +507,9 @@ class SkillHubUninstallIn(BaseModel):
 class McpServerCreate(BaseModel):
     """新建一个「平台通用」的 MCP 服务器（可分配给任意内核的智能体）。"""
 
+    #: 多余字段一律拒绝：请求方不得自定绑定策略、核验方式、内置标记、归属或版本。
+    model_config = ConfigDict(extra="forbid")
+
     name: str
     slug: str | None = None
     description: str | None = None
@@ -465,10 +522,15 @@ class McpServerCreate(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     headers: dict[str, str] = Field(default_factory=dict)
     enabled: bool = True
+    #: 认证模式：shared（共享材料）/ none（不配鉴权）/ identity（独立身份）。
+    #: 服务端据此生成 ``auth_schema`` 与绑定策略，请求方不能自定别的东西。
+    auth_mode: Literal["shared", "none", "identity"] = "shared"
 
 
 class McpServerUpdate(BaseModel):
     """更新一个平台通用的 MCP 服务器；留空的值表示不改（界面回显的是掩码）。"""
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str | None = None
     slug: str | None = None
@@ -480,6 +542,12 @@ class McpServerUpdate(BaseModel):
     env: dict[str, str] | None = None
     headers: dict[str, str] | None = None
     enabled: bool | None = None
+    #: 认证模式**已保存后锁定**：要换认证方式请新建一个服务并改绑（旧项自行清理）。
+    auth_mode: Literal["shared", "none", "identity"] | None = None
+    #: 换址要带的旧端点版本（不一致返回 409）。
+    expected_endpoint_revision: int | None = None
+    #: 换址必须明确确认（否则 409）。
+    confirm_endpoint_change: bool = False
 
 
 class McpBuiltinParamRead(BaseModel):
@@ -529,6 +597,20 @@ class McpServerRead(BaseModel):
     builtin_key: str | None = None
     #: 内置服务器要用户填写的参数说明；普通服务器为空数组
     builtin_params: list[McpBuiltinParamRead] = Field(default_factory=list)
+    #: 认证模式：shared（共享材料）/ none（不配鉴权）/ identity（独立身份）
+    auth_mode: str = "shared"
+    #: 服务端生成的认证形状（例如 ``{"kind": "http_bearer"}``）；请求方不得自定
+    auth_schema: dict[str, Any] = Field(default_factory=dict)
+    #: 绑定策略：reusable（可复用）/ exclusive（独占身份）
+    binding_policy: str = "reusable"
+    #: 端点版本：换址一次 +1，凭据据此判断自己是否已失效
+    endpoint_revision: int = 1
+    #: 能不能改地址（换址要带旧版本并明确确认）
+    endpoint_editable: bool = False
+    #: 这个服务能不能核验外部主体（普通手建服务为 False）
+    supports_verification: bool = False
+    #: 这一项声明的知识库提供方；普通服务为空
+    memory_provider: str | None = None
 
 
 class McpServerDetail(McpServerRead):
@@ -543,6 +625,134 @@ class McpRescanResult(BaseModel):
     updated: int = 0
     missing: int = 0
     total: int = 0
+
+
+# --- MCP 独立身份 ------------------------------------------------------------
+#
+# 「服务 / 身份 / 凭据 / 绑定」四者分离：这里只描述**接口形状**，
+# 秘密一律用 SecretStr，只在受控边界（运行层）取原值。
+
+
+class McpIdentityCreate(BaseModel):
+    """新建一个身份，并录入它的**第一枚**凭据。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    label: str = Field(min_length=1, max_length=80)
+    #: 原始令牌：只用于这一次提交，绝不回显。
+    token: SecretStr
+    #: 过期时间（带时区的时刻）。
+    expires_at: datetime | None = None
+
+
+class McpIdentityUpdate(BaseModel):
+    """改身份的名字或启用状态（只允许这两项）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: 当前身份版本；不一致返回 409。
+    version: int = Field(ge=1)
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    enabled: bool | None = None
+
+    @model_validator(mode="after")
+    def _at_least_one_field(self) -> "McpIdentityUpdate":
+        for key in ("name", "enabled"):
+            if key in self.model_fields_set and getattr(self, key) is None:
+                raise ValueError("身份名称和启用状态不能为 null")
+        if "name" not in self.model_fields_set and "enabled" not in self.model_fields_set:
+            raise ValueError("至少要改一项（name 或 enabled）")
+        return self
+
+
+class McpCredentialCreate(BaseModel):
+    """补录一枚凭据（同主体的新钥匙；提交后为「待用」）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: 当前身份版本；不一致返回 409。
+    version: int = Field(ge=1)
+    label: str = Field(min_length=1, max_length=80)
+    token: SecretStr
+    expires_at: datetime | None = None
+
+
+class McpVersionRequest(BaseModel):
+    """只带版本号的请求（激活凭据 / 显式重验）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1)
+
+
+class McpCredentialRead(BaseModel):
+    """一枚凭据的对外投影：固定掩码，绝不为展示解密。"""
+
+    id: str
+    label: str
+    mask: str = "••••••••"
+    #: active（当前生效）/ standby（待用）/ retired（已退役）
+    status: str
+    expires_at: datetime | None = None
+    verified_at: datetime | None = None
+    created_at: datetime
+    retired_at: datetime | None = None
+
+
+class McpIdentityBindingRead(BaseModel):
+    """占用这个身份的智能体（只含本人的）。"""
+
+    profile_id: str
+    name: str
+    #: 智能体是否已软删（占用仍要本人显式解除）
+    deleted: bool = False
+    mcp_revision: int = 0
+
+
+class McpIdentityRead(BaseModel):
+    """一个身份的对外投影。"""
+
+    id: str
+    mcp_server_id: str
+    name: str
+    enabled: bool = True
+    version: int = 1
+    #: endpoint_changed / disabled / needs_key / unverified / ready
+    state: str
+    verified_at: datetime | None = None
+    updated_at: datetime
+    active_credential: McpCredentialRead | None = None
+    bindings: list[McpIdentityBindingRead] = Field(default_factory=list)
+
+
+class McpIdentityListRead(BaseModel):
+    """某个服务下的身份列表。"""
+
+    items: list[McpIdentityRead] = Field(default_factory=list)
+
+
+class McpCredentialListRead(BaseModel):
+    """某个身份下的凭据列表（附当前身份版本）。"""
+
+    version: int
+    items: list[McpCredentialRead] = Field(default_factory=list)
+
+
+class McpIdentityProjectRead(BaseModel):
+    """一次核验里看到的项目摘要（只读，不落库）。"""
+
+    id: str
+    name: str
+    visibility: str
+    access: str
+
+
+class McpIdentityVerifyRead(BaseModel):
+    """显式重验的结果：身份 + 本次看到的项目摘要。"""
+
+    identity: McpIdentityRead
+    projects: list[McpIdentityProjectRead] = Field(default_factory=list)
 
 
 # --- 对话 -------------------------------------------------------------------

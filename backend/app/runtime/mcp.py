@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from sqlalchemy import delete, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -60,6 +61,7 @@ from .isolation import ensure_home, home_for, note_fresh_home, safe_relative
 from .mcp_common import Binding, McpError, normalize_endpoint, owner_key
 from . import mcp_secrets
 from .mcp_execution import (
+    AUTH_IDENTITY, AUTH_NONE, AUTH_SHARED,
     McpScenario, McpScope, McpSelection, PrepareOne, PrepareReader, prepare_connections,
     prepare_native, resolve_bindings,
 )
@@ -123,7 +125,7 @@ def _clean_pairs(raw: Any, *, kind: str) -> dict[str, str]:
                 if kind == "env"
                 else "请求头名只能由字母、数字与 !#$%&'*+.^_`|~- 组成（例如 Authorization）"
             )
-            raise McpError(f"{'环境变量' if kind == 'env' else '请求头'}名「{key}」不合法：{hint}")
+            raise McpError(f"{'环境变量' if kind == 'env' else '请求头'}名不合法：{hint}")
         cleaned[name] = str(value)
     return cleaned
 
@@ -166,6 +168,54 @@ def _normalize_connection(transport: str, command: Any, url: Any) -> tuple[str |
     if not url.startswith(("http://", "https://")):
         raise McpError("服务器地址必须以 http:// 或 https:// 开头")
     return None, url
+
+
+def _ensure_auth_mode_shape(
+    auth_mode: str,
+    *,
+    transport: str,
+    command: Any,
+    args: Any,
+    env: Any,
+    headers: Any,
+    url: Any,
+) -> None:
+    """按认证模式校验「服务行」本身。
+
+    * ``identity``：只开放 **HTTP + Bearer**。服务行不接受 env / headers /
+      command / args —— 凭据一律在「MCP」页按身份单独录入；
+    * ``none``：不配置任何鉴权材料；
+    * ``shared``：沿用升级前的形态（env / headers 都收）。
+    """
+    if auth_mode == AUTH_IDENTITY:
+        if transport != "http":
+            raise McpError("独立身份服务目前只支持 HTTP 传输", status_code=422)
+        if command or args:
+            raise McpError("独立身份服务不接受启动命令", status_code=422)
+        if env:
+            raise McpError(
+                "独立身份服务不接受环境变量：凭据请在「MCP」页按身份单独录入",
+                status_code=422,
+            )
+        if headers:
+            raise McpError(
+                "独立身份服务不接受请求头：凭据请在「MCP」页按身份单独录入",
+                status_code=422,
+            )
+        if not str(url or "").strip():
+            raise McpError("独立身份服务需要填写服务器地址", status_code=422)
+    elif auth_mode == AUTH_NONE:
+        if env or headers:
+            raise McpError("无鉴权服务不能配置环境变量或请求头", status_code=422)
+
+
+def _auth_schema_for(auth_mode: str) -> dict[str, Any]:
+    """服务端生成认证形状：请求方不得自定。"""
+    if auth_mode == AUTH_IDENTITY:
+        return {"kind": "http_bearer"}
+    if auth_mode == AUTH_NONE:
+        return {"kind": "none"}
+    return {}
 
 
 async def _slug_conflict(
@@ -636,18 +686,46 @@ async def create_row(
     headers: Mapping[str, str] | None = None,
     enabled: bool = True,
     owner_id: str | None = None,
+    auth_mode: str = AUTH_SHARED,
+    commit: bool = True,
 ) -> McpServer:
-    """新建一个「平台通用」的 MCP 服务器（可分配给任意内核的智能体）。"""
+    """新建一个「平台通用」的 MCP 服务器（可分配给任意内核的智能体）。
+
+    ``auth_mode`` 决定这一行的**形状**：
+
+    * ``shared``（默认）：与升级前完全一致；
+    * ``none``：不配置任何鉴权材料；
+    * ``identity``：只开放 HTTP + Bearer；``auth_schema`` 与绑定策略由**服务端**
+      生成，请求方不能自定。
+
+    ``commit=False`` 时只 flush，提交由 HTTP 入口统一做（跨表写入要在同一事务里）。
+    """
     label = (name or "").strip()
     if not label:
         raise McpError("请给这个 MCP 服务器起个名字")
+    mode = str(auth_mode or AUTH_SHARED).strip().lower()
+    if mode not in (AUTH_SHARED, AUTH_NONE, AUTH_IDENTITY):
+        raise McpError("认证方式无法识别，请重新选择", status_code=422)
     key = safe_slug(slug or label)
     if key is None:
         raise McpError("服务器标识不合法：请使用字母、数字、下划线、点或连字符")
     if await _slug_conflict(session, key, owner_id=owner_id):
         raise McpError(f"已经有一个叫「{key}」的 MCP 服务器了，请换一个名字", status_code=409)
     normalized_transport = _normalize_transport(transport)
+    _ensure_auth_mode_shape(
+        mode,
+        transport=normalized_transport,
+        command=command,
+        args=args,
+        env=env,
+        headers=headers,
+        url=url,
+    )
     normalized_command, normalized_url = _normalize_connection(normalized_transport, command, url)
+    if mode == AUTH_IDENTITY:
+        # 独立身份的地址按「端点」规范化：拒绝 userinfo / query / fragment，
+        # 只允许 https（回环地址可用 http）。
+        normalized_url, _origin = normalize_endpoint(normalized_url)
     now = datetime.now(timezone.utc)
     row = McpServer(
         id=f"mcp-{os.urandom(8).hex()}",
@@ -667,10 +745,18 @@ async def create_row(
         discovered_at=now,
         updated_at=now,
         owner_id=owner_id,
+        auth_mode=mode,
+        auth_schema=_auth_schema_for(mode),
+        # 绑定策略由服务端按服务类型决定：手建的普通身份服务可复用。
+        binding_policy="reusable",
+        endpoint_revision=1,
     )
     session.add(row)
-    await session.commit()
-    await session.refresh(row)
+    if commit:
+        await session.commit()
+        await session.refresh(row)
+    else:
+        await session.flush()
     return row
 
 
@@ -689,11 +775,26 @@ async def update_row(
     headers: Mapping[str, str] | None = None,
     enabled: bool | None = None,
     owner_id: str | None = None,
+    commit: bool = True,
 ) -> McpServer:
-    """更新一个平台通用的 MCP 服务器（扫描来的服务器不可改，调用方先拦）。"""
+    """更新一个平台通用的 MCP 服务器（扫描来的服务器不可改，调用方先拦）。
+
+    ``commit=False`` 时只 flush —— 涉及身份的跨表写入（换址）要在同一事务里提交。
+    """
     _ensure_editable(row)
     if row.builtin_key:
         _ensure_builtin_connection(row, transport=transport, command=command, args=args, url=url)
+    if row.auth_mode in (AUTH_IDENTITY, AUTH_NONE):
+        # 创建与编辑共用同一规则，避免无鉴权服务在编辑时写入秘密。
+        _ensure_auth_mode_shape(
+            row.auth_mode,
+            transport=_normalize_transport(transport if transport is not None else row.transport),
+            command=command if command is not None else row.command,
+            args=args if args is not None else row.args,
+            env=env,
+            headers=headers,
+            url=url if url is not None else row.url,
+        )
     label = (name or row.name).strip()
     if not label:
         raise McpError("请给这个 MCP 服务器起个名字")
@@ -729,6 +830,9 @@ async def update_row(
         row.enabled = bool(enabled)
     row.updated_at = datetime.now(timezone.utc)
     session.add(row)
+    if not commit:
+        await session.flush()
+        return row
     await session.commit()
     await session.refresh(row)
     if row.builtin_key:
@@ -755,10 +859,38 @@ async def delete_row(session: AsyncSession, row: McpServer) -> None:
     """软删除一个平台通用的 MCP 服务器（历史对话与协作历史照旧可读）。
 
     内置服务器不提供删除：它随平台分发，删了下次启动还会被播种回来。
+
+    **有身份或被分配的服务不许删**：身份带着本人的授权（外键还是 RESTRICT），
+    删服务会连带影响别人的占用。调用方应先解除分配、清理身份。
     """
     _ensure_editable(row)
     if row.builtin_key:
         raise McpError("内置 MCP 服务器不能删除；不需要时停用即可", status_code=403)
+    identities = (
+        await session.execute(
+            select(McpIdentity.id)
+            .where(McpIdentity.mcp_server_id == row.id, McpIdentity.deleted_at.is_(None))
+            .limit(1)
+        )
+    ).first()
+    if identities is not None:
+        raise McpError(
+            "这个服务下还有独立身份，请先在「MCP」页删除身份再删除服务",
+            status_code=409,
+        )
+    links = (
+        await session.execute(
+            select(AgentMcpServer.agent_profile_id)
+            .join(AgentProfile, AgentProfile.id == AgentMcpServer.agent_profile_id)
+            .where(
+                AgentMcpServer.mcp_server_id == row.id,
+                AgentProfile.deleted_at.is_(None),
+            )
+            .limit(1)
+        )
+    ).first()
+    if links is not None:
+        raise McpError("还有智能体挂着这个 MCP 服务器，请先解除分配再删除", status_code=409)
     row.deleted_at = datetime.now(timezone.utc)
     row.updated_at = row.deleted_at
     session.add(row)
@@ -831,17 +963,11 @@ async def list_rows(
         else:
             statement = statement.where(McpServer.owner_id == owner_id)
     if scope_builtins:
-        # 内置服务器按用户各播种一份：列表里只回当前用户自己的那一份。
-        # 管理员仍可看别人的自定义服务器与扫描项，但内置项不跨用户展示
-        # （否则 3 个用户 × 2 个内置项会变成 6 条，且 PAT 配置容易串号）。
-        if builtin_owner_id is None:
-            statement = statement.where(
-                McpServer.builtin_key.is_(None) | McpServer.owner_id.is_(None)
-            )
-        else:
-            statement = statement.where(
-                McpServer.builtin_key.is_(None) | (McpServer.owner_id == builtin_owner_id)
-            )
+        # 内置项和独立身份服务均只归本人，管理员只在普通共享项上保留全局视图。
+        statement = statement.where(
+            ((McpServer.builtin_key.is_(None)) & (McpServer.auth_mode != AUTH_IDENTITY))
+            | (McpServer.owner_id == builtin_owner_id)
+        )
     if type_id:
         statement = statement.where(McpServer.type_id == type_id)
     if source_kind:
@@ -876,7 +1002,12 @@ async def usage_counts(session: AsyncSession, owner_id: str | None = None) -> di
     statement = (
         select(AgentMcpServer.mcp_server_id)
         .join(AgentProfile, AgentProfile.id == AgentMcpServer.agent_profile_id)
-        .where(AgentProfile.deleted_at.is_(None))
+        .join(McpServer, McpServer.id == AgentMcpServer.mcp_server_id)
+        .where(
+            AgentProfile.deleted_at.is_(None),
+            (McpServer.auth_mode != AUTH_IDENTITY)
+            | AgentProfile.owner_id.is_not_distinct_from(McpServer.owner_id),
+        )
     )
     if owner_id is not None:
         statement = statement.where(AgentProfile.owner_id == owner_id)
@@ -898,6 +1029,20 @@ async def agents_using(session: AsyncSession, mcp_id: str) -> list[AgentProfile]
 
 
 # --- 分配 -------------------------------------------------------------------
+
+
+async def involves_identity(
+    session: AsyncSession, profile_id: str, requested: Sequence[str]
+) -> bool:
+    """跨用户整表写入时，原有或新选的独立授权都受严格归属保护。"""
+    existing = select(AgentMcpServer).where(
+        AgentMcpServer.agent_profile_id == profile_id,
+        AgentMcpServer.identity_id.is_not(None),
+    )
+    target = select(McpServer).where(
+        McpServer.id.in_(requested), McpServer.auth_mode == AUTH_IDENTITY,
+    )
+    return bool(await session.scalar(select(existing.exists() | target.exists())))
 
 
 async def agent_mcp_ids(session: AsyncSession, profile_id: str) -> list[str]:
@@ -1012,6 +1157,8 @@ async def _ensure_identity_usable(
     session: AsyncSession, identity: McpIdentity, server: McpServer
 ) -> None:
     """新分配的身份必须**现在就能用**：启用、有生效的凭据、地址没变。"""
+    if not server.enabled or not server.available:
+        raise McpError("这个服务已停用或不可用，请先检查服务配置", status_code=422)
     if not identity.enabled:
         raise McpError(f"身份「{identity.name}」已停用，不能分配", status_code=422)
     credential = (
@@ -1075,6 +1222,10 @@ async def _resolve_bindings(
         row = await get_row(session, mcp_id)
         if row is None:
             raise McpError(f"MCP 服务器不存在：{mcp_id}", status_code=422)
+        if row.auth_mode == AUTH_IDENTITY and (
+            row.owner_id != profile.owner_id or (owner_id is not None and row.owner_id != owner_id)
+        ):
+            raise McpError("资源不存在或无权访问", status_code=404)
         preset = builtin_by_key(row.builtin_key)
         if preset is not None and not preset.assignable:
             raise McpError(
@@ -1128,7 +1279,8 @@ async def _resolve_bindings(
             if not unchanged:
                 # 新分配：身份必须现在就能用。
                 await _ensure_identity_usable(session, identity, row)
-                await _ensure_exclusive_free(session, identity_id, profile.id)
+                if row.binding_policy == "exclusive":
+                    await _ensure_exclusive_free(session, identity_id, profile.id)
         elif row.auth_mode == "identity":
             # 身份服务必须带身份：沿用原有的那一个，或由调用方显式拒绝。
             if link is None or not link.identity_id:
@@ -1148,6 +1300,7 @@ async def replace_bindings(
     owner_id: str | None = None,
     builtin_owner_id: str | None = None,
     expected_revision: int | None = None,
+    allow_deleted: bool = False,
 ) -> list[Binding]:
     """按目标集合**差量**替换智能体的 MCP 绑定；返回最终写入的绑定。
 
@@ -1155,6 +1308,9 @@ async def replace_bindings(
     * 只删除被移除的关系、只改身份或位置变了的关系，再按输入顺序写位置；
     * 每次**有效**变更只递增一次 ``mcp_revision``（用条件更新做并发保护）；
     * 本函数**不提交**：提交由入口统一做。
+
+    ``allow_deleted=True`` 只给「解除**已软删**智能体的占用」用：那种情况下
+    智能体本身已经删除，条件更新不能再要求 ``deleted_at IS NULL``。
     """
     existing = await _existing_links(session, profile.id)
     current_revision = int(profile.mcp_revision or 0)
@@ -1171,57 +1327,67 @@ async def replace_bindings(
     )
 
     existing_by_server = {link.mcp_server_id: link for link in existing}
-    target_servers = {item.mcp_server_id for item in resolved}
-    changed = False
-    for link in existing:
-        if link.mcp_server_id not in target_servers:
-            await session.delete(link)
-            changed = True
-    await session.flush()
-
-    for position, item in enumerate(resolved):
-        exclusive = await _binding_is_exclusive(session, item.mcp_server_id)
-        link = existing_by_server.get(item.mcp_server_id)
-        if link is None:
-            session.add(
-                AgentMcpServer(
-                    agent_profile_id=profile.id,
-                    mcp_server_id=item.mcp_server_id,
-                    position=position,
-                    identity_id=item.identity_id,
-                    exclusive=exclusive,
-                )
-            )
-            changed = True
-            continue
-        if (
-            link.identity_id != item.identity_id
-            or link.position != position
-            or link.exclusive != exclusive
-        ):
-            link.identity_id = item.identity_id
-            link.position = position
-            link.exclusive = exclusive
-            session.add(link)
-            changed = True
-    await session.flush()
-
-    if changed:
-        now = datetime.now(timezone.utc)
-        result = await session.execute(
-            update(AgentProfile)
-            .where(
-                AgentProfile.id == profile.id,
-                AgentProfile.mcp_revision == current_revision,
-                AgentProfile.deleted_at.is_(None),
-            )
-            .values(mcp_revision=current_revision + 1, updated_at=now)
+    target = {
+        item.mcp_server_id: (
+            item.identity_id, index, await _binding_is_exclusive(session, item.mcp_server_id)
         )
-        if result.rowcount != 1:
-            await session.rollback()
-            raise McpError(
-                "这个智能体的 MCP 分配已被修改，请刷新后重试", status_code=409
-            )
+        for index, item in enumerate(resolved)
+    }
+    current = {
+        link.mcp_server_id: (link.identity_id, link.position, link.exclusive)
+        for link in existing
+    }
+    if current == target:
+        return resolved
+
+    # 先用分配版本抢占写入权，避免两个请求先插入相同行才发现版本冲突。
+    result = await session.execute(
+        update(AgentProfile)
+        .where(
+            AgentProfile.id == profile.id,
+            AgentProfile.owner_id == profile.owner_id,
+            AgentProfile.mcp_revision == current_revision,
+            AgentProfile.deleted_at.is_not(None) if allow_deleted else AgentProfile.deleted_at.is_(None),
+        )
+        .values(mcp_revision=current_revision + 1, updated_at=datetime.now(timezone.utc))
+    )
+    if result.rowcount != 1:
+        raise McpError("这个智能体的 MCP 分配已被修改，请刷新后重试", status_code=409)
+
+    # 等待写锁期间身份也可能被删除、停用或换址。持锁复核新授权，保留失效旧项的解绑能力。
+    for server_id, (identity_id, _, _) in target.items():
+        old = existing_by_server.get(server_id)
+        if not identity_id or (old is not None and old.identity_id == identity_id):
+            continue
+        identity = await session.get(McpIdentity, identity_id, populate_existing=True)
+        server = await session.get(McpServer, server_id, populate_existing=True)
+        if (
+            identity is None or identity.deleted_at is not None or identity.owner_id != profile.owner_id
+            or identity.mcp_server_id != server_id or server is None or server.deleted_at is not None
+            or server.owner_id != profile.owner_id or server.auth_mode != AUTH_IDENTITY
+        ):
+            raise McpError("绑定的服务或身份已变更，请刷新后重试", status_code=409)
+        await _ensure_identity_usable(session, identity, server)
+
+    for server_id in current.keys() - target.keys():
+        await session.delete(existing_by_server[server_id])
+    await session.flush()
+    for server_id, values in target.items():
+        if current.get(server_id) == values:
+            continue
+        link = existing_by_server.get(server_id)
+        if link is None:
+            link = AgentMcpServer(agent_profile_id=profile.id, mcp_server_id=server_id)
+        link.identity_id, link.position, link.exclusive = values
+        session.add(link)
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        # 不同智能体并发抢同一身份时，由独占索引决定归属。其它约束异常不能伪装成占用。
+        if "UNIQUE constraint failed: agent_mcp_servers.identity_id" not in str(exc.orig):
+            raise
+        await session.rollback()
+        raise McpError("该身份已被其他智能体占用，请刷新后重试", status_code=409) from None
     return resolved
 
 
@@ -1232,6 +1398,7 @@ async def set_agent_mcp_servers(
     *,
     owner_id: str | None = None,
     builtin_owner_id: str | None = None,
+    expected_revision: int | None = None,
 ) -> list[str]:
     """（兼容）整表替换智能体的 MCP 分配；返回实际写入的 id 列表。
 
@@ -1273,8 +1440,81 @@ async def set_agent_mcp_servers(
         bindings,
         owner_id=owner_id,
         builtin_owner_id=builtin_owner_id,
+        expected_revision=expected_revision,
     )
     return wanted
+
+
+async def set_agent_mcp_bindings(
+    session: AsyncSession,
+    profile: AgentProfile,
+    bindings: Sequence[Binding],
+    *,
+    owner_id: str | None = None,
+    builtin_owner_id: str | None = None,
+    expected_revision: int | None = None,
+) -> list[Binding]:
+    """按**新形态**整表替换智能体的 MCP 绑定（服务 + 身份）。
+
+    与旧接口（只认服务 id）的区别：
+
+    * 能显式指定身份；
+    * 空数组 = **明确清空**（旧接口的空数组在缺省时会被当成「没传」）；
+    * ``expected_revision`` 不一致直接 409（并发编辑的乐观锁）。
+
+    本函数**不提交**：提交由 API 入口统一做。
+    """
+    return await replace_bindings(
+        session,
+        profile,
+        normalize_bindings(list(bindings)),
+        owner_id=owner_id,
+        builtin_owner_id=builtin_owner_id,
+        expected_revision=expected_revision,
+    )
+
+
+def identity_support_for(type_id: str | None) -> tuple[str, str | None]:
+    """某个内核能不能用「独立身份」；没有内核信息时按 ``unknown``。
+
+    能力判断只有一处来源：适配器自己的 :meth:`AgentDefinition.mcp_compatibility`。
+    """
+    if not type_id:
+        return "unknown", None
+    compatibility = identity_compatibility(type_id, "http")
+    return compatibility.status, compatibility.reason
+
+
+async def identity_states(
+    session: AsyncSession,
+    pairs: Sequence[tuple[McpIdentity, McpServer]],
+) -> dict[str, str]:
+    """一批身份的状态（按身份 id 索引）；凭据表只查一次。
+
+    状态口径与身份管理页一致：endpoint_changed / disabled / needs_key /
+    unverified / ready。
+    """
+    from .mcp_identities import identity_state
+
+    if not pairs:
+        return {}
+    ids = list({identity.id for identity, _ in pairs})
+    rows = (
+        await session.execute(
+            select(McpIdentityCredential).where(McpIdentityCredential.identity_id.in_(ids))
+        )
+    ).scalars().all()
+    by_identity: dict[str, list[McpIdentityCredential]] = {}
+    for row in rows:
+        by_identity.setdefault(row.identity_id, []).append(row)
+    states: dict[str, str] = {}
+    for identity, server in pairs:
+        credentials = by_identity.get(identity.id, [])
+        active = next((item for item in credentials if item.status == "active"), None)
+        states[identity.id] = identity_state(
+            identity, server, active=active, credentials=credentials
+        )
+    return states
 
 
 async def mcp_servers_for_agent(
@@ -1387,6 +1627,17 @@ def read_view(row: McpServer, *, used_by: int = 0, type_name: str | None = None)
         #: 内置服务器的稳定标识与参数说明；普通服务器为 None / 空数组。
         "builtin_key": row.builtin_key,
         "builtin_params": builtin.params_view(masked) if builtin is not None else [],
+        # --- 独立身份相关（T09 开放；后两项由服务声明决定，T12 起才有真值）---
+        "auth_mode": str(row.auth_mode or AUTH_SHARED),
+        "auth_schema": dict(row.auth_schema or {}),
+        "binding_policy": str(row.binding_policy or "reusable"),
+        "endpoint_revision": int(row.endpoint_revision or 1),
+        # 换址只有平台新建的服务能做（扫描项与内置项的地址由它们自己说了算）。
+        "endpoint_editable": (
+            row.source_kind == PLATFORM_SOURCE and row.type_id is None and builtin is None
+        ),
+        "supports_verification": False,
+        "memory_provider": None,
     }
 
 

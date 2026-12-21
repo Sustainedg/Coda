@@ -82,7 +82,7 @@
 
 | 文档 | 状态 |
 | --- | --- |
-| [MCP 身份与 Memora 接入计划](计划任务/memora-mcp-plan.md) · [零基础交互演示](计划任务/memora-mcp-demo.html) | 设计提案，源码审查、独立身份与多 Token、原生执行边界及未来网关路径，含交互演练 |
+| [MCP 身份与 Memora 接入计划](计划任务/memora-mcp-plan.md) · [工程实施手册](计划任务/memora-mcp-implementation.md) · [零基础交互演示](计划任务/memora-mcp-demo.html) | 设计提案与实施手册（T01–T09 已实施，T10–T16 待实施），源码审查、独立身份与多 Token、原生执行边界及未来网关路径，含交互演练 |
 | [`agent-centric-memory-plan.md`](计划任务/agent-centric-memory-plan.md) | 智能体为核心的记忆方案（记忆目录按智能体切 + 跨内核），待决策 / 实施 |
 | [`claude-native-memory-plan.md`](计划任务/claude-native-memory-plan.md) | Claude Code 原生记忆跨会话共享方案，待实施 |
 | [`basic-memory-embedding-plan.md`](计划任务/basic-memory-embedding-plan.md) | Basic Memory 中文语义检索失效，切换多语言 / API embedding，待选服务商 |

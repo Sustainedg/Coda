@@ -500,10 +500,26 @@ class ClaudeCodeAgent(AgentDefinition):
             notes.append("已限制文件访问范围：文件工具只能读写本对话的工作目录")
         if permissions:
             settings_patch["permissions"] = permissions
+        # Claude Code 会先用 settings*.json 里的 ``env`` 覆盖子进程环境变量；本机
+        # 配置里的旧网关地址 / 密钥会压住平台注入的网关，导致请求打到别处（常是
+        # 没在监听的本地端口，一直 ECONNREFUSED 重试）。平台接管网关时把这些键
+        # 从携带进隔离目录的配置里删掉，让有效值只来自运行层注入的环境变量。
+        platform_env: dict[str, None] = {}
+        if ctx.gateway_url:
+            platform_env["ANTHROPIC_BASE_URL"] = None
+        if ctx.api_key:
+            platform_env["ANTHROPIC_AUTH_TOKEN"] = None
+            platform_env["ANTHROPIC_API_KEY"] = None
+        if platform_env:
+            settings_patch["env"] = platform_env
+        patch: dict[str, dict[str, Any]] = {"settings.json": settings_patch}
+        if platform_env and (root / "settings.local.json").is_file():
+            # settings.local.json 的优先级比 settings.json 更高，同样要清掉。
+            patch["settings.local.json"] = {"env": dict(platform_env)}
         return SkillMount(
             home_name="claude-home",
             carry=[(str(root / name), name) for name in _SYSTEM_SETTINGS_FILES],
-            patch={"settings.json": settings_patch},
+            patch=patch,
             notes=notes,
         )
 

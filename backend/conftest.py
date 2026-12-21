@@ -77,3 +77,10 @@ _assert_isolated()
 #: 既有业务测试在「鉴权关闭」形态下跑：它们验的是归属无关的 CRUD / 流式 / 协作逻辑，
 #: 鉴权与归属过滤由专门的 ``test_auth.py`` / ``test_ownership.py`` 在开启鉴权时验证。
 os.environ["CODA_AUTH_ENABLED"] = "false"
+
+#: 注册入口在测试里**默认开放**：归属与多用户用例要自己注册成员账号
+#: （``test_ownership.py`` 还直接断言公开配置里 ``registration_open`` 为真）。
+#: 宿主机可能带着 ``CODA_REGISTRATION_OPEN=false``（例如桌面壳的环境变量），
+#: 那样会让这些用例莫名其妙地 403 —— 测试不该依赖外部环境，统一在这里钉死。
+#: 需要验证「注册已关闭」的用例自己 monkeypatch（见 ``test_auth.py``）。
+os.environ["CODA_REGISTRATION_OPEN"] = "true"

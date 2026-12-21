@@ -199,6 +199,51 @@ def test_materialize_carries_and_patches_kernel_settings(tmp_path: Path):
     assert (home / "settings.json").stat().st_mode & 0o777 == 0o600
 
 
+def test_materialize_patch_none_deletes_nested_keys(tmp_path: Path):
+    """补丁里的 None 表示删除配置键，用于抹掉用户配置中覆盖平台注入的项。"""
+    source = tmp_path / "source"
+    write_skill(source, "alpha")
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+                    "ANTHROPIC_AUTH_TOKEN": "old-token",
+                    "KEEP_ME": "1",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    mount = SkillMount(
+        home_name="claude-home",
+        carry=[(str(settings_file), "settings.json")],
+        patch={"settings.json": {"env": {"ANTHROPIC_BASE_URL": None}}},
+    )
+
+    home = tmp_path / "home"
+    assert skill_service.materialize(home, mount, [spec_for(source / "alpha")]) == []
+    data = json.loads((home / "settings.json").read_text(encoding="utf-8"))
+    assert "ANTHROPIC_BASE_URL" not in data["env"]
+    assert data["env"]["ANTHROPIC_AUTH_TOKEN"] == "old-token"
+    assert data["env"]["KEEP_ME"] == "1"
+
+    # 原配置里没有 env 一节、补丁又全是删除项时，不凭空创建空节。
+    plain_file = tmp_path / "plain.json"
+    plain_file.write_text(json.dumps({"theme": "light"}), encoding="utf-8")
+    plain_mount = SkillMount(
+        home_name="claude-home",
+        carry=[(str(plain_file), "settings.json")],
+        patch={"settings.json": {"env": {"ANTHROPIC_BASE_URL": None}}},
+    )
+    plain_home = tmp_path / "plain-home"
+    assert skill_service.materialize(plain_home, plain_mount, []) == []
+    plain = json.loads((plain_home / "settings.json").read_text(encoding="utf-8"))
+    assert "env" not in plain
+    assert plain["theme"] == "light"
+
+
 def test_materialize_skips_unsafe_and_missing_skills(tmp_path: Path):
     source = tmp_path / "source"
     write_skill(source, "alpha")
@@ -499,6 +544,84 @@ def test_claude_isolates_skills_strictly(tmp_path: Path, monkeypatch: pytest.Mon
     assert patch["disableBundledSkills"] is True
     assert patch["skillOverrides"]["doctor"] == "off"
     assert set(patch["enabledPlugins"].values()) == {False}
+
+
+def test_claude_platform_gateway_overrides_user_settings_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """本机 ~/.claude/settings*.json 里的网关与环境变量不能压住平台绑定的网关。
+
+    Claude Code 读配置文件的优先级高于子进程环境变量：隔离配置里留着旧的
+    ANTHROPIC_BASE_URL / 鉴权变量，会让请求打到旧地址（常见症状是 ECONNREFUSED
+    一直重试）。平台注入网关时要把这些键从携带进去的配置里删掉。
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg = tmp_path / ".claude"
+    cfg.mkdir(parents=True)
+    (cfg / "settings.json").write_text(
+        json.dumps(
+            {
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+                    "ANTHROPIC_AUTH_TOKEN": "old-token",
+                    "KEEP_ME": "1",
+                },
+                "theme": "light",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (cfg / "settings.local.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:3425"}}),
+        encoding="utf-8",
+    )
+
+    definition = get_agent("claude-code")
+    agent_ctx = context(
+        gateway_url="https://gateway.example/v1",
+        api_key="sk-secret",
+        model="auto/deepseek-v4.1-flash",
+    )
+    mount = definition.skill_mount(agent_ctx)
+    assert mount.patch["settings.json"]["env"] == {
+        "ANTHROPIC_BASE_URL": None,
+        "ANTHROPIC_AUTH_TOKEN": None,
+        "ANTHROPIC_API_KEY": None,
+    }
+    assert mount.patch["settings.local.json"]["env"] == {
+        "ANTHROPIC_BASE_URL": None,
+        "ANTHROPIC_AUTH_TOKEN": None,
+        "ANTHROPIC_API_KEY": None,
+    }
+
+    home = tmp_path / "agent-home"
+    assert skill_service.materialize(Path(home), mount, []) == []
+    settings = json.loads((home / "settings.json").read_text(encoding="utf-8"))
+    assert "ANTHROPIC_BASE_URL" not in settings["env"]
+    assert "ANTHROPIC_AUTH_TOKEN" not in settings["env"]
+    assert settings["env"]["KEEP_ME"] == "1"
+    assert settings["theme"] == "light"
+    local = json.loads((home / "settings.local.json").read_text(encoding="utf-8"))
+    assert "ANTHROPIC_BASE_URL" not in local["env"]
+
+    # 平台注入的网关与密钥仍由运行层环境变量提供。
+    invocation = definition.build_invocation(
+        AgentContext(
+            agent_id=agent_ctx.agent_id,
+            agent_name=agent_ctx.agent_name,
+            gateway_url=agent_ctx.gateway_url,
+            api_key=agent_ctx.api_key,
+            model=agent_ctx.model,
+            prompt="hi",
+            home_dir=str(home),
+        )
+    )
+    assert invocation.env["ANTHROPIC_BASE_URL"] == "https://gateway.example/v1"
+    assert invocation.env["ANTHROPIC_AUTH_TOKEN"] == "sk-secret"
+
+    # 不绑定平台网关时保留本机配置（官方默认链路语义不变）。
+    plain_mount = definition.skill_mount(context())
+    assert not plain_mount.patch["settings.json"].get("env")
 
 
 def test_claude_warns_about_workspace_skills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

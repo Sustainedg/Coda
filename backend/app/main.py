@@ -10,11 +10,14 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlmodel import select
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__, collab
 from . import backup as backup_service
@@ -305,6 +308,45 @@ async def lifespan(app: FastAPI):
                 await warmup_task
 
 
+def _is_mcp_request(path: str) -> bool:
+    """服务管理与智能体分配均可能收到含密请求。"""
+    path = path.rstrip("/")
+    return (
+        path == "/api/mcp-servers"
+        or path.startswith("/api/mcp-servers/")
+        or (path.startswith("/api/agents/") and path.endswith("/mcp-servers"))
+    )
+
+
+class McpErrorMiddleware:
+    """在服务器记录异常堆栈前截断 MCP 请求中的未知错误，避免 SQL 参数进入日志。"""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not _is_mcp_request(scope["path"]):
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def track(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, track)
+        except Exception as exc:
+            route = getattr(scope.get("route"), "path", "MCP")
+            logger.error("MCP 请求处理失败（%s %s）：%s", scope["method"], route, type(exc).__name__)
+            if started:
+                raise RuntimeError("MCP 响应发送失败") from None
+            response = JSONResponse(status_code=500, content={"detail": "服务器内部错误，请稍后重试"})
+            await response(scope, receive, send)
+
+
 app = FastAPI(
     title="Coda 多智能体控制台",
     version=__version__,
@@ -319,10 +361,11 @@ _settings = get_settings()
 # SSE（text/event-stream）由 SSEExemptGZipMiddleware 显式豁免：starlette 的
 # GZipResponder 用 zlib 的 Z_NO_FLUSH 写流，中间分块取不到数据，事件、心跳与
 # 打字机 delta 会被攒到响应收尾才下发；豁免后消息原样逐块透传，实时到达。
-# 局域网闸门放**最内层**（Starlette 里先加的中间件更内层）：它只拦「非回环来源 +
+# 局域网闸门放在压缩与跨域处理的内侧（Starlette 里先加的中间件更内层）：它只拦「非回环来源 +
 # 不在设备域白名单」的请求，拦到的 403 仍会经过 CORS 与 gzip，浏览器看到的是
 # 一个带 CORS 头的正常 JSON 错误，而不是跨域失败。仅在 settings.desktop_lan 为真时
 # 生效（见 app/lan_guard.py）。
+app.add_middleware(McpErrorMiddleware)
 app.add_middleware(LanGuardMiddleware)
 app.add_middleware(SSEExemptGZipMiddleware, minimum_size=1024, compresslevel=6)
 app.add_middleware(
@@ -337,9 +380,23 @@ app.include_router(api_router)
 
 
 @app.exception_handler(Exception)
-async def unhandled(request, exc):  # pragma: no cover - 兜底保护
+async def unhandled(request: Request, exc: BaseException):  # pragma: no cover - 兜底保护
     logger.exception("未捕获的异常：%s", request.url.path)
     return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    """请求体不合法时的响应。
+
+    FastAPI 默认会把**出错的那一段输入**原样回给客户端 —— 对「提交令牌」的接口
+    来说那等于把令牌回显一遍。因此这类路径只回通用提示；
+    其它路径沿用默认处理，不改变既有行为。
+    """
+    if _is_mcp_request(request.url.path):
+        # extra_forbidden 的 loc 也可能是用户提交的秘密，不能直接回显字段名。
+        return JSONResponse(status_code=422, content={"detail": "MCP 请求参数不合法，请检查字段和值"})
+    return await request_validation_exception_handler(request, exc)
 
 
 def resolve_spa_target(dist: Path, full_path: str) -> Path:

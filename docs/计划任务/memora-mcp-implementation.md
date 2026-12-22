@@ -1,6 +1,6 @@
 # Coda MCP 多身份与 Memora 接入工程实施手册
 
-**进度：T01–T09 已实施，T10–T16 待实施。** 基线为 Coda `7f21539` 与同一工作区的设计文档。本文只覆盖 [接入计划](memora-mcp-plan.md) 的 0、A、B、C 四批。先看 [交互演示](memora-mcp-demo.html) 理解用户操作，评审时对照 [SDK 与多租户边界](../架构/sdk-multitenancy-review.md) 和 [架构 §6](../架构/architecture.md)。
+**进度：T01–T10 已实施，T11–T16 待实施。** 基线为 Coda `7f21539` 与同一工作区的设计文档。本文只覆盖 [接入计划](memora-mcp-plan.md) 的 0、A、B、C 四批。先看 [交互演示](memora-mcp-demo.html) 理解用户操作，评审时对照 [SDK 与多租户边界](../架构/sdk-multitenancy-review.md) 和 [架构 §6](../架构/architecture.md)。
 
 最终验收时，同一用户只填一次 Memora 地址，研究助手与写作助手同时运行且各用自己的身份。研究助手从 A1 切到 A2 后仍访问原来的私有项目，写作助手继续使用 B1。旧的共享鉴权、Basic Memory 和任务卡保持兼容。
 
@@ -331,7 +331,7 @@ git status --short
 | 方法与路径 | 请求字段 | 成功响应 |
 | --- | --- | --- |
 | GET I | 无 | 200，`{items: IdentityRead[]}` |
-| POST I | name、label、token，expires_at 可省略 | 201，IdentityRead |
+| POST I | expected_endpoint_revision、name、label、token，expires_at 可省略 | 201，IdentityRead；端点版本不一致或已换址时 409（核验前就拒绝，不把令牌发往新端点） |
 | PATCH I/{iid} | version，至少一项 name、enabled | 200，更新后 IdentityRead |
 | DELETE I/{iid}?version=N | 无正文 | 204，无正文 |
 | GET I/{iid}/credentials | 无 | 200，`{version,items: CredentialRead[]}` |
@@ -366,10 +366,10 @@ git status --short
 
 **系统工具回归**　`scripts/mcp/coda_admin_mcp_server.py` 的 agent_set_mcp 和创建后可选的分配仍发旧 mcp_ids。沿用旧 PAT、当前用户与相同的服务端检查。不得增加让模型选择用户、签发 Memora Token 或直接换绑身份的参数。测试尝试省略当前身份服务得到 409，保留已有项成功。本次保留既有 PAT 和设备令牌的授权范围。Coda 目前不能仅凭这些凭据区分宿主用户与代其操作的系统工具，更细粒度的委派授权留待后续评审。
 
-**请求顺序示例**　先用 U 创建 H，取得 sid。POST I 用下方结构，示例字符串仅表示测试端运行时生成的值。拿到第一个响应的 id 和 version 后，GET 凭据列表取得 cid。PATCH 修改身份名，从返回值取最新 version。再用第一次的 version 调 DELETE 应得到 409，GET 应仍看到新名称。随后用新版本删除未绑定身份应得 204。若使用 M 夹具，再按补录 → 激活 → 旧钥退役的顺序测试，每次取最新版本，不假定从 1 连续递增的固定值。
+**请求顺序示例**　先用 U 创建 H，取得 sid。POST I 用下方结构（`expected_endpoint_revision` 取当前服务的端点版本），示例字符串仅表示测试端运行时生成的值。拿到第一个响应的 id 和 version 后，GET 凭据列表取得 cid。PATCH 修改身份名，从返回值取最新 version。再用第一次的 version 调 DELETE 应得到 409，GET 应仍看到新名称。随后用新版本删除未绑定身份应得 204。若使用 M 夹具，再按补录 → 激活 → 旧钥退役的顺序测试，每次取最新版本，不假定从 1 连续递增的固定值。
 
 ```json
-{"name":"研究助手","label":"首枚测试凭据","token":"REPLACE_WITH_SYNTHETIC_TEST_TOKEN"}
+{"expected_endpoint_revision":1,"name":"研究助手","label":"首枚测试凭据","token":"REPLACE_WITH_SYNTHETIC_TEST_TOKEN"}
 ```
 
 **先写测试**　按表逐个发成功请求和错用户/错父级请求。检查 FastAPI 在进入路由前的 RequestValidationError，特别是嵌套 input、错误 JSON 和多余字段。必要时在 main.py 给受影响路径加窄范围安全错误处理，其他路径沿用已有处理器。测试原值与 Bearer 均不在错误响应、访问日志及异常日志。覆盖旧 mcp_ids、新 bindings、空对象、两端同时提交同一版本、删除占用、先停用再解绑、上游 401 不退出登录。T09 在测试中用 monkeypatch 替换运行层选取验证函数的本地入口，M 用夹具插入并保留 exclusive，H 不注入验证器。禁止公开测试参数。

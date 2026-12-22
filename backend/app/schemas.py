@@ -638,6 +638,8 @@ class McpIdentityCreate(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    #: 提交方看到的端点版本；换址后旧页面不能用旧版本继续提交令牌。
+    expected_endpoint_revision: int = Field(ge=1)
     name: str = Field(min_length=1, max_length=120)
     label: str = Field(min_length=1, max_length=80)
     #: 原始令牌：只用于这一次提交，绝不回显。

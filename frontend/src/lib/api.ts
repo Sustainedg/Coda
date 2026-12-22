@@ -10,6 +10,8 @@ import type {
   ConversationDetail, ConversationListSnapshot, ConversationModelOptions, Credential,
   Device, DeviceAgent, DeviceAuditEvent, DeviceList, DevicePairingCode,
   Gateway, GatewayList, GatewayProbeResult, McpRescanResult, McpServer,
+  McpCredentialCreatePayload, McpCredentialList, McpIdentity, McpIdentityCreatePayload,
+  McpIdentityList, McpIdentityUpdatePayload, McpIdentityVerifyResult,
   ReusableConversation,
   KernelNetwork,
   McpServerDetail, McpServerPayload, Overview, ProvisionEvent, RuntimeAuth, RuntimeLatest, Skill, UpdateEvent, UpdateStatus,
@@ -49,6 +51,19 @@ import type {
 } from './types'
 
 const BASE = import.meta.env.VITE_API_BASE ?? ''
+
+/** MCP 路径统一编码：服务 / 身份 / 凭据 ID 都按路径段编码，避免特殊字符改变路由。 */
+function mcpServerPath(id: string): string {
+  return `/api/mcp-servers/${encodeURIComponent(id)}`
+}
+
+function mcpIdentityPath(serverId: string, identityId: string): string {
+  return `${mcpServerPath(serverId)}/identities/${encodeURIComponent(identityId)}`
+}
+
+function mcpCredentialPath(serverId: string, identityId: string, credentialId: string): string {
+  return `${mcpIdentityPath(serverId, identityId)}/credentials/${encodeURIComponent(credentialId)}`
+}
 
 export class ApiError extends Error {
   status: number
@@ -489,13 +504,83 @@ export const api = {
     const suffix = search.toString() ? `?${search.toString()}` : ''
     return request<{ items: McpServer[] }>(`/api/mcp-servers${suffix}`).then((r) => r.items)
   },
-  getMcpServer: (id: string) => request<McpServerDetail>(`/api/mcp-servers/${encodeURIComponent(id)}`),
+  getMcpServer: (id: string) => request<McpServerDetail>(mcpServerPath(id)),
   createMcpServer: (body: McpServerPayload) =>
     request<McpServer>('/api/mcp-servers', { method: 'POST', body: JSON.stringify(body) }),
   updateMcpServer: (id: string, body: Partial<McpServerPayload>) =>
-    request<McpServer>(`/api/mcp-servers/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
-  deleteMcpServer: (id: string) => request<void>(`/api/mcp-servers/${id}`, { method: 'DELETE' }),
+    request<McpServer>(mcpServerPath(id), { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteMcpServer: (id: string) => request<void>(mcpServerPath(id), { method: 'DELETE' }),
   rescanMcpServers: () => request<McpRescanResult>('/api/mcp-servers/rescan', { method: 'POST' }),
+
+  // --- MCP 独立身份（读模型与含 token 的单次写请求分开）-----------------------------
+  listMcpIdentities: (serverId: string) =>
+    request<McpIdentityList>(`${mcpServerPath(serverId)}/identities`).then((r) => r.items),
+  createMcpIdentity: (serverId: string, body: McpIdentityCreatePayload) =>
+    request<McpIdentity>(`${mcpServerPath(serverId)}/identities`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateMcpIdentity: (serverId: string, identityId: string, body: McpIdentityUpdatePayload) =>
+    request<McpIdentity>(mcpIdentityPath(serverId, identityId), {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteMcpIdentity: (serverId: string, identityId: string, version: number) => {
+    const query = new URLSearchParams({ version: String(version) })
+    return request<void>(`${mcpIdentityPath(serverId, identityId)}?${query.toString()}`, {
+      method: 'DELETE',
+    })
+  },
+  listMcpCredentials: (serverId: string, identityId: string) =>
+    request<McpCredentialList>(`${mcpIdentityPath(serverId, identityId)}/credentials`),
+  addMcpCredential: (serverId: string, identityId: string, body: McpCredentialCreatePayload) =>
+    request<McpIdentity>(`${mcpIdentityPath(serverId, identityId)}/credentials`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  activateMcpCredential: (
+    serverId: string,
+    identityId: string,
+    credentialId: string,
+    version: number,
+  ) =>
+    request<McpIdentity>(`${mcpCredentialPath(serverId, identityId, credentialId)}/activate`, {
+      method: 'POST',
+      body: JSON.stringify({ version }),
+    }),
+  retireMcpCredential: (
+    serverId: string,
+    identityId: string,
+    credentialId: string,
+    version: number,
+  ) => {
+    const query = new URLSearchParams({ version: String(version) })
+    return request<void>(
+      `${mcpCredentialPath(serverId, identityId, credentialId)}?${query.toString()}`,
+      { method: 'DELETE' },
+    )
+  },
+  verifyMcpIdentity: (serverId: string, identityId: string, version: number) =>
+    request<McpIdentityVerifyResult>(`${mcpIdentityPath(serverId, identityId)}/verify`, {
+      method: 'POST',
+      body: JSON.stringify({ version }),
+    }),
+  releaseMcpIdentityBinding: (
+    serverId: string,
+    identityId: string,
+    profileId: string,
+    version: number,
+    expectedRevision: number,
+  ) => {
+    const query = new URLSearchParams({
+      version: String(version),
+      expected_revision: String(expectedRevision),
+    })
+    return request<void>(
+      `${mcpIdentityPath(serverId, identityId)}/bindings/${encodeURIComponent(profileId)}?${query.toString()}`,
+      { method: 'DELETE' },
+    )
+  },
 
   /** 记忆系统（Basic Memory）设置：`bm config` 的外壳（管理员）。 */
   listMemoryConfig: (refresh = false) =>

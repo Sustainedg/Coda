@@ -312,6 +312,11 @@ export interface AgentMcpBrief {
   type_id?: string | null
   available: boolean
   enabled: boolean
+  /** 这一项绑的是哪个独立身份（共享服务为空） */
+  identity_id?: string | null
+  identity_name?: string | null
+  /** 身份状态：endpoint_changed / disabled / needs_key / unverified / ready */
+  identity_state?: string | null
 }
 
 /** 智能体：人格 + 内核 + 网关 + 模型（原「角色」与「智能体实例」合并而来）。 */
@@ -399,6 +404,11 @@ export interface AgentProfile {
   /** 该智能体挂着的 MCP 服务器（同样只能通过分配获得） */
   mcp_ids: string[]
   mcp_servers: AgentMcpBrief[]
+  /** MCP 分配的并发检测版本：双向整表编辑用它做条件更新 */
+  mcp_revision?: number
+  /** 这个内核能不能用「独立身份」：supported / unsupported / unknown */
+  mcp_identity_support?: string
+  mcp_identity_reason?: string | null
 }
 
 /** 「设置 → 对话标题」：自动生成对话标题用哪个网关、哪个模型（留空即默认网关 + 默认模型）。 */
@@ -549,6 +559,20 @@ export interface McpServer {
   builtin_key?: string | null
   /** 内置服务器要用户填写的参数说明；普通服务器为空数组 */
   builtin_params?: McpBuiltinParam[]
+  /** 认证模式：shared（共享材料）/ none（不配鉴权）/ identity（独立身份） */
+  auth_mode: string
+  /** 服务端生成的认证形状（例如 {"kind": "http_bearer"}） */
+  auth_schema: Record<string, unknown>
+  /** 绑定策略：reusable（可复用）/ exclusive（独占身份） */
+  binding_policy: string
+  /** 端点版本：换址一次 +1，凭据据此判断自己是否已失效 */
+  endpoint_revision: number
+  /** 能不能改地址（换址要带旧版本并明确确认） */
+  endpoint_editable: boolean
+  /** 这个服务能不能核验外部主体（普通手建服务为 false） */
+  supports_verification: boolean
+  /** 这一项声明的知识库提供方；普通服务为空 */
+  memory_provider?: string | null
 }
 
 export interface McpServerDetail extends McpServer {
@@ -561,6 +585,95 @@ export interface McpRescanResult {
   updated: number
   missing: number
   total: number
+}
+
+/** MCP 服务的认证模式。 */
+export type McpAuthMode = 'shared' | 'none' | 'identity'
+
+/** 身份下的一枚凭据（只读投影：固定掩码，绝不回显明文）。 */
+export interface McpIdentityCredential {
+  id: string
+  label: string
+  mask: string
+  /** active（当前生效）/ standby（待用）/ retired（已停用） */
+  status: string
+  expires_at?: string | null
+  verified_at?: string | null
+  created_at: string
+  retired_at?: string | null
+}
+
+/** 占用某个身份的本人智能体（含已软删的历史占用）。 */
+export interface McpIdentityBinding {
+  profile_id: string
+  name: string
+  deleted: boolean
+  mcp_revision: number
+}
+
+/** 一个独立身份的对外投影（不含任何秘密）。 */
+export interface McpIdentity {
+  id: string
+  mcp_server_id: string
+  name: string
+  enabled: boolean
+  version: number
+  /** endpoint_changed / disabled / needs_key / unverified / ready */
+  state: string
+  verified_at?: string | null
+  updated_at: string
+  active_credential?: McpIdentityCredential | null
+  bindings: McpIdentityBinding[]
+}
+
+/** 某个服务下的身份列表。 */
+export interface McpIdentityList {
+  items: McpIdentity[]
+}
+
+/** 某个身份下的凭据列表（附当前身份版本）。 */
+export interface McpCredentialList {
+  version: number
+  items: McpIdentityCredential[]
+}
+
+/** 新建身份并录入首枚凭据的一次性写请求（含明文令牌，绝不回显或持久化）。 */
+export interface McpIdentityCreatePayload {
+  /** 提交方看到的端点版本：换址后旧页面必须被拒绝 */
+  expected_endpoint_revision: number
+  name: string
+  label: string
+  token: string
+  expires_at?: string | null
+}
+
+/** 改身份名称 / 启用状态（只允许这两项）。 */
+export interface McpIdentityUpdatePayload {
+  version: number
+  name?: string
+  enabled?: boolean
+}
+
+/** 补录一枚凭据的一次性写请求（含明文令牌，绝不回显或持久化）。 */
+export interface McpCredentialCreatePayload {
+  version: number
+  label: string
+  token: string
+  expires_at?: string | null
+}
+
+/** 一次外部核验看到的项目摘要（只读，不落库）。 */
+export interface McpIdentityProject {
+  id: string
+  name: string
+  visibility: string
+  access: string
+}
+
+/** 显式重验的结果：身份 + 本次看到的项目摘要。 */
+export interface McpIdentityVerifyResult {
+  identity: McpIdentity
+  projects: McpIdentityProject[]
 }
 
 /** 记忆系统（Basic Memory）的一条配置（`bm config list` 的外壳视图）。 */
@@ -686,6 +799,11 @@ export interface McpServerPayload {
   env?: Record<string, string>
   headers?: Record<string, string>
   enabled?: boolean
+  /** 认证模式：新建时可选；已保存的服务不可切换（服务端会以 409 拒绝） */
+  auth_mode?: McpAuthMode
+  /** 独立身份服务换址：必须带上旧的端点版本并明确确认 */
+  expected_endpoint_revision?: number
+  confirm_endpoint_change?: boolean
 }
 
 /** 技能市场（SkillHub）里的一个技能。 */

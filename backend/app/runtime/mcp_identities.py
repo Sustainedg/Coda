@@ -349,6 +349,7 @@ async def create_identity(
     *,
     owner_id: str | None,
     server_id: str,
+    expected_endpoint_revision: int,
     name: str,
     label: str,
     token: str,
@@ -377,11 +378,14 @@ async def create_identity(
 
     server = await _load_server(session, owner_id, server_id)
     _ensure_identity_service(server)
+    snapshot_revision = int(server.endpoint_revision or 1)
+    if snapshot_revision != int(expected_endpoint_revision):
+        # 旧页面提交的令牌不能落到新地址：在核验之前就拒绝，避免把秘密发给新端点。
+        raise McpError("服务地址已变更，请刷新后重新填写令牌", status_code=409)
     endpoint, instance_key = normalize_endpoint(server.url)
     requires_verification = bool(_verification_kind(server))
 
     # --- 快照：核验前记下服务版本 ---
-    snapshot_revision = int(server.endpoint_revision or 1)
     await _end_read_transaction(session)
 
     # --- 外部核验（写事务之外）---
@@ -949,7 +953,13 @@ async def change_endpoint(
     if int(server.endpoint_revision or 1) != int(expected_endpoint_revision):
         raise McpError("服务地址已被修改，请刷新后重试", status_code=409)
     normalized, _origin = normalize_endpoint(url)
-    if normalized == (server.url or "").strip():
+    current = (server.url or "").strip()
+    if current:
+        try:
+            current, _ = normalize_endpoint(current)
+        except McpError:
+            pass
+    if normalized == current:
         return server  # 规范化结果相同：不必失效
     result = await session.execute(
         update(McpServer)

@@ -114,6 +114,7 @@ async def _create(
         session,
         owner_id=owner_id,
         server_id=server_id,
+        expected_endpoint_revision=1,
         name=name,
         label=label,
         token=token,

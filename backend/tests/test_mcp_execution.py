@@ -50,6 +50,7 @@ async def _setup(auth_client: httpx.AsyncClient, username: str = "exec-user"):
             session,
             owner_id=owner_id,
             server_id=service["id"],
+            expected_endpoint_revision=1,
             name="研究助手",
             label="首枚凭据",
             token=TOKEN_A1,

@@ -1,7 +1,13 @@
 import { AgentAvatar } from './AgentAvatar'
 import { AgentIcon, KeyIcon, LinkIcon, PlugIcon } from './Icons'
+import { McpIdentityPanel } from './McpIdentityPanel'
 import { transportLabel } from './McpPicker'
-import { hasMissingBuiltinParams } from '../lib/mcp'
+import {
+  authModeLabel,
+  bindingPolicyLabel,
+  hasMissingBuiltinParams,
+  isIdentityUnconfigured,
+} from '../lib/mcp'
 import type { McpServerDetail } from '../lib/types'
 
 interface Props {
@@ -10,6 +16,8 @@ interface Props {
   onEdit: () => void
   onToggle: () => void
   onDelete: () => void
+  /** 服务信息被别处更新（例如换址 409 后）时，通知外层重读详情 */
+  onRefreshServer?: () => void | Promise<void>
   /** 详情弹层的标题已经写了名字：隐藏身份头里的名字，别重复两遍。 */
   showName?: boolean
 }
@@ -26,21 +34,25 @@ export function McpDetailBody({
   onEdit,
   onToggle,
   onDelete,
+  onRefreshServer,
   showName = true,
 }: Props) {
-  const status = !server.available
-    ? { label: '来源已消失', pill: 'err' }
-    : hasMissingBuiltinParams(server)
-      ? { label: '待填参数', pill: 'warn' }
-      : !server.enabled
-        ? { label: '已停用', pill: 'warn' }
-        : { label: '可用', pill: 'ok' }
+  const status = isIdentityUnconfigured(server)
+    ? { label: '待配置', pill: 'warn' }
+    : !server.available
+      ? { label: '来源已消失', pill: 'err' }
+      : hasMissingBuiltinParams(server)
+        ? { label: '待填参数', pill: 'warn' }
+        : !server.enabled
+          ? { label: '已停用', pill: 'warn' }
+          : { label: '可用', pill: 'ok' }
   // 元信息压成一行：来源 · 内核 · 传输方式 · 标识。分开是一排标签，读起来是碎片的。
   const meta = [
     server.source_label,
     server.builtin_key ? '内置' : null,
     server.type_name ?? null,
     transportLabel(server.transport),
+    authModeLabel(server.auth_mode),
     server.slug ? `标识 ${server.slug}` : null,
   ]
     .filter(Boolean)
@@ -79,10 +91,15 @@ export function McpDetailBody({
       </div>
 
       <div className="mcp-actions">
-        {server.assignable !== false && (
+        {server.assignable !== false && server.auth_mode !== 'identity' && (
           <button className="btn sm primary" onClick={onAssign}>
             分配给智能体
           </button>
+        )}
+        {server.assignable !== false && server.auth_mode === 'identity' && (
+          <span className="mcp-hint">
+            独立身份服务要按身份分配：到智能体页选择这个服务时再挑身份，不能只按服务整项挂载。
+          </span>
         )}
         {server.editable ? (
           <>
@@ -117,10 +134,19 @@ export function McpDetailBody({
           <span className="mcp-section-title">连接方式</span>
         </div>
         <div className="mcp-rows">
-          <div className="mcp-row">
-            <span className="mcp-row-label">传输方式</span>
-            <span className="mcp-row-value">{transportLabel(server.transport)}</span>
-          </div>
+            <div className="mcp-row">
+              <span className="mcp-row-label">传输方式</span>
+              <span className="mcp-row-value">{transportLabel(server.transport)}</span>
+            </div>
+            <div className="mcp-row">
+              <span className="mcp-row-label">认证方式</span>
+              <span className="mcp-row-value">
+                {authModeLabel(server.auth_mode)}
+                {server.auth_mode === 'identity'
+                  ? ` · ${bindingPolicyLabel(server.binding_policy)} · 端点版本 v${server.endpoint_revision}`
+                  : ''}
+              </span>
+            </div>
           {server.transport === 'stdio' ? (
             <>
               <div className="mcp-row">
@@ -142,6 +168,14 @@ export function McpDetailBody({
           )}
         </div>
       </section>
+
+      {server.auth_mode === 'identity' && (
+        <McpIdentityPanel
+          key={server.id}
+          server={server}
+          onRefreshServer={onRefreshServer}
+        />
+      )}
 
       {builtinParams.length > 0 && (
         <section className="mcp-section">

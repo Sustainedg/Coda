@@ -88,7 +88,12 @@ async def _create_identity(world: World, *, name: str = "研究助手") -> dict[
     """在世界的服务下建一个身份（带首枚凭据）。"""
     response = await world.client.post(
         f"/api/mcp-servers/{world.service['id']}/identities",
-        json={"name": name, "label": "首枚凭据", "token": TOKEN_A1},
+        json={
+            "name": name,
+            "label": "首枚凭据",
+            "token": TOKEN_A1,
+            "expected_endpoint_revision": world.service["endpoint_revision"],
+        },
         headers=auth_headers(world.token),
     )
     assert response.status_code == 201, response.text
@@ -214,6 +219,92 @@ async def test_endpoint_change_requires_version_and_confirmation(
     assert ok.status_code == 200, ok.text
     assert ok.json()["url"] == new_url
     assert ok.json()["endpoint_revision"] == 2
+
+
+async def test_patch_equivalent_endpoint_is_not_a_change(auth_client: httpx.AsyncClient):
+    """规范化后等价的地址（例如多一个末尾斜杠）不算换址，不需要确认也不加版本。"""
+    world = await _setup(auth_client, "api-endpoint-equivalent")
+    url = f"/api/mcp-servers/{world.service['id']}"
+    # 同一地址的等价写法：末尾斜杠、默认端口、主机大小写。
+    for raw in (
+        f"{SERVICE_URL}/",
+        "https://TOOLS.EXAMPLE.TEST:443/mcp/",
+    ):
+        response = await auth_client.patch(
+            url, json={"url": raw}, headers=auth_headers(world.token)
+        )
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["url"] == SERVICE_URL
+        assert payload["endpoint_revision"] == 1
+
+
+async def test_create_identity_requires_current_endpoint_revision(
+    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    """创建身份必须带当前端点版本；旧页面提交的令牌在核验前就被拒绝。"""
+    world = await _setup(auth_client, "api-create-revision")
+    base = f"/api/mcp-servers/{world.service['id']}/identities"
+    headers = auth_headers(world.token)
+
+    missing = await auth_client.post(
+        base,
+        json={"name": "缺少版本", "label": "凭据", "token": TOKEN_A1},
+        headers=headers,
+    )
+    assert missing.status_code == 422
+    problems = _secret_problems(missing.text, TOKEN_A1)
+    assert problems == []
+
+    async with SessionLocal() as session:
+        server = await session.get(McpServer, world.service["id"])
+        assert server is not None
+        server.auth_schema = {"kind": "http_bearer", "verification": "example_projects"}
+        await session.commit()
+    verifier = mcp_fixtures.counting_verifier("PA", instance=INSTANCE)
+    monkeypatch.setattr(identities, "verifier_for", lambda server: verifier)
+
+    stale = await auth_client.post(
+        base,
+        json={
+            "name": "旧版本",
+            "label": "凭据",
+            "token": TOKEN_A1,
+            "expected_endpoint_revision": 9,
+        },
+        headers=headers,
+    )
+    assert stale.status_code == 409
+    assert not verifier.calls
+
+    changed = await auth_client.patch(
+        f"/api/mcp-servers/{world.service['id']}",
+        json={
+            "url": "https://tools2.example.test/mcp",
+            "expected_endpoint_revision": 1,
+            "confirm_endpoint_change": True,
+        },
+        headers=headers,
+    )
+    assert changed.status_code == 200
+    verifier = mcp_fixtures.counting_verifier(
+        "PA", instance="https://tools2.example.test"
+    )
+    monkeypatch.setattr(identities, "verifier_for", lambda server: verifier)
+    stale_after_change = await auth_client.post(
+        base,
+        json={
+            "name": "旧页面提交",
+            "label": "凭据",
+            "token": TOKEN_A2,
+            "expected_endpoint_revision": 1,
+        },
+        headers=headers,
+    )
+    assert stale_after_change.status_code == 409
+    assert not verifier.calls
+    listed = await auth_client.get(base, headers=headers)
+    assert listed.json()["items"] == []
 
 
 async def test_service_with_identity_cannot_be_deleted(auth_client: httpx.AsyncClient):
@@ -364,7 +455,12 @@ async def test_other_users_identity_is_invisible(auth_client: httpx.AsyncClient)
 
     created = await auth_client.post(
         base,
-        json={"name": "别人的", "label": "凭据", "token": TOKEN_A2},
+        json={
+            "name": "别人的",
+            "label": "凭据",
+            "token": TOKEN_A2,
+            "expected_endpoint_revision": 1,
+        },
         headers=auth_headers(other_token),
     )
     assert created.status_code == 404
@@ -417,7 +513,12 @@ async def test_validation_error_does_not_echo_the_token(auth_client: httpx.Async
 
     empty_token = await auth_client.post(
         base,
-        json={"name": "研究助手", "label": "凭据", "token": ""},
+        json={
+            "name": "研究助手",
+            "label": "凭据",
+            "token": "",
+            "expected_endpoint_revision": 1,
+        },
         headers=auth_headers(world.token),
     )
     assert empty_token.status_code == 422
@@ -430,6 +531,7 @@ async def test_validation_error_does_not_echo_the_token(auth_client: httpx.Async
             "name": "研究助手",
             "label": "凭据",
             "token": TOKEN_A1,
+            "expected_endpoint_revision": 1,
             "owner_id": "someone-else",
         },
         headers=auth_headers(world.token),
@@ -1034,7 +1136,12 @@ async def test_missing_verifier_and_stale_key_fail_closed(auth_client, monkeypat
         server = await session.get(McpServer, sid)
         server.auth_schema = {"kind": "http_bearer", "verification": "example_projects"}
         await session.commit()
-    body = {"name": "甲", "label": "首枚", "token": TOKEN_A1}
+    body = {
+        "name": "甲",
+        "label": "首枚",
+        "token": TOKEN_A1,
+        "expected_endpoint_revision": 1,
+    }
     rejected = await auth_client.post(service + "/identities", headers=headers, json=body)
     assert rejected.status_code == 422
     with monkeypatch.context() as patch:

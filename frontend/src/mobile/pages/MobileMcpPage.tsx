@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { McpAssignPanel } from '../../components/McpAssignPanel'
 import { McpDetailBody } from '../../components/McpDetailBody'
 import { McpServerForm } from '../../components/McpServerForm'
 import { transportLabel } from '../../components/McpPicker'
 import { api } from '../../lib/api'
-import { hasMissingBuiltinParams } from '../../lib/mcp'
+import { authModeLabel, hasMissingBuiltinParams, isIdentityUnconfigured } from '../../lib/mcp'
 import type { AgentProfile, McpServer, McpServerDetail } from '../../lib/types'
 import { MobileSheet } from '../components/MobileSheet'
 import { MobileTopBar } from '../components/MobileTopBar'
@@ -18,13 +18,19 @@ export function MobileMcpPage() {
   const [sourceKind, setSourceKind] = useState('')
   const [detailId, setDetailId] = useState<string | null>(null)
   const [detail, setDetail] = useState<McpServerDetail | null>(null)
+  const [detailError, setDetailError] = useState<string | null>(null)
   const [assigning, setAssigning] = useState(false)
   // undefined＝关闭；null＝新建；对象＝编辑
-  const [editing, setEditing] = useState<McpServer | null | undefined>(undefined)
+  const [editing, setEditing] = useState<McpServerDetail | null | undefined>(undefined)
+  const [editingToken, setEditingToken] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [scanning, setScanning] = useState(false)
   const [loading, setLoading] = useState(true)
+  const detailSeq = useRef(0)
+  const detailIdRef = useRef<string | null>(null)
+  const editingSeq = useRef(0)
+  const modalOpenerRef = useRef<HTMLElement | null>(null)
 
   const reload = useCallback(
     async (params?: { source_kind?: string; q?: string }) => {
@@ -51,24 +57,95 @@ export function MobileMcpPage() {
 
   const refresh = () => reload({ source_kind: sourceKind || undefined, q: query || undefined })
 
+  const rememberOpener = () => {
+    modalOpenerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+  }
+
+  const restoreOpener = () => {
+    const opener = modalOpenerRef.current
+    modalOpenerRef.current = null
+    if (opener) window.setTimeout(() => opener.focus(), 0)
+  }
+
+  /** 打开详情：用请求序号丢弃切换 / 关闭后的旧响应。 */
   const openDetail = async (server: McpServer) => {
+    const seq = ++detailSeq.current
+    detailIdRef.current = server.id
     setDetailId(server.id)
     setDetail(null)
+    setDetailError(null)
     try {
-      setDetail(await api.getMcpServer(server.id))
+      const data = await api.getMcpServer(server.id)
+      if (seq === detailSeq.current && detailIdRef.current === server.id) setDetail(data)
     } catch (e) {
-      setError(describeError(e))
+      if (seq === detailSeq.current && detailIdRef.current === server.id) {
+        setError(describeError(e))
+      }
     }
   }
 
   const reloadDetail = async (id: string) => {
+    const seq = ++detailSeq.current
     await refresh()
+    if (seq !== detailSeq.current) return
     try {
-      setDetail(await api.getMcpServer(id))
-    } catch {
-      setDetail(null)
+      const data = await api.getMcpServer(id)
+      if (seq === detailSeq.current && detailIdRef.current === id) setDetail(data)
+    } catch (e) {
+      // 详情读不到时显式报错（不静默吞掉），并保留列表可继续操作。
+      if (seq === detailSeq.current && detailIdRef.current === id) {
+        setDetail(null)
+        setError(describeError(e))
+      }
     }
   }
+
+  const closeDetail = () => {
+    detailSeq.current += 1
+    detailIdRef.current = null
+    editingSeq.current += 1
+    setDetailId(null)
+    setDetail(null)
+    setDetailError(null)
+    setAssigning(false)
+    setEditing(undefined)
+    restoreOpener()
+  }
+
+  const openEditing = (row: McpServerDetail | null) => {
+    const token = ++editingSeq.current
+    setEditingToken(token)
+    setEditing(row)
+  }
+
+  const closeEditing = () => {
+    // 关闭窗口即令该窗口所属的保存回调失效。
+    editingSeq.current += 1
+    setEditing(undefined)
+    restoreOpener()
+  }
+
+  const closeAssigning = () => {
+    setAssigning(false)
+    restoreOpener()
+  }
+
+  /** 写操作开始时记录当前详情及请求序号，完成后只在仍是该服务时更新详情。 */
+  const beginDetailWrite = (serverId: string) => ({
+    serverId,
+    wasOpen: detailIdRef.current === serverId,
+    seq: detailSeq.current,
+  })
+
+  const detailWriteStillCurrent = (guard: {
+    serverId: string
+    wasOpen: boolean
+    seq: number
+  }) =>
+    guard.wasOpen &&
+    detailIdRef.current === guard.serverId &&
+    detailSeq.current === guard.seq
 
   const rescan = async () => {
     setScanning(true)
@@ -86,24 +163,42 @@ export function MobileMcpPage() {
   }
 
   const toggleEnabled = async (server: McpServerDetail) => {
+    const guard = beginDetailWrite(server.id)
+    setDetailError(null)
     try {
       await api.updateMcpServer(server.id, { enabled: !server.enabled })
-      await reloadDetail(server.id)
+      if (detailWriteStillCurrent(guard)) await reloadDetail(server.id)
+      else await refresh()
     } catch (e) {
-      setError(describeError(e))
+      const message = describeError(e)
+      if (detailIdRef.current === server.id) setDetailError(message)
+      else setError(message)
     }
   }
 
   const remove = async (server: McpServerDetail) => {
     if (!confirm(`删除 MCP 服务器「${server.name}」？已分配它的智能体需要先解除分配。`)) return
+    const guard = beginDetailWrite(server.id)
+    setDetailError(null)
     try {
       await api.deleteMcpServer(server.id)
-      setDetailId(null)
-      setDetail(null)
+      if (guard.wasOpen && detailIdRef.current === server.id) {
+        detailSeq.current += 1
+        detailIdRef.current = null
+        editingSeq.current += 1
+        setDetailId(null)
+        setDetail(null)
+        setDetailError(null)
+        setAssigning(false)
+        setEditing(undefined)
+        restoreOpener()
+      }
       setNotice(`已删除「${server.name}」`)
       await refresh()
     } catch (e) {
-      setError(describeError(e))
+      const message = describeError(e)
+      if (detailIdRef.current === server.id) setDetailError(message)
+      else setError(message)
     }
   }
 
@@ -115,7 +210,13 @@ export function MobileMcpPage() {
         title="MCP"
         subtitle="统一编目 · 通过智能体分配生效"
         actions={
-          <button className="btn sm primary" onClick={() => setEditing(null)}>
+          <button
+            className="btn sm primary"
+            onClick={() => {
+              rememberOpener()
+              openEditing(null)
+            }}
+          >
             新建
           </button>
         }
@@ -170,10 +271,20 @@ export function MobileMcpPage() {
                   {group.label}（{group.items.length}）
                 </div>
                 {group.items.map((server) => (
-                  <button key={server.id} className="m-item" onClick={() => void openDetail(server)}>
+                  <button
+                    key={server.id}
+                    className="m-item"
+                    onClick={() => {
+                      rememberOpener()
+                      void openDetail(server)
+                    }}
+                  >
                     <span className="m-item-main">
                       <span className="m-item-title">
                         {server.name}
+                        {server.auth_mode === 'identity' && (
+                          <span className="pill brand">{authModeLabel(server.auth_mode)}</span>
+                        )}
                         {!server.enabled && <span className="pill">已停用</span>}
                       </span>
                       <span className="m-item-sub">
@@ -181,14 +292,20 @@ export function MobileMcpPage() {
                         {server.description || server.url || server.command || '（无描述）'}
                       </span>
                     </span>
-                    <span className={`pill${server.available ? '' : ' err'}`}>
-                      {server.available
-                        ? hasMissingBuiltinParams(server)
-                          ? '待填参数'
-                          : server.used_by_agents > 0
-                            ? `${server.used_by_agents} 个智能体`
-                            : server.source_label
-                        : '来源已消失'}
+                    <span
+                      className={`pill${
+                        server.available && !isIdentityUnconfigured(server) ? '' : ' err'
+                      }`}
+                    >
+                      {isIdentityUnconfigured(server)
+                        ? '待配置'
+                        : server.available
+                          ? hasMissingBuiltinParams(server)
+                            ? '待填参数'
+                            : server.used_by_agents > 0
+                              ? `${server.used_by_agents} 个智能体`
+                              : server.source_label
+                          : '来源已消失'}
                     </span>
                     <span className="m-item-chevron">›</span>
                   </button>
@@ -203,28 +320,40 @@ export function MobileMcpPage() {
         <MobileSheet
           full
           title={`MCP · ${detail.name}`}
-          onClose={() => {
-            setDetailId(null)
-            setDetail(null)
-          }}
+          onClose={closeDetail}
+          escapeDisabled={Boolean(assigning || editing !== undefined)}
         >
+          {detailError && <div className="banner err">{detailError}</div>}
           <McpDetailBody
             server={detail}
             showName={false}
-            onAssign={() => setAssigning(true)}
-            onEdit={() => setEditing(detail)}
+            onAssign={() => {
+              rememberOpener()
+              setAssigning(true)
+            }}
+            onEdit={() => {
+              rememberOpener()
+              openEditing(detail)
+            }}
             onToggle={() => void toggleEnabled(detail)}
             onDelete={() => void remove(detail)}
+            onRefreshServer={async () => {
+              if (detailIdRef.current === detail.id) await reloadDetail(detail.id)
+            }}
           />
         </MobileSheet>
       )}
 
       {assigning && detail && (
-        <MobileSheet full title={`分配「${detail.name}」`} onClose={() => setAssigning(false)}>
+        <MobileSheet full title={`分配「${detail.name}」`} onClose={closeAssigning}>
           <McpAssignPanel
             server={detail}
             agents={agents}
-            onChanged={() => reloadDetail(detail.id)}
+            onChanged={async () => {
+              const guard = beginDetailWrite(detail.id)
+              if (detailWriteStillCurrent(guard)) await reloadDetail(detail.id)
+              else await refresh()
+            }}
           />
         </MobileSheet>
       )}
@@ -233,15 +362,28 @@ export function MobileMcpPage() {
         <MobileSheet
           full
           title={editing ? `编辑 MCP · ${editing.name}` : '新建 MCP 服务器'}
-          onClose={() => setEditing(undefined)}
+          onClose={closeEditing}
         >
           <McpServerForm
             server={editing}
-            onCancel={() => setEditing(undefined)}
+            onCancel={closeEditing}
             onSaved={async (row) => {
-              setEditing(undefined)
+              // 所属编辑窗口已关闭或被新窗口替换：过期回调只刷新列表，
+              // 不关闭新窗口、不切换选择、不重新打开详情。
+              if (editingToken !== editingSeq.current) {
+                await refresh()
+                return
+              }
+              const wasEditing = editing !== null
+              const detailBefore = detailIdRef.current
+              closeEditing()
+              const closedToken = editingSeq.current
               setNotice(`已保存「${row.name}」`)
               await refresh()
+              if (editingSeq.current !== closedToken) return
+              // 保存期间若已经打开了别的服务详情，或关闭了原详情，不覆盖当前页面。
+              if (detailIdRef.current !== detailBefore) return
+              if (wasEditing && detailBefore !== row.id) return
               await openDetail(row)
             }}
           />

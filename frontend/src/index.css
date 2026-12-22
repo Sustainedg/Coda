@@ -922,6 +922,64 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .mcp-hint { font-size: 11.5px; color: var(--text-dim); line-height: 1.7; }
 
+/* 独立身份：服务状态 + 身份列表 / 选中详情 + 凭据生命周期（两端共用这一份） */
+.mcp-identity-section { gap: 12px; }
+.mcp-identity-service { display: flex; flex-direction: column; gap: 6px; }
+.mcp-identity-layout { display: grid; grid-template-columns: 1fr; gap: 12px; align-items: start; }
+@media (min-width: 760px) {
+  .mcp-identity-layout { grid-template-columns: minmax(190px, 0.85fr) minmax(0, 1.4fr); }
+}
+.mcp-identity-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.mcp-identity-item {
+  display: flex; flex-direction: column; gap: 4px; width: 100%; text-align: left;
+  padding: 9px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-input); color: var(--text); font: inherit; cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.mcp-identity-item:hover { background: var(--bg-hover); }
+.mcp-identity-item:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+.mcp-identity-item.active { border-color: var(--brand); background: var(--brand-soft); }
+.mcp-identity-item-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mcp-identity-item-name { font-size: 12.5px; font-weight: 650; overflow-wrap: anywhere; }
+.mcp-identity-item-meta { font-size: 11px; color: var(--text-dim); line-height: 1.5; overflow-wrap: anywhere; }
+.mcp-identity-detail { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.mcp-identity-detail-head { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+.mcp-identity-detail-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.mcp-identity-detail-name { font-size: 13.5px; font-weight: 650; overflow-wrap: anywhere; }
+.mcp-identity-detail-meta { gap: 5px; }
+.mcp-identity-detail-actions { flex: none; }
+.mcp-identity-subsection { display: flex; flex-direction: column; gap: 7px; padding-top: 9px; border-top: 1px dashed var(--border); }
+.mcp-identity-form {
+  display: flex; flex-direction: column; gap: 10px; padding: 11px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-input);
+}
+.mcp-identity-form-head { align-items: baseline; }
+.mcp-identity-confirm {
+  display: flex; flex-direction: column; gap: 7px; padding: 11px 12px;
+  border: 1px solid rgba(251, 191, 36, 0.35); border-radius: var(--radius-sm);
+  background: rgba(251, 191, 36, 0.08); font-size: 12px; line-height: 1.6;
+}
+.mcp-identity-confirm strong { color: var(--warn); }
+.mcp-bind-impact { display: flex; flex-direction: column; gap: 4px; }
+.mcp-credential-row {
+  display: flex; flex-direction: column; gap: 5px; padding: 9px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-panel);
+}
+.mcp-credential-row.retired { opacity: 0.72; }
+.mcp-credential-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mcp-credential-label { font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
+.mcp-credential-meta { display: flex; flex-wrap: wrap; gap: 3px 12px; font-size: 11px; color: var(--text-dim); line-height: 1.55; }
+.mcp-credential-actions { margin-top: 1px; }
+.mcp-identity-verify { display: flex; flex-direction: column; gap: 7px; }
+.mcp-project-result {
+  display: flex; flex-direction: column; gap: 6px; padding: 9px 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-panel);
+}
+.mcp-project-row { display: grid; grid-template-columns: 46px 1fr; gap: 6px; align-items: start; }
+.mcp-endpoint-confirm { display: flex; flex-direction: column; gap: 7px; font-size: 12px; line-height: 1.6; }
+.mcp-endpoint-change { display: flex; flex-direction: column; gap: 2px; }
+.mcp-endpoint-notes { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; }
+
 /* ================= 折叠分组：标题一行（点一下展开 / 折叠），内容默认收起（两端共用这一份）================= */
 .collapse-group { display: flex; flex-direction: column; }
 .collapse-head {

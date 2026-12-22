@@ -33,6 +33,7 @@ from ..models import (
 )
 from ..runtime import mcp as mcp_service
 from ..runtime import mcp_identities as identities
+from ..runtime.mcp_common import normalize_endpoint
 from ..schemas import (
     McpCredentialCreate,
     McpCredentialListRead,
@@ -228,7 +229,13 @@ async def update_mcp_server(
         # 独立身份服务换址：端点版本 +1，旧凭据据此失效（与凭据在同一事务里提交）。
         if stored_mode == "identity" and payload.url is not None:
             current = (row.url or "").strip()
-            if payload.url.strip() != current:
+            requested = payload.url.strip()
+            same_endpoint = requested == current
+            if not same_endpoint and current and requested:
+                current_norm, _ = normalize_endpoint(current)
+                requested_norm, _ = normalize_endpoint(requested)
+                same_endpoint = current_norm == requested_norm
+            if not same_endpoint:
                 if not payload.confirm_endpoint_change:
                     raise mcp_service.McpError(
                         "更换服务器地址需要明确确认", status_code=409
@@ -245,8 +252,9 @@ async def update_mcp_server(
                     url=payload.url,
                     confirm=True,
                 )
-                # 换址已经写好地址：下面不要再用请求里的旧地址覆盖它。
-                payload = payload.model_copy(update={"url": None})
+            # 换址由 change_endpoint 写好地址；规范化后等价（例如仅末尾斜杠不同）
+            # 视为未换址。两种情况都不再用请求里的 url 覆盖服务行。
+            payload = payload.model_copy(update={"url": None})
         row = await mcp_service.update_row(
             session,
             row,
@@ -408,6 +416,7 @@ async def create_mcp_identity(
             session,
             owner_id=owner_id_for(user),
             server_id=mcp_id,
+            expected_endpoint_revision=payload.expected_endpoint_revision,
             name=payload.name,
             label=payload.label,
             token=payload.token.get_secret_value(),

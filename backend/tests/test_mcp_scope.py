@@ -51,6 +51,7 @@ async def _create_identity(owner_id: str | None, server_id: str, name: str = "�
             session,
             owner_id=owner_id,
             server_id=server_id,
+            expected_endpoint_revision=1,
             name=name,
             label="首枚凭据",
             token=TOKEN_A1,

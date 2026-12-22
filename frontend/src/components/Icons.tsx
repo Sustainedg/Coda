@@ -128,6 +128,16 @@ export function PlusIcon(props: IconProps) {
   )
 }
 
+/** 关闭 / 移除：细十字线（标签胶囊上的「移除」按钮）。 */
+export function CloseIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M6 6l12 12" />
+      <path d="M18 6L6 18" />
+    </Icon>
+  )
+}
+
 /** 汉堡三横线：展开 / 折叠侧栏抽屉（顶栏左上角）。 */
 export function MenuIcon(props: IconProps) {
   return (

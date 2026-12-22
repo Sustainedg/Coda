@@ -18,6 +18,7 @@ import {
   type McpBindingValidation,
 } from '../lib/mcpBindings'
 import { identityStateLabel, identityStatePill } from '../lib/mcp'
+import { CloseIcon, McpIcon } from './Icons'
 import { McpPicker } from './McpPicker'
 
 interface EditorProps {
@@ -88,7 +89,7 @@ export function McpBindingPills({
             key={`${binding.mcpServerId}:${binding.identityId ?? ''}:${index}`}
             title={issues.map((issue) => issue.message).join('\n') || undefined}
           >
-            🔌 {name}
+            <McpIcon size={12} /> {name}
             {identityText}
             <button
               type="button"
@@ -97,7 +98,7 @@ export function McpBindingPills({
               disabled={disabled}
               aria-label={`移除 MCP「${name}」`}
             >
-              ✕
+              <CloseIcon size={11} />
             </button>
           </span>
         )

@@ -10,7 +10,7 @@ import { AgentAvatarPicker } from '../components/AgentAvatarPicker'
 import { AgentImSettings } from '../components/AgentImSettings'
 import { AgentUsagePanel } from '../components/AgentUsagePanel'
 import { AgentSettingsSection } from '../components/AgentSettingsSection'
-import { McpPicker } from '../components/McpPicker'
+import { McpBindingEditor, McpBindingPills } from '../components/McpBindingEditor'
 import { SkillPicker } from '../components/SkillPicker'
 import {
   ChatIcon,
@@ -31,13 +31,13 @@ import {
   type AgentDraftApi,
   type AgentDraftScope,
 } from '../lib/agentDraft'
+import { useAgentMcpAssignment } from '../lib/mcpBindings'
 import { PROMPT_TEMPLATES } from '../lib/promptTemplates'
 import type {
   AgentProfile,
   AgentType,
   Credential,
   Gateway,
-  McpServer,
   Skill,
 } from '../lib/types'
 
@@ -495,6 +495,7 @@ function AgentModelPanel({
   const gateway = gateways.find((g) => g.id === draft.gatewayId) ?? null
   const modelChoices = gateway?.selected_models ?? []
   const protocolMismatch = !!(gateway && selected?.protocol && gateway.protocol !== selected.protocol)
+  const hasIdentityBinding = (agent.mcp_servers ?? []).some((item) => Boolean(item.identity_id))
 
   return (
     <section className="stack">
@@ -516,7 +517,10 @@ function AgentModelPanel({
               if (!next) return
               if (
                 !confirm(
-                  `换成「${next.name}」内核？网关与模型会回到默认，不属于新内核的技能 / MCP 分配会被丢弃。`,
+                  `换成「${next.name}」内核？网关与模型会回到默认，不属于新内核的技能 / MCP 分配会被丢弃。` +
+                    (hasIdentityBinding
+                      ? '该智能体绑定了独立身份服务：换内核前请先在「MCP」标签页解除身份绑定，否则无法保存。'
+                      : ''),
                 )
               )
                 return
@@ -958,69 +962,51 @@ function AgentSkillsPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: ()
 /* ---------- MCP ---------- */
 
 function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () => Promise<void> }) {
-  const [servers, setServers] = useState<McpServer[]>([])
-  const [types, setTypes] = useState<AgentType[]>([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [mcpIds, setMcpIds] = useState<string[]>(agent.mcp_ids ?? [])
-  const [pickerOpen, setPickerOpen] = useState(false)
-  const [saving, setSaving] = useState(false)
-
-  const reload = useCallback(async () => {
-    setLoading(true)
-    try {
-      const [serverList, typeList] = await Promise.all([api.listMcpServers(), api.agentTypes()])
-      setServers(serverList)
-      setTypes(typeList)
-      setError(null)
-    } catch (e) {
-      setError(describe(e))
-    } finally {
-      setLoading(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    void reload()
-  }, [reload])
-
-  const selected = types.find((type) => type.id === agent.type_id) ?? null
-  const supportsMcp = !!selected?.capabilities.mcp
-  // 平台通用的服务器（type_id 为空）可以分配给任意内核；扫描来的只能给同内核。
-  const assignable = useMemo(
-    () => servers.filter((server) => !server.type_id || server.type_id === agent.type_id),
-    [servers, agent.type_id],
-  )
-  const picked = useMemo(
-    () => assignable.filter((server) => mcpIds.includes(server.id)),
-    [assignable, mcpIds],
-  )
-  const otherMcp = servers.length - assignable.length
-
-  const toggleMcp = (id: string) =>
-    setMcpIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
-
-  const save = async () => {
-    setSaving(true)
-    try {
-      // MCP 分配整表替换：没挂上的服务器对这次运行不生效。
-      await api.setAgentMcpServers(agent.id, mcpIds)
-      await onSaved()
-    } catch (e) {
-      setError(describe(e))
-    } finally {
-      setSaving(false)
-    }
-  }
+  const {
+    servers,
+    loading,
+    error,
+    notice,
+    baseline,
+    draft,
+    setDraft,
+    consistent,
+    pickerOpen,
+    setPickerOpen,
+    saving,
+    validation,
+    canSave,
+    selected,
+    supportsMcp,
+    assignable,
+    otherMcp,
+    identityLists,
+    save,
+    retryConsistent,
+  } = useAgentMcpAssignment(agent, onSaved)
+  const blocking = validation.issues.filter((issue) => issue.blocking)
 
   return (
     <section className="stack">
       {error && <div className="banner err">{error}</div>}
+      {notice && <div className="banner ok">{notice}</div>}
       {!supportsMcp ? (
         <div className="banner info">该内核不支持 MCP，这个智能体不会连任何 MCP 服务器。</div>
       ) : (
         <>
           {loading && <div className="banner info">正在加载 MCP 目录…</div>}
+          {!consistent && (
+            <div className="banner warn">
+              MCP 分配数据不一致，已禁止覆盖。
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => void retryConsistent()}
+              >
+                重新读取
+              </button>
+            </div>
+          )}
           <AgentSettingsSection
             title="已挂载 MCP"
             hint="智能体能连的 MCP 服务器只能来自这里的分配：没挂上的不会被加载。"
@@ -1031,23 +1017,19 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
                 type="button"
                 className="btn sm"
                 onClick={() => setPickerOpen(true)}
-                disabled={assignable.length === 0}
+                disabled={assignable.length === 0 || !consistent}
               >
-                {mcpIds.length > 0 ? '管理 MCP' : '选择 MCP'}（可选 {assignable.length} 个）
+                {draft.length > 0 ? '管理 MCP' : '选择 MCP'}（可选 {assignable.length} 个）
               </button>
-              {picked.map((server) => (
-                <span className="pill" key={server.id}>
-                  🔌 {server.name}
-                  <button
-                    type="button"
-                    className="btn ghost sm"
-                    onClick={() => toggleMcp(server.id)}
-                    aria-label={`移除 MCP「${server.name}」`}
-                  >
-                    ✕
-                  </button>
-                </span>
-              ))}
+              <McpBindingPills
+                draft={draft}
+                servers={servers}
+                briefs={agent.mcp_servers}
+                identitiesByServer={identityLists.identitiesByServer}
+                validation={validation}
+                onChange={setDraft}
+                disabled={saving || !consistent}
+              />
             </div>
             {assignable.length === 0 && !loading && (
               <span className="field-help">
@@ -1061,14 +1043,21 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
             )}
           </AgentSettingsSection>
 
+          {!validation.ok && blocking.length > 0 && (
+            <div className="banner err">
+              {blocking[0]?.message}
+              {blocking.length > 1 ? `（另有 ${blocking.length - 1} 项问题）` : ''}
+            </div>
+          )}
+
           <div className="agent-save-row">
-            <button className="btn primary" onClick={() => void save()} disabled={saving}>
-              {saving ? '保存中…' : `保存 MCP 分配（已挂 ${mcpIds.length}）`}
+            <button className="btn primary" onClick={() => void save()} disabled={!canSave}>
+              {saving ? '保存中…' : `保存 MCP 分配（已挂 ${draft.length}）`}
             </button>
           </div>
         </>
       )}
-      {pickerOpen && (
+      {pickerOpen && supportsMcp && (
         <div className="card" style={{ gap: 10 }}>
           <div className="row" style={{ gap: 8 }}>
             <div className="card-section-title" style={{ margin: 0, flex: 1 }}>
@@ -1078,7 +1067,23 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
               收起
             </button>
           </div>
-          <McpPicker servers={assignable} selected={mcpIds} onChange={setMcpIds} />
+          <McpBindingEditor
+            servers={servers}
+            pickerServers={assignable}
+            draft={draft}
+            baseline={baseline}
+            onChange={setDraft}
+            validation={validation}
+            identitiesByServer={identityLists.identitiesByServer}
+            identityLoadingByServer={identityLists.loadingByServer}
+            identityErrorsByServer={identityLists.errorsByServer}
+            onRetryIdentities={(serverId) => void identityLists.reload(serverId)}
+            briefs={agent.mcp_servers}
+            agentId={agent.id}
+            agentIdentitySupport={agent.mcp_identity_support}
+            agentIdentityReason={agent.mcp_identity_reason}
+            disabled={saving || !consistent}
+          />
         </div>
       )}
     </section>

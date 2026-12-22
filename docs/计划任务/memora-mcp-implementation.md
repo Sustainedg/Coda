@@ -1,6 +1,6 @@
 # Coda MCP 多身份与 Memora 接入工程实施手册
 
-**进度：T01–T10 已实施，T11–T16 待实施。** 基线为 Coda `7f21539` 与同一工作区的设计文档。本文只覆盖 [接入计划](memora-mcp-plan.md) 的 0、A、B、C 四批。先看 [交互演示](memora-mcp-demo.html) 理解用户操作，评审时对照 [SDK 与多租户边界](../架构/sdk-multitenancy-review.md) 和 [架构 §6](../架构/architecture.md)。
+**进度：T01–T11 已实施，T12–T16 待实施。** 基线为 Coda `7f21539` 与同一工作区的设计文档。本文只覆盖 [接入计划](memora-mcp-plan.md) 的 0、A、B、C 四批。先看 [交互演示](memora-mcp-demo.html) 理解用户操作，评审时对照 [SDK 与多租户边界](../架构/sdk-multitenancy-review.md) 和 [架构 §6](../架构/architecture.md)。
 
 最终验收时，同一用户只填一次 Memora 地址，研究助手与写作助手同时运行且各用自己的身份。研究助手从 A1 切到 A2 后仍访问原来的私有项目，写作助手继续使用 B1。旧的共享鉴权、Basic Memory 和任务卡保持兼容。
 

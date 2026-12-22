@@ -1258,6 +1258,24 @@ code, pre, .mono { font-family: var(--mono); }
 .mcp-endpoint-change { display: flex; flex-direction: column; gap: 2px; }
 .mcp-endpoint-notes { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; }
 
+/* 绑定编辑 / 服务分配：身份下拉、校验提示、历史占用（两端共用这一份） */
+.mcp-bind-editor { display: flex; flex-direction: column; gap: 12px; }
+.mcp-bind-identity-list { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; border-top: 1px dashed var(--border); }
+.mcp-bind-identity-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 11px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-input); }
+.mcp-bind-identity-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mcp-bind-identity-name { font-size: 12.5px; font-weight: 650; overflow-wrap: anywhere; }
+.mcp-bind-identity-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.mcp-bind-identity-controls .select { flex: 1; min-width: 160px; }
+.mcp-bind-issue { font-size: 11.5px; line-height: 1.6; overflow-wrap: anywhere; }
+.mcp-bind-issue.err { color: var(--danger); }
+.mcp-bind-issue.warn { color: var(--warn); }
+.mcp-assign-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 11px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-input); }
+.mcp-assign-row-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.mcp-assign-row-name { font-size: 12.5px; font-weight: 650; overflow-wrap: anywhere; }
+.mcp-assign-row-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.mcp-assign-row-controls .select { flex: 1; min-width: 170px; }
+.mcp-bind-history { display: flex; flex-direction: column; gap: 8px; padding-top: 9px; border-top: 1px dashed var(--border); }
+
 /* ================= 折叠分组：标题一行（点一下展开 / 折叠），内容默认收起（两端共用这一份）================= */
 .collapse-group { display: flex; flex-direction: column; }
 .collapse-head {

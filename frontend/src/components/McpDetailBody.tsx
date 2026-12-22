@@ -91,14 +91,14 @@ export function McpDetailBody({
       </div>
 
       <div className="mcp-actions">
-        {server.assignable !== false && server.auth_mode !== 'identity' && (
+        {server.assignable !== false && (
           <button className="btn sm primary" onClick={onAssign}>
             分配给智能体
           </button>
         )}
         {server.assignable !== false && server.auth_mode === 'identity' && (
           <span className="mcp-hint">
-            独立身份服务要按身份分配：到智能体页选择这个服务时再挑身份，不能只按服务整项挂载。
+            独立身份服务分配时要为智能体选择一个身份；也可以到智能体页面的 MCP 标签里选择。
           </span>
         )}
         {server.editable ? (
@@ -174,6 +174,7 @@ export function McpDetailBody({
           key={server.id}
           server={server}
           onRefreshServer={onRefreshServer}
+          agentsSignature={server.agents.map((agent) => agent.id).join('|')}
         />
       )}
 

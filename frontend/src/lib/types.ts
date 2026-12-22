@@ -319,6 +319,12 @@ export interface AgentMcpBrief {
   identity_state?: string | null
 }
 
+/** 一条「服务 + 独立身份」绑定（提交给 PUT /api/agents/{id}/mcp-servers 的 bindings 项）。 */
+export interface AgentMcpBinding {
+  mcp_server_id: string
+  identity_id?: string | null
+}
+
 /** 智能体：人格 + 内核 + 网关 + 模型（原「角色」与「智能体实例」合并而来）。 */
 /** 凭据库里的凭据：全局一份，智能体按引用使用。值永不回传，只有掩码。 */
 export interface Credential {

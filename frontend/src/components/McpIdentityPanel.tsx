@@ -17,6 +17,7 @@ import type {
   McpCredentialList,
   McpIdentity,
   McpIdentityCredential,
+  McpIdentityBinding,
   McpIdentityProject,
   McpServer,
 } from '../lib/types'
@@ -28,6 +29,7 @@ type ConfirmAction =
   | { kind: 'delete' }
   | { kind: 'activate'; credentialId: string }
   | { kind: 'retire'; credentialId: string }
+  | { kind: 'release'; binding: McpIdentityBinding }
 
 /**
  * MCP 独立身份管理面板（桌面端与移动端共用）。
@@ -42,10 +44,13 @@ type ConfirmAction =
 export function McpIdentityPanel({
   server,
   onRefreshServer,
+  agentsSignature,
 }: {
   server: McpServer
   /** 端点 / 服务信息可能已在别处更新：通知外层重读详情（例如换址后的 409 刷新） */
   onRefreshServer?: () => void | Promise<void>
+  /** 占用该服务的智能体变化标记：分配变化后据此重读身份与占用摘要 */
+  agentsSignature?: string
 }) {
   const [identities, setIdentities] = useState<McpIdentity[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -221,6 +226,9 @@ export function McpIdentityPanel({
     server.enabled,
     server.endpoint_revision,
     server.supports_verification,
+    agentsSignature,
+    // 详情在分配 / 换址后会被重新读取成新对象：占用与绑定影响要一起刷新。
+    server,
   ])
 
   useEffect(() => {
@@ -464,6 +472,35 @@ export function McpIdentityPanel({
     }
   }
 
+  /** 只允许解除「已删除智能体」的历史占用；活跃智能体一律走完整分配接口。 */
+  const confirmReleaseBinding = async (binding: McpIdentityBinding) => {
+    if (!selectedIdentity || busyRef.current) return
+    if (!binding.deleted) {
+      setError('这个智能体还在使用中，请到智能体页解除分配')
+      return
+    }
+    if (!beginBusy('release-binding')) return
+    setError(null)
+    setNotice(null)
+    try {
+      await api.releaseMcpIdentityBinding(
+        server.id,
+        selectedIdentity.id,
+        binding.profile_id,
+        selectedIdentity.version,
+        binding.mcp_revision,
+      )
+      setConfirming(null)
+      setNotice(`已解除已删除智能体「${binding.name}」对身份「${selectedIdentity.name}」的历史占用`)
+      await refreshAll(selectedIdentity.id)
+      await onRefreshServer?.()
+    } catch (e) {
+      await handleActionError(e, selectedIdentity.id)
+    } finally {
+      endBusy()
+    }
+  }
+
   const openAddCredential = () => {
     if (!selectedIdentity) return
     resetAddCredential()
@@ -653,6 +690,13 @@ export function McpIdentityPanel({
         title: `确认删除身份「${selectedIdentity.name}」？`,
         body: '删除会清空该身份的凭据密文并退役凭据；没有智能体占用时才能删除。',
         label: '确认删除身份',
+      }
+    }
+    if (confirming.kind === 'release') {
+      return {
+        title: `确认解除已删除智能体「${confirming.binding.name}」的历史占用？`,
+        body: '只解除这条已删除智能体对该身份的占用，不影响其他绑定；需要重新分配才能恢复。',
+        label: '确认解除历史占用',
       }
     }
     const credential = credentialItems.find((item) => item.id === confirming.credentialId)
@@ -1037,6 +1081,8 @@ export function McpIdentityPanel({
                         else if (confirming.kind === 'delete') void confirmDeleteIdentity()
                         else if (confirming.kind === 'activate') {
                           void confirmActivateCredential(confirming.credentialId)
+                        } else if (confirming.kind === 'release') {
+                          void confirmReleaseBinding(confirming.binding)
                         } else void confirmRetireCredential(confirming.credentialId)
                       }}
                       disabled={
@@ -1064,14 +1110,35 @@ export function McpIdentityPanel({
                   <>
                     <div className="row wrap" style={{ gap: 6 }}>
                       {selectedIdentity.bindings.map((binding) => (
-                        <span className="pill" key={binding.profile_id}>
-                          {binding.name}
-                          {binding.deleted ? '（已删除）' : ''}
+                        <span
+                          key={binding.profile_id}
+                          className="row"
+                          style={{ gap: 4, alignItems: 'center' }}
+                        >
+                          <span className="pill">
+                            {binding.name}
+                            {binding.deleted ? '（已删除）' : ''}
+                          </span>
+                          {binding.deleted && (
+                            <button
+                              type="button"
+                              className="btn sm ghost"
+                              disabled={busy !== null}
+                              onClick={() => {
+                                setError(null)
+                                setNotice(null)
+                                setConfirming({ kind: 'release', binding })
+                              }}
+                            >
+                              解除历史占用
+                            </button>
+                          )}
                         </span>
                       ))}
                     </div>
                     <span className="field-help">
-                      以上本人智能体绑定了这个身份；标「已删除」的是历史占用，仍需先解除才能删除身份。解绑请到智能体页操作。
+                      以上本人智能体绑定了这个身份；标「已删除」的是历史占用，仍需先解除才能删除身份。
+                      活跃智能体的解绑请到智能体页或服务分配面板操作。
                     </span>
                   </>
                 ) : (

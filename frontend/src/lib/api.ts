@@ -9,7 +9,7 @@ import type {
   ContextSettings, ContextUsage,
   ConversationDetail, ConversationListSnapshot, ConversationModelOptions, Credential,
   Device, DeviceAgent, DeviceAuditEvent, DeviceList, DevicePairingCode,
-  Gateway, GatewayList, GatewayProbeResult, McpRescanResult, McpServer,
+  Gateway, GatewayList, GatewayProbeResult, AgentMcpBinding, McpRescanResult, McpServer,
   McpCredentialCreatePayload, McpCredentialList, McpIdentity, McpIdentityCreatePayload,
   McpIdentityList, McpIdentityUpdatePayload, McpIdentityVerifyResult,
   ReusableConversation,
@@ -366,6 +366,12 @@ export const api = {
     request<AgentProfile>(`/api/agents/${id}/mcp-servers`, {
       method: 'PUT',
       body: JSON.stringify({ mcp_ids: mcpIds }),
+    }),
+  /** 整表替换智能体的 MCP 绑定（服务 + 独立身份），带分配版本做并发检测。 */
+  setAgentMcpBindings: (id: string, bindings: AgentMcpBinding[], expectedRevision: number) =>
+    request<AgentProfile>(`/api/agents/${encodeURIComponent(id)}/mcp-servers`, {
+      method: 'PUT',
+      body: JSON.stringify({ expected_revision: expectedRevision, bindings }),
     }),
 
   // --- 运行时（各 CLI 内核的安装 / 更新 / 卸载）-----------------------------

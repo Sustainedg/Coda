@@ -601,10 +601,25 @@ export function useAgentMcpAssignment(
         toAgentBindingsPayload(draft),
         baseRevision,
       )
-      const next = assignmentConsistent(result) ? fromAgent(result) : draft
+      if (!assignmentConsistent(result)) {
+        // 保存响应的读模型自身不一致：不能拿它当「保存成功」的事实，
+        // 禁止继续写入并重新读取，等拿到一致的最新分配后再允许编辑。
+        appliedKeyRef.current = ''
+        wasConsistentRef.current = false
+        setConsistent(false)
+        setError('保存后的 MCP 分配数据不一致，已禁止继续写入；请点「重新读取」恢复')
+        try {
+          await api.getAgent(agent.id)
+        } catch {
+          // 重读失败不掩盖上面的禁写状态；错误仍由本次的提示承载。
+        }
+        void onSaved().catch(() => undefined)
+        return
+      }
       appliedKeyRef.current = `${result.id}:${result.mcp_revision ?? 0}`
       wasConsistentRef.current = true
       setConsistent(true)
+      const next = fromAgent(result)
       setBaseline(next)
       setDraft(next)
       setBaseRevision(result.mcp_revision ?? 0)
@@ -620,12 +635,15 @@ export function useAgentMcpAssignment(
           fresh = null
         }
         if (fresh && assignmentConsistent(fresh)) {
+          // 冲突说明本端草稿基于的版本已过期：放弃本地草稿，恢复为最新完整分配，
+          // 让用户在最新状态上重新操作 —— 继续保留旧草稿会把其他端刚提交的修改覆盖掉。
           appliedKeyRef.current = `${fresh.id}:${fresh.mcp_revision ?? 0}`
           wasConsistentRef.current = true
           setConsistent(true)
-          setBaseline(fromAgent(fresh))
+          const latest = fromAgent(fresh)
+          setBaseline(latest)
+          setDraft(latest)
           setBaseRevision(fresh.mcp_revision ?? 0)
-          // 保留用户本地草稿，让用户确认后重新保存；不自动重放。
         }
         await identityLists.reloadMany(identityServerIds)
         void onSaved().catch(() => undefined)

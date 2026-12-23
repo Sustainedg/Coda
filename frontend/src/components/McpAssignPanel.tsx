@@ -123,11 +123,22 @@ export function McpAssignPanel({
     setError(null)
     setNotice(null)
     try {
+      // 页面当前展示的分配版本是这次勾选的草稿基准：提交前读取最新分配，
+      // 版本不一致就中止 —— 不能拿刚读到的最新版本当 expected_revision 绕过并发保护，
+      // 否则旧页面会覆盖其他入口（另一端 / 另一标签）刚提交的修改。
+      const viewing = effectiveAgents.find((item) => item.id === agent.id) ?? agent
+      const viewingRevision = viewing.mcp_revision ?? 0
       const fresh = await api.getAgent(agent.id)
       if (!assignmentConsistent(fresh)) {
         setOverrides((prev) => ({ ...prev, [agent.id]: fresh }))
         setError('这个智能体的 MCP 分配数据不一致，已刷新，请确认后重试')
         await onChanged()
+        return
+      }
+      if ((fresh.mcp_revision ?? 0) !== viewingRevision) {
+        setOverrides((prev) => ({ ...prev, [agent.id]: fresh }))
+        await onChanged()
+        setError('这个智能体的 MCP 分配已在其他入口被修改，已刷新到最新状态，请重新操作')
         return
       }
       const base = fromAgent(fresh)
@@ -170,11 +181,26 @@ export function McpAssignPanel({
     setError(null)
     setNotice(null)
     try {
+      // 同上：身份选择基于页面展示的版本做出，版本已变就中止提交并回显最新分配。
+      const viewing = effectiveAgents.find((item) => item.id === agent.id) ?? agent
+      const viewingRevision = viewing.mcp_revision ?? 0
       const fresh = await api.getAgent(agent.id)
       if (!assignmentConsistent(fresh)) {
         setOverrides((prev) => ({ ...prev, [agent.id]: fresh }))
         setError('这个智能体的 MCP 分配数据不一致，已刷新，请确认后重试')
         await onChanged()
+        return
+      }
+      if ((fresh.mcp_revision ?? 0) !== viewingRevision) {
+        setOverrides((prev) => ({ ...prev, [agent.id]: fresh }))
+        setPending((prev) => ({
+          ...prev,
+          [agent.id]:
+            fresh.mcp_servers?.find((item) => item.id === server.id)?.identity_id ?? null,
+        }))
+        await identityLists.reload(server.id)
+        await onChanged()
+        setError('这个智能体的 MCP 分配已在其他入口被修改，已刷新到最新状态，请重新选择身份后再提交')
         return
       }
       const base = fromAgent(fresh)
@@ -237,11 +263,26 @@ export function McpAssignPanel({
     setError(null)
     setNotice(null)
     try {
+      // 同上：解除动作也基于页面展示的版本，版本已变就中止并回显最新分配。
+      const viewing = effectiveAgents.find((item) => item.id === agent.id) ?? agent
+      const viewingRevision = viewing.mcp_revision ?? 0
       const fresh = await api.getAgent(agent.id)
       if (!assignmentConsistent(fresh)) {
         setOverrides((prev) => ({ ...prev, [agent.id]: fresh }))
         setError('这个智能体的 MCP 分配数据不一致，已刷新，请确认后重试')
         await onChanged()
+        return
+      }
+      if ((fresh.mcp_revision ?? 0) !== viewingRevision) {
+        setOverrides((prev) => ({ ...prev, [agent.id]: fresh }))
+        setPending((prev) => ({
+          ...prev,
+          [agent.id]:
+            fresh.mcp_servers?.find((item) => item.id === server.id)?.identity_id ?? null,
+        }))
+        await identityLists.reload(server.id)
+        await onChanged()
+        setError('这个智能体的 MCP 分配已在其他入口被修改，已刷新到最新状态，请重新确认后再操作')
         return
       }
       const base = fromAgent(fresh)

@@ -45,6 +45,7 @@ export function McpAssignPanel({
   const isIdentity = server.auth_mode === 'identity'
   const identityLists = useMcpIdentityLists(isIdentity ? [server.id] : [])
   const identities = identityLists.identitiesByServer[server.id] ?? []
+  const identitiesLoaded = identityLists.identitiesByServer[server.id] !== undefined
   const identitiesLoading = Boolean(identityLists.loadingByServer[server.id])
   const identitiesError = identityLists.errorsByServer[server.id] ?? null
   const [overrides, setOverrides] = useState<Record<string, AgentProfile>>({})
@@ -151,6 +152,12 @@ export function McpAssignPanel({
         toAgentBindingsPayload(next),
         fresh.mcp_revision ?? 0,
       )
+      if (!assignmentConsistent(result)) {
+        await syncFreshAgent(agent.id)
+        await onChanged()
+        setError('保存后的 MCP 分配数据不一致，已刷新最新状态，请确认后再操作')
+        return
+      }
       setOverrides((prev) => ({ ...prev, [agent.id]: result }))
       setNotice(
         wasAssigned
@@ -234,6 +241,18 @@ export function McpAssignPanel({
         toAgentBindingsPayload(next),
         fresh.mcp_revision ?? 0,
       )
+      if (!assignmentConsistent(result)) {
+        const synced = await syncFreshAgent(agent.id)
+        setPending((prev) => ({
+          ...prev,
+          [agent.id]:
+            synced?.mcp_servers?.find((item) => item.id === server.id)?.identity_id ?? null,
+        }))
+        await identityLists.reload(server.id)
+        await onChanged()
+        setError('保存后的 MCP 分配数据不一致，已刷新最新状态，请重新确认后再提交')
+        return
+      }
       setOverrides((prev) => ({ ...prev, [agent.id]: result }))
       clearPending(agent.id)
       setNotice(`已把「${server.name}」分配给「${agent.name}」`)
@@ -301,6 +320,18 @@ export function McpAssignPanel({
         toAgentBindingsPayload(next),
         fresh.mcp_revision ?? 0,
       )
+      if (!assignmentConsistent(result)) {
+        const synced = await syncFreshAgent(agent.id)
+        setPending((prev) => ({
+          ...prev,
+          [agent.id]:
+            synced?.mcp_servers?.find((item) => item.id === server.id)?.identity_id ?? null,
+        }))
+        await identityLists.reload(server.id)
+        await onChanged()
+        setError('保存后的 MCP 分配数据不一致，已刷新最新状态，请重新确认后再操作')
+        return
+      }
       setOverrides((prev) => ({ ...prev, [agent.id]: result }))
       clearPending(agent.id)
       setNotice(`已解除「${agent.name}」对「${server.name}」的分配`)
@@ -393,7 +424,7 @@ export function McpAssignPanel({
               </button>
             </div>
           )}
-          {!identitiesLoading && !identitiesError && identities.length === 0 && (
+          {identitiesLoaded && !identitiesLoading && !identitiesError && identities.length === 0 && (
             <span className="field-help">
               这个服务还没有独立身份：请先到服务详情添加身份并录入凭据，再来分配。
             </span>
@@ -449,7 +480,7 @@ export function McpAssignPanel({
             const currentState = currentIdentity?.state ?? brief?.identity_state ?? null
             const currentName =
               currentIdentity?.name ?? brief?.identity_name ?? currentId ?? '未知身份'
-            const listReady = !identitiesLoading && !identitiesError && Boolean(identities)
+            const listReady = identitiesLoaded && !identitiesLoading && !identitiesError
             const canSubmit =
               compatible &&
               listReady &&

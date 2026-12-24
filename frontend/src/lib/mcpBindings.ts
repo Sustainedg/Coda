@@ -313,7 +313,18 @@ export function validateDraft(
       continue
     }
     const identities = context.identitiesByServer?.[serverId]
-    const identity = identities?.find((entry) => entry.id === identityId)
+    if (identities === undefined) {
+      // 目录刚加载完、身份列表请求还没启动的那一帧：按「正在读取」处理，
+      // 不能误报成「身份不存在或已被删除」。
+      push({
+        mcpServerId: serverId,
+        identityId,
+        message: `正在读取「${server.name}」的身份列表…`,
+        blocking: true,
+      })
+      continue
+    }
+    const identity = identities.find((entry) => entry.id === identityId)
     if (!identity) {
       push({
         mcpServerId: serverId,
@@ -398,7 +409,10 @@ export function useMcpIdentityLists(serverIds: string[]) {
       if (!mountedRef.current || sequences.current[serverId] !== sequence) return
       setErrorsByServer((prev) => ({ ...prev, [serverId]: describeError(error) }))
     } finally {
-      loadingRef.current.delete(serverId)
+      // 只有仍是当前请求时才清在途标记，避免旧请求提前清掉新请求的 loading。
+      if (sequences.current[serverId] === sequence) {
+        loadingRef.current.delete(serverId)
+      }
       if (mountedRef.current && sequences.current[serverId] === sequence) {
         setLoadingByServer((prev) => ({ ...prev, [serverId]: false }))
       }
@@ -417,6 +431,27 @@ export function useMcpIdentityLists(serverIds: string[]) {
   useEffect(() => {
     const ids = key ? key.split('\u0001').filter(Boolean) : []
     const currentSet = new Set(ids)
+    const removed: string[] = []
+    for (const id of previousIdsRef.current) {
+      if (!currentSet.has(id)) removed.push(id)
+    }
+    if (removed.length > 0) {
+      // 取消勾选 / 切换服务后离开集合的服务：作废在途请求并清掉旧候选，
+      // 避免在途响应写回或切回时先显示旧列表。
+      for (const id of removed) {
+        sequences.current[id] = (sequences.current[id] ?? 0) + 1
+        loadedRef.current.delete(id)
+        loadingRef.current.delete(id)
+      }
+      const dropKeys = <T,>(prev: Record<string, T>): Record<string, T> => {
+        const next = { ...prev }
+        for (const id of removed) delete next[id]
+        return next
+      }
+      setIdentitiesByServer((prev) => dropKeys(prev))
+      setLoadingByServer((prev) => dropKeys(prev))
+      setErrorsByServer((prev) => dropKeys(prev))
+    }
     for (const id of ids) {
       const isNew = !previousIdsRef.current.has(id)
       if (loadingRef.current.has(id)) continue
@@ -644,10 +679,21 @@ export function useAgentMcpAssignment(
           setBaseline(latest)
           setDraft(latest)
           setBaseRevision(fresh.mcp_revision ?? 0)
+          await identityLists.reloadMany(identityServerIds)
+          void onSaved().catch(() => undefined)
+          setError(`${describeError(e)} · 已刷新最新版本，请确认当前分配后重新保存（未自动重试）`)
+        } else if (fresh) {
+          // 读回的最新分配自身不一致：不能拿它当可编辑基准，禁止继续覆盖。
+          appliedKeyRef.current = ''
+          wasConsistentRef.current = false
+          setConsistent(false)
+          setError(
+            `${describeError(e)} · 最新 MCP 分配数据不一致，已禁止继续写入；请点「重新读取」恢复`,
+          )
+        } else {
+          // 刷新最新版本失败：保留当前草稿，提示用户手动重新读取后再保存。
+          setError(`${describeError(e)} · 刷新最新分配失败，当前草稿已保留；请点「重新读取」后再保存`)
         }
-        await identityLists.reloadMany(identityServerIds)
-        void onSaved().catch(() => undefined)
-        setError(`${describeError(e)} · 已刷新最新版本，请确认当前分配后重新保存（未自动重试）`)
       } else {
         setError(describeError(e))
       }

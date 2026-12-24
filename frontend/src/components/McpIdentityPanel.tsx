@@ -1068,7 +1068,7 @@ export function McpIdentityPanel({
                   </div>
                   {confirming.kind === 'delete' && selectedIdentity.bindings.length > 0 && (
                     <div className="banner warn">
-                      仍有智能体占用这个身份：请先到智能体页解除分配（或删除占用它的智能体），或解除已删除智能体的历史占用后再删除身份。
+                      仍有智能体占用这个身份：请先到智能体页解除分配，或解除已删除智能体的历史占用后再删除身份。
                     </div>
                   )}
                   <div className="row wrap" style={{ gap: 8 }}>

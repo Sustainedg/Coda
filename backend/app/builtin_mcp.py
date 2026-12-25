@@ -9,8 +9,9 @@
 :mod:`app.runtime.mcp`。新增一个内置服务器只需要：
 
 1. 在 :data:`BUILTIN_SERVERS` 里加一条 :class:`BuiltinServer`；
-2. 确保它的 ``script`` 随 Release 一起打包（见 ``scripts/release.sh`` 与
-   ``docker/Dockerfile``）。
+2. 是 stdio 形态就声明随包 ``script``，并确保它随 Release 一起打包（见
+   ``scripts/release.sh`` 与 ``docker/Dockerfile``）；http 形态不声明脚本，
+   地址由用户填写（``endpoint_editable``）或由平台托管。
 
 会随部署变化的配置一律声明成 :class:`BuiltinParam`，参数值经 :mod:`app.security`
 加密保存，**不写死任何模型或密钥**；``managed=True`` 的参数由平台自动维护。
@@ -70,26 +71,81 @@ class BuiltinParam:
 class BuiltinServer:
     """一个内置 MCP 服务器的声明。
 
-    连接方式（启动命令 / 脚本参数）由平台维护；用户只填 ``params``。
+    两类连接方式：
+
+    * ``stdio``：随包分发一个本地脚本，启动命令与参数由平台维护；
+    * ``http``：外部服务（例如 Memora），地址由用户填写、平台只维护形状。
+
+    两种形态都只让用户填 ``params``（有的话）；身份凭据永远不会出现在声明里。
     """
 
     key: str
     name: str
     slug: str
     description: str
-    script: Path
+    #: stdio 形态必须声明随包脚本；http 形态必须为空。
+    script: Path | None = None
     params: tuple[BuiltinParam, ...] = field(default_factory=tuple)
     #: 是否可以分配给智能体。``False`` = 平台内部能力（例如任务进度卡）：
     #: 由运行层按轮自动挂载，只在内置目录里展示，不参与分配 / 编辑。
     assignable: bool = True
+    #: 连接方式：stdio / http / sse（内置项目前只用到前两种）。
+    transport: str = "stdio"
+    #: 认证模式：shared（共享材料）/ none（不配鉴权）/ identity（凭据按身份录入）。
+    auth_mode: str = "shared"
+    #: 绑定策略：reusable（可复用）/ exclusive（独占身份）。
+    binding_policy: str = "reusable"
+    #: 地址能不能由用户改：只有声明为 True 的 HTTP 内置项才放开换址。
+    endpoint_editable: bool = False
+    #: 地址格式提示（界面直接展示；空串表示没有特别约定）。
+    endpoint_hint: str = ""
+    #: 地址路径约定（规范化后必须完全相等；空串表示不限制路径）。
+    #: 例如 Memora 首版只支持根路径部署的 ``/mcp/agent``。
+    endpoint_path: str = ""
+    #: 主体核验方式的稳定标识；后端只认代码里写死的已知名字，不从数据库动态导入模块。
+    verification_kind: str = ""
+    #: 这一项声明的知识库提供方（basic_memory / memora）；普通服务为空。
+    memory_provider: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.transport not in ("stdio", "http", "sse"):
+            raise ValueError(f"内置服务器 {self.key} 的传输方式 {self.transport!r} 不受支持")
+        if self.transport == "stdio" and self.script is None:
+            raise ValueError(f"内置服务器 {self.key} 使用 stdio，必须声明随包脚本")
+        if self.transport != "stdio" and self.script is not None:
+            raise ValueError(f"内置服务器 {self.key} 不是 stdio，不能声明随包脚本")
+        if self.auth_mode not in ("shared", "none", "identity"):
+            raise ValueError(f"内置服务器 {self.key} 的认证方式 {self.auth_mode!r} 不受支持")
+        if self.binding_policy not in ("reusable", "exclusive"):
+            raise ValueError(f"内置服务器 {self.key} 的绑定策略 {self.binding_policy!r} 不受支持")
+        if self.verification_kind and self.auth_mode != "identity":
+            raise ValueError(f"内置服务器 {self.key} 只有独立身份服务才能声明核验方式")
+        if self.endpoint_path:
+            if not self.endpoint_path.startswith("/"):
+                raise ValueError(
+                    f"内置服务器 {self.key} 的地址路径约定必须以 / 开头"
+                )
+            if self.endpoint_path != self.endpoint_path.rstrip("/"):
+                raise ValueError(
+                    f"内置服务器 {self.key} 的地址路径约定不能带末尾斜杠"
+                )
 
     @property
-    def command(self) -> str:
-        """启动命令：用当前解释器，避免依赖 PATH 里有没有 ``python3``。"""
+    def is_stdio(self) -> bool:
+        """是不是随包分发的本地脚本（stdio）。"""
+        return self.transport == "stdio"
+
+    @property
+    def command(self) -> str | None:
+        """stdio 启动命令：用当前解释器，避免依赖 PATH 里有没有 ``python3``。"""
+        if not self.is_stdio:
+            return None
         return sys.executable or "python3"
 
     @property
     def args(self) -> tuple[str, ...]:
+        if not self.is_stdio or self.script is None:
+            return ()
         return (str(self.script),)
 
     def env_defaults(self) -> dict[str, str]:
@@ -226,8 +282,34 @@ TASK_CARD = BuiltinServer(
 )
 
 
+#: Memora：外部知识库的 HTTP MCP 服务。
+#: 地址由用户填写（首版只支持根路径部署的 ``/mcp/agent``），凭据按「身份」单独录入；
+#: 平台用一次只读的项目列表请求核验这把钥匙属于哪个主体（私有项目）。
+MEMORA = BuiltinServer(
+    key="memora",
+    name="Memora",
+    slug="memora",
+    description=(
+        "外部知识库服务：填好 Memora 的 MCP 地址后，按身份录入各自的访问令牌；"
+        "平台会用一次只读请求核验令牌属于哪个主体（私有项目）。"
+        "同一个智能体对同一服务只选一个身份，同一身份同时只有一枚生效令牌。"
+    ),
+    transport="http",
+    auth_mode="identity",
+    binding_policy="exclusive",
+    endpoint_editable=True,
+    endpoint_hint=(
+        "Memora 的 MCP 地址形如 https://<主机>/mcp/agent（首版只支持根路径部署）；"
+        "不要带用户名、口令、查询参数或片段。"
+    ),
+    endpoint_path="/mcp/agent",
+    verification_kind="memora_projects",
+    memory_provider="memora",
+)
+
+
 #: 当前内置的全部服务器；新增内置服务器只需要在这里加一条。
-BUILTIN_SERVERS: tuple[BuiltinServer, ...] = (IMAGE_GEN, ADMIN, TASK_CARD)
+BUILTIN_SERVERS: tuple[BuiltinServer, ...] = (IMAGE_GEN, ADMIN, TASK_CARD, MEMORA)
 
 _BY_KEY = {server.key: server for server in BUILTIN_SERVERS}
 
@@ -248,6 +330,7 @@ __all__ = [
     "MANAGED_PLATFORM_TOKEN",
     "MANAGED_PUBLIC_BASE_URL",
     "MANAGED_SOURCES",
+    "MEMORA",
     "TASK_CARD",
     "TASK_CARD_SCRIPT",
     "builtin_by_key",

@@ -238,6 +238,10 @@ class FakeMcpUpstream:
 
     labels: dict[str, str] = field(default_factory=dict)
     projects: list[dict[str, Any]] = field(default_factory=list)
+    #: 按身份标签区分的项目列表（缺省回落到 ``projects``）；用于「同主体 / 异主体」场景。
+    projects_by_label: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    #: 为 True 时，匿名（没带可识别令牌）请求在项目接口与 MCP 上都返回 401。
+    require_auth: bool = False
     tools: list[dict[str, Any]] = field(default_factory=list)
     tool_text: str = "合成笔记正文"
     calls: list[UpstreamCall] = field(default_factory=list)
@@ -301,8 +305,11 @@ class FakeMcpUpstream:
                     payload = {}
             rpc = str(payload.get("method") or "")
             self.calls.append(UpstreamCall(request.method, path, label, rpc, flags))
+            if self.require_auth and label == "匿名":
+                return httpx.Response(401, json={"detail": "需要有效的 Bearer 令牌"})
             if path.endswith("/api/agent/v1/projects"):
-                return httpx.Response(200, json=self.projects)
+                projects = self.projects_by_label.get(label, self.projects)
+                return httpx.Response(200, json=projects)
             if rpc == "initialize":
                 return httpx.Response(
                     200,

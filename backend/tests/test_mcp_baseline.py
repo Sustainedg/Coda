@@ -8,7 +8,7 @@
 * **物化后的配置解析树**（内核配置里 MCP 服务器的顺序与内容）；
 * **HTTP MCP 工具链**（握手 → 列工具 → 读一篇笔记 → 关闭）能真实跑通一条；
 * **可选服务故障只告警**（不影响其余服务器）；
-* 当前三个内置项（image-gen / coda-admin / task-card）、任务卡不可分配、
+* 当前四个内置项（image-gen / coda-admin / task-card / memora）、任务卡不可分配、
   辅助调用不挂载、Basic Memory 的默认路径。
 
 按手册 §0.5：失败断言一律用**独立数据库会话**复查；秘密只以标签出现，
@@ -231,7 +231,7 @@ async def test_optional_service_failure_only_warns(tmp_path: Path):
 
 
 async def test_builtin_baseline(auth_client: httpx.AsyncClient):
-    """当前的内置项：三个、任务卡不可分配、其余可编辑。"""
+    """当前的内置项：四个、任务卡不可分配、Memora 默认「待配置」。"""
     user = await register_user(auth_client, "builtin-baseline-user")
     token = user["access_token"]
     async with SessionLocal() as session:
@@ -240,11 +240,17 @@ async def test_builtin_baseline(auth_client: httpx.AsyncClient):
         assert await mcp_service.ensure_builtin_servers(session, user["user"]["id"]) == 0
     items = (await auth_client.get("/api/mcp-servers", headers=auth_headers(token))).json()["items"]
     builtins = {item["builtin_key"]: item for item in items if item["builtin_key"]}
-    assert set(builtins) == {"image-gen", "coda-admin", "task-card"}
+    assert set(builtins) == {"image-gen", "coda-admin", "task-card", "memora"}
     assert builtins["task-card"]["assignable"] is False
     assert builtins["task-card"]["editable"] is False
     assert builtins["image-gen"]["assignable"] is True
     assert builtins["coda-admin"]["assignable"] is True
+    # Memora：HTTP 独立身份项，地址为空即「待配置」，不报「内置脚本缺失」。
+    assert builtins["memora"]["auth_mode"] == "identity"
+    assert builtins["memora"]["memory_provider"] == "memora"
+    assert builtins["memora"]["available"] is False
+    assert builtins["memora"]["endpoint_editable"] is True
+    assert not builtins["memora"]["note"]
 
 
 async def test_auxiliary_run_does_not_mount_mcp(

@@ -106,8 +106,39 @@ function initialState(server: McpServerDetail | null): FormState {
   }
 }
 
-/** 表单状态 → 提交载荷（空串归一成 null / 删除）。 */
-function toPayload(state: FormState): McpServerPayload {
+/**
+ * 表单状态 → 提交载荷（空串归一成 null / 删除）。
+ *
+ * 内置服务器（``builtin``）只提交允许修改的字段：连接方式、认证方式与标识由平台维护，
+ * 不能靠请求把它们替换掉；``endpointEditable`` 才允许带地址（Memora）。
+ */
+function toPayload(
+  state: FormState,
+  options?: {
+    builtin?: boolean
+    endpointEditable?: boolean
+    allowedEnvKeys?: Set<string>
+  },
+): McpServerPayload {
+  if (options?.builtin) {
+    const payload: McpServerPayload = {
+      name: state.name.trim(),
+      description: state.description.trim() || null,
+      enabled: state.enabled,
+    }
+    if (state.authMode === 'identity') {
+      if (options.endpointEditable) payload.url = state.url.trim() || null
+    } else {
+      // 内置项只提交声明过的参数键（旧数据里可能残留未声明的环境变量）。
+      const env = state.env ?? {}
+      payload.env = options.allowedEnvKeys
+        ? Object.fromEntries(
+            Object.entries(env).filter(([key]) => options.allowedEnvKeys?.has(key)),
+          )
+        : env
+    }
+    return payload
+  }
   const common = {
     name: state.name.trim(),
     slug: state.slug.trim() || null,
@@ -148,6 +179,49 @@ function toPayload(state: FormState): McpServerPayload {
     env: state.env ?? {},
     headers: state.headers ?? {},
   }
+}
+
+/**
+ * 内置服务器的平台维护字段校验：表单里它们是只读的，但 JSON 视图仍可编辑。
+ * 这里明确报错，避免「用户改了字段却保存成功、改动被静默丢弃」。
+ */
+function builtinEditError(
+  state: FormState,
+  baseline: McpServerDetail,
+  builtinKeys: Set<string>,
+): string | null {
+  if (state.slug.trim() !== (baseline.slug ?? '').trim()) {
+    return '内置服务器的标识由平台维护，不能修改；请把它改回原值。'
+  }
+  if (state.transport !== baseline.transport) {
+    return '内置服务器的传输方式由平台维护，不能修改；请把它改回原值。'
+  }
+  if (state.command.trim() !== (baseline.command ?? '').trim()) {
+    return '内置服务器的启动命令由平台维护，不能修改；请把它改回原值。'
+  }
+  const baselineArgs = (baseline.args ?? []).map((item) => String(item))
+  if (
+    state.args.length !== baselineArgs.length ||
+    state.args.some((item, index) => String(item) !== baselineArgs[index])
+  ) {
+    return '内置服务器的启动参数由平台维护，不能修改；请把它们改回原值。'
+  }
+  if (Object.keys(state.headers ?? {}).length > 0) {
+    return '内置服务器不接受自定义请求头；请删除请求头里的内容。'
+  }
+  if (
+    !baseline.endpoint_editable &&
+    state.url.trim() !== (baseline.url ?? '').trim()
+  ) {
+    return '内置服务器的服务器地址由平台维护，不能修改。'
+  }
+  if (state.authMode !== 'identity') {
+    const extra = Object.keys(state.env ?? {}).filter((key) => !builtinKeys.has(key))
+    if (extra.length) {
+      return `内置服务器只能填写声明的参数，不能自定义环境变量：${extra.join('、')}`
+    }
+  }
+  return null
 }
 
 /** 表单状态 → JSON 视图里编辑的那份文本（字段齐全、顺序固定，密钥值留空＝保持原值）。 */
@@ -329,7 +403,13 @@ export function McpServerForm({
   const fields = useMemo(() => {
     if (isIdentity) return []
     return advancedFields(baseline).filter((field) => {
-      if (baseline?.builtin_key && field.key === 'args') return false
+      // 内置项的参数单独成组（或没有参数）：启动参数 / 环境变量 / 请求头都不走自由编辑。
+      if (
+        baseline?.builtin_key &&
+        (field.key === 'args' || field.key === 'env' || field.key === 'headers')
+      ) {
+        return false
+      }
       if (state.authMode === 'none' && (field.key === 'env' || field.key === 'headers')) {
         return false
       }
@@ -421,6 +501,10 @@ export function McpServerForm({
     if (baseline && current.authMode !== normalizeAuthMode(baseline.auth_mode)) {
       return setError('已保存的服务不能切换认证方式；请新建一个服务并重新绑定')
     }
+    if (baseline?.builtin_key) {
+      const builtinError = builtinEditError(current, baseline, builtinKeys)
+      if (builtinError) return setError(builtinError)
+    }
     if (current.authMode === 'identity') {
       const urlError = validateIdentityUrl(current.url)
       if (urlError) return setError(urlError)
@@ -438,8 +522,10 @@ export function McpServerForm({
     }
     const urlChanged =
       Boolean(baseline) &&
+      Boolean((baseline?.url ?? '').trim()) &&
       current.authMode === 'identity' &&
       identityUrlChanged(baseline?.url, current.url)
+    const hasExistingUrl = Boolean((baseline?.url ?? '').trim())
     // 用户把地址改回原值（或只改了别的字段）：撤销上一次的换址确认，回到普通保存。
     if (!urlChanged && confirmingEndpoint) setConfirmingEndpoint(false)
     // 换址是破坏性操作：先展示新主机、受影响智能体与恢复方式，用户确认后才提交。
@@ -451,14 +537,19 @@ export function McpServerForm({
     setSaving(true)
     setError(null)
     try {
-      const payload = toPayload(current)
+      const payload = toPayload(current, {
+        builtin: isBuiltin,
+        endpointEditable: Boolean(baseline?.endpoint_editable),
+        allowedEnvKeys: isBuiltin ? builtinKeys : undefined,
+      })
       if (baseline && current.authMode === 'identity') {
         if (urlChanged) {
           payload.expected_endpoint_revision = baseline.endpoint_revision
           payload.confirm_endpoint_change = true
-        } else {
+        } else if (hasExistingUrl) {
           // 规范化后等价的地址（例如只是末尾斜杠不同）不提交 url，
           // 避免后端按原始字符串判定成换址而反复 409。
+          // 首次配置（还没有旧地址）必须提交 url，不能删掉。
           delete payload.url
         }
       }
@@ -544,8 +635,9 @@ export function McpServerForm({
       <span className="field-help" id="mcp-form-url-help">
         {isBuiltin && !baseline?.endpoint_editable
           ? '这个内置服务的地址由平台维护，不能修改。'
-          : '完整 MCP 地址，只允许 HTTP(S)；不要带用户名、口令、查询参数或片段。'
-            + (baseline && baseline.endpoint_editable
+          : (baseline?.endpoint_hint
+              || '完整 MCP 地址，只允许 HTTP(S)；不要带用户名、口令、查询参数或片段。')
+            + (baseline && baseline.endpoint_editable && (baseline.url ?? '').trim()
               ? ' 更换地址会让旧验证全部失效，保存前会再次确认。'
               : '')}
       </span>
@@ -604,10 +696,15 @@ export function McpServerForm({
                 id="mcp-form-slug"
                 className="input mono"
                 value={state.slug}
-                placeholder="写进内核配置的键名，留空按名称生成"
+                placeholder={isBuiltin ? '由平台维护' : '写进内核配置的键名，留空按名称生成'}
+                disabled={isBuiltin}
                 onChange={(e) => setState({ ...state, slug: e.target.value })}
               />
-              <span className="field-help">同一个智能体挂载的两个服务器不能重名（重名会互相覆盖）。</span>
+              <span className="field-help">
+                {isBuiltin
+                  ? '内置服务器的标识由平台维护，修改名称不会改变它。'
+                  : '同一个智能体挂载的两个服务器不能重名（重名会互相覆盖）。'}
+              </span>
             </div>
             <div className="field span-2">
               <label className="field-label" htmlFor="mcp-form-description">
@@ -660,7 +757,9 @@ export function McpServerForm({
               <>
                 <div className="field span-2">
                   <span className="field-help">
-                    内置服务器：连接方式（传输方式 / 启动命令 / 参数）由平台维护，只需要填写下面的参数。
+                    {builtinParams.length > 0
+                      ? '内置服务器：连接方式（传输方式 / 启动命令 / 启动参数）由平台维护，名称、说明与下面的参数可以修改。'
+                      : '内置服务器：连接方式与认证方式由平台维护；这里只需要填写地址并决定是否启用。'}
                   </span>
                 </div>
                 {state.transport !== 'stdio' && urlField}
@@ -752,7 +851,7 @@ export function McpServerForm({
             </div>
           )}
 
-          {!isIdentity && (
+          {!isIdentity && fields.length > 0 && (
             <DynamicForm
               fields={fields}
               value={{ args: state.args, env: extraEnv, headers: state.headers }}
@@ -823,7 +922,7 @@ export function McpServerForm({
             {baseline && (
               <span className="field-help" style={{ display: 'block' }}>
                 已有的密钥只回键名：值留空＝保持原值，删掉整行＝删除。
-                {isBuiltin && ' 内置服务器的传输方式 / 启动命令 / 启动参数由平台维护，改这几项会被服务端拒绝。'}
+                {isBuiltin && ' 内置服务器的传输方式 / 启动命令 / 启动参数 / 请求头由平台维护，环境变量只能填声明的参数；改这些会被拒绝，请保持原值。'}
               </span>
             )}
           </label>

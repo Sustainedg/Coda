@@ -541,9 +541,13 @@ async def test_run_materializes_assigned_mcp_into_isolated_home(
 async def test_builtin_mcp_servers_are_seeded_editable_and_parameterized(
     client: httpx.AsyncClient,
 ):
-    """内置「图片生成 / 系统管理 / 任务进度卡」自动播种：命令由平台维护，参数键回给界面。"""
+    """内置「图片生成 / 系统管理 / 任务进度卡 / Memora」自动播种。
+
+    stdio 三项的连接方式由平台维护、参数键回给界面；Memora 是 HTTP 独立身份项：
+    没有随包脚本，地址由用户填写，默认「待配置」。
+    """
     async with SessionLocal() as session:
-        assert await mcp_service.ensure_builtin_servers(session, None) == 3
+        assert await mcp_service.ensure_builtin_servers(session, None) == 4
         # 幂等：重复调用不会再建。
         assert await mcp_service.ensure_builtin_servers(session, None) == 0
         rows = {
@@ -552,13 +556,24 @@ async def test_builtin_mcp_servers_are_seeded_editable_and_parameterized(
                 await session.execute(select(McpServer).where(McpServer.builtin_key.is_not(None)))
             ).scalars().all()
         }
-        assert set(rows) == {"image-gen", "coda-admin", "task-card"}
-        for row in rows.values():
+        assert set(rows) == {"image-gen", "coda-admin", "task-card", "memora"}
+        for key, row in rows.items():
             assert row.source_kind == "manual"
-            assert row.command and row.args
-            assert Path(row.args[0]).is_file()  # 脚本必须随包存在，否则内置服务器起不来
             view = mcp_service.read_view(row)
             assert view["source_label"] == "平台内置"
+            if key == "memora":
+                # HTTP 形态：没有随包脚本；地址由用户填写，默认不可用、未启用。
+                assert row.transport == "http"
+                assert not row.command and not row.args
+                assert row.available is False and row.enabled is False
+                assert view["auth_mode"] == "identity"
+                assert view["binding_policy"] == "exclusive"
+                assert view["endpoint_editable"] is True
+                assert view["supports_verification"] is True
+                assert view["memory_provider"] == "memora"
+                continue
+            assert row.command and row.args
+            assert Path(row.args[0]).is_file()  # 脚本必须随包存在，否则内置服务器起不来
         # 图片生成 / 系统管理可编辑；任务进度卡是平台内部能力，只在目录里展示。
         assert mcp_service.read_view(rows["image-gen"])["editable"] is True
         assert mcp_service.read_view(rows["coda-admin"])["editable"] is True
@@ -595,7 +610,7 @@ async def test_builtin_mcp_servers_are_seeded_editable_and_parameterized(
     # 列表接口同样带上参数说明；内置服务器开箱即出现在目录里。
     items = (await client.get("/api/mcp-servers")).json()["items"]
     builtins = {item["builtin_key"] for item in items if item["builtin_key"]}
-    assert builtins == {"image-gen", "coda-admin", "task-card"}
+    assert builtins == {"image-gen", "coda-admin", "task-card", "memora"}
     image_item = next(item for item in items if item["builtin_key"] == "image-gen")
     assert image_item["env_preview"]["IMAGE_GEN_GATEWAY"] is None
     assert image_item["builtin_params"][0]["required"] is True
@@ -755,7 +770,7 @@ async def test_retire_orphan_builtins_removes_renamed_legacy_rows(
                 )
             ).scalars().all()
         }
-        assert live == {"image-gen", "coda-admin", "task-card"}
+        assert live == {"image-gen", "coda-admin", "task-card", "memora"}
 
         # 幂等：再跑一次没有可清的了。
         assert await mcp_service.retire_orphan_builtins(session) == 0

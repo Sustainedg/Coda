@@ -575,6 +575,8 @@ export interface McpServer {
   endpoint_revision: number
   /** 能不能改地址（换址要带旧版本并明确确认） */
   endpoint_editable: boolean
+  /** 地址格式提示（内置 HTTP 项声明；空串 = 没有特别约定） */
+  endpoint_hint?: string
   /** 这个服务能不能核验外部主体（普通手建服务为 false） */
   supports_verification: boolean
   /** 这一项声明的知识库提供方；普通服务为空 */
@@ -796,8 +798,8 @@ export interface McpServerPayload {
   name: string
   slug?: string | null
   description?: string | null
-  /** stdio / http / sse */
-  transport: string
+  /** stdio / http / sse（新建必填；编辑内置服务器时由平台维护，不提交） */
+  transport?: string
   command?: string | null
   url?: string | null
   args?: string[]

@@ -58,7 +58,13 @@ from . import agent_memory, memory_settings
 from .isolation import ensure_home, home_for, note_fresh_home, safe_relative
 #: 异常类只有一份：定义在 :mod:`app.runtime.mcp_common`（门面与身份逻辑共用），
 #: 这里重新导出，`from app.runtime.mcp import McpError` 照旧可用。
-from .mcp_common import Binding, McpError, normalize_endpoint, owner_key
+from .mcp_common import (
+    Binding,
+    McpError,
+    normalize_declared_endpoint,
+    normalize_endpoint,
+    owner_key,
+)
 from . import mcp_secrets
 from .mcp_execution import (
     AUTH_IDENTITY, AUTH_NONE, AUTH_SHARED,
@@ -380,13 +386,30 @@ def _builtin_script_note(preset: BuiltinServer) -> str | None:
     ``<版本目录>/scripts/mcp``。桌面端曾经漏打这一层：界面显示「可用」，真正
     spawn 时才因 ``ENOENT`` 失败。把缺失写进 ``note``，用户至少能一眼看到
     「是安装包不完整」，而不是在对话里猜 MCP 为什么不干活。
+
+    只有 **stdio 形态**的内置项才依赖随包脚本；HTTP 形态（例如 Memora）没有脚本，
+    它的「待配置」是用户还没填地址，不是安装包问题。
     """
+    if not preset.is_stdio or preset.script is None:
+        return None
     if preset.script.is_file():
         return None
     return (
         f"内置脚本缺失：{preset.script}；当前安装包不完整，"
         "请升级或重装桌面端（安装包需包含 scripts/mcp）"
     )
+
+
+def _builtin_auth_schema(preset: BuiltinServer) -> dict[str, Any]:
+    """按声明导出这条内置服务的认证形状（含主体核验方式）。
+
+    形状仍由**服务端**生成：请求方不能自定 ``auth_schema``，核验方式只认声明里的
+    稳定标识（后端据此查代码里写死的核验函数，不从数据库动态导入模块）。
+    """
+    schema = _auth_schema_for(preset.auth_mode)
+    if preset.verification_kind:
+        schema = {**schema, "verification": preset.verification_kind}
+    return schema
 
 
 async def ensure_builtin_servers(session: AsyncSession, owner_id: str | None) -> int:
@@ -403,6 +426,7 @@ async def ensure_builtin_servers(session: AsyncSession, owner_id: str | None) ->
         row = await _builtin_row(session, owner_id, preset.key)
         if row is None:
             now = datetime.now(timezone.utc)
+            is_stdio = preset.is_stdio
             row = McpServer(
                 id=f"mcp-{os.urandom(8).hex()}",
                 name=preset.name,
@@ -410,15 +434,21 @@ async def ensure_builtin_servers(session: AsyncSession, owner_id: str | None) ->
                 description=preset.description,
                 type_id=None,
                 source_kind=PLATFORM_SOURCE,
-                transport="stdio",
+                transport=preset.transport,
                 command=preset.command,
                 args=list(preset.args),
                 # 托管参数与业务参数都由下面的结算补齐：这里先留空，避免两处默认值打架。
                 env_encrypted={},
                 headers_encrypted={},
-                enabled=True,
-                available=True,
+                # stdio 项开箱即用；HTTP 项（Memora）先处于「待配置」——地址为空、
+                # 停用且不可用，由用户填好地址后显式启用。
+                enabled=is_stdio,
+                available=is_stdio,
                 builtin_key=preset.key,
+                auth_mode=preset.auth_mode,
+                auth_schema=_builtin_auth_schema(preset),
+                binding_policy=preset.binding_policy,
+                endpoint_revision=1,
                 discovered_at=now,
                 updated_at=now,
                 owner_id=owner_id,
@@ -427,9 +457,26 @@ async def ensure_builtin_servers(session: AsyncSession, owner_id: str | None) ->
             created += 1
         else:
             # 连接方式由代码说了算：升级换了脚本位置 / 解释器时跟着更新。
-            if (row.command or "") != preset.command or list(row.args or []) != list(preset.args):
+            # HTTP 形态没有命令与脚本参数；用户填的地址、启用状态与凭据一律不动。
+            if (row.transport or "stdio") != preset.transport:
+                row.transport = preset.transport
+                row.updated_at = datetime.now(timezone.utc)
+                changed = True
+            if (row.command or None) != preset.command or list(row.args or []) != list(preset.args):
                 row.command = preset.command
                 row.args = list(preset.args)
+                row.updated_at = datetime.now(timezone.utc)
+                changed = True
+            # 认证形状与绑定策略同样由声明决定（服务端生成，用户不能自定）。
+            schema = _builtin_auth_schema(preset)
+            if (
+                str(row.auth_mode or "shared") != preset.auth_mode
+                or dict(row.auth_schema or {}) != schema
+                or str(row.binding_policy or "reusable") != preset.binding_policy
+            ):
+                row.auth_mode = preset.auth_mode
+                row.auth_schema = schema
+                row.binding_policy = preset.binding_policy
                 row.updated_at = datetime.now(timezone.utc)
                 changed = True
         row_changed, _issued = await _settle_builtin(
@@ -782,9 +829,38 @@ async def update_row(
     ``commit=False`` 时只 flush —— 涉及身份的跨表写入（换址）要在同一事务里提交。
     """
     _ensure_editable(row)
+    preset = builtin_by_key(row.builtin_key) if row.builtin_key else None
     if row.builtin_key:
         _ensure_builtin_connection(row, transport=transport, command=command, args=args, url=url)
-    if row.auth_mode in (AUTH_IDENTITY, AUTH_NONE):
+    # 内置 HTTP 项（Memora）在用户填地址之前是「待配置」：地址为空是合法中间态，
+    # 这时只允许改名称 / 说明 / 启用状态，不能要求它立即满足完整连接形状。
+    effective_url = url if url is not None else row.url
+    unconfigured_builtin = bool(
+        preset is not None
+        and preset.endpoint_editable
+        and not (effective_url or "").strip()
+    )
+    if unconfigured_builtin and enabled:
+        raise McpError("请先填写服务器地址再启用这个服务", status_code=422)
+    if preset is not None:
+        # 内置项只接受声明的业务参数与连接声明：请求头一律拒绝，env 只能是声明的参数键；
+        # 未配置（还没有地址）时连参数也不落库，避免在「待配置」阶段写入秘密。
+        if headers:
+            raise McpError("内置 MCP 服务器不接受自定义请求头", status_code=403)
+        if env is not None:
+            if unconfigured_builtin and env:
+                raise McpError(
+                    "请先填写服务器地址，再填写这个内置服务器的参数", status_code=422
+                )
+            declared = {param.key for param in preset.params}
+            unknown = [str(key) for key in env if str(key) not in declared]
+            if unknown:
+                raise McpError(
+                    "内置 MCP 服务器只能填写声明的参数，不能写入自定义环境变量："
+                    + "、".join(unknown),
+                    status_code=403,
+                )
+    if not unconfigured_builtin and row.auth_mode in (AUTH_IDENTITY, AUTH_NONE):
         # 创建与编辑共用同一规则，避免无鉴权服务在编辑时写入秘密。
         _ensure_auth_mode_shape(
             row.auth_mode,
@@ -798,17 +874,35 @@ async def update_row(
     label = (name or row.name).strip()
     if not label:
         raise McpError("请给这个 MCP 服务器起个名字")
-    key = safe_slug(slug or label)
-    if key is None:
-        raise McpError("服务器标识不合法：请使用字母、数字、下划线、点或连字符")
-    if await _slug_conflict(session, key, keep_id=row.id, owner_id=owner_id):
-        raise McpError(f"已经有一个叫「{key}」的 MCP 服务器了，请换一个名字", status_code=409)
+    if row.builtin_key:
+        # 内置项的标识在播种时已经分配（含同名冲突后缀），改展示名称不能重算它。
+        if slug is not None and str(slug).strip() and safe_slug(str(slug)) != row.slug:
+            raise McpError("内置 MCP 服务器的标识由平台维护，不能修改", status_code=403)
+        key = row.slug
+    else:
+        key = safe_slug(slug or label)
+        if key is None:
+            raise McpError("服务器标识不合法：请使用字母、数字、下划线、点或连字符")
+        if await _slug_conflict(session, key, keep_id=row.id, owner_id=owner_id):
+            raise McpError(f"已经有一个叫「{key}」的 MCP 服务器了，请换一个名字", status_code=409)
     normalized_transport = _normalize_transport(transport if transport is not None else row.transport)
-    normalized_command, normalized_url = _normalize_connection(
-        normalized_transport,
-        command if command is not None else row.command,
-        url if url is not None else row.url,
-    )
+    if unconfigured_builtin:
+        # 还没有地址：连接形状先落成「HTTP + 无命令」，等用户填地址再补齐。
+        normalized_command, normalized_url = None, None
+    else:
+        normalized_command, normalized_url = _normalize_connection(
+            normalized_transport,
+            command if command is not None else row.command,
+            url if url is not None else row.url,
+        )
+        if preset is not None and preset.endpoint_path and normalized_url:
+            # 内置 HTTP 项声明的路径约定在这里再兜一次底（首次配置与换址共用同一规则）。
+            normalized_url, _origin = normalize_declared_endpoint(
+                normalized_url,
+                path=preset.endpoint_path,
+                hint=preset.endpoint_hint,
+                name=preset.name,
+            )
     row.name = label
     row.slug = key
     if description is not None:
@@ -816,6 +910,10 @@ async def update_row(
     row.transport = normalized_transport
     row.command = normalized_command
     row.url = normalized_url
+    if preset is not None:
+        # 内置 HTTP 项（Memora）填好地址就算「配置就绪」；是否启用仍由用户自己决定。
+        if preset.endpoint_editable:
+            row.available = bool((row.url or "").strip())
     if args is not None:
         row.args = [str(item) for item in args]
     # 界面回显的是掩码，不能把掩码当新值写回去，所以约定：
@@ -835,23 +933,21 @@ async def update_row(
         return row
     await session.commit()
     await session.refresh(row)
-    if row.builtin_key:
+    if preset is not None:
         # 内置服务器：平台托管的参数（地址 / 令牌）由平台说了算。
         # 用户删掉令牌值想轮换时，当场补发一份新的 —— 不必等下次启动播种。
         #
         # 令牌哈希在用户上只有一列，同一用户的多个内置服务器共用一份平台令牌。
         # 只结算当前行会在换发新令牌时把别的服务器的令牌顶掉，所以有归属用户时
         # 整轮结算（共享一份 token_cache），与播种 / 凭据联动走同一条逻辑。
-        preset = builtin_by_key(row.builtin_key)
-        if preset is not None:
-            if row.owner_id is not None:
-                await refresh_builtin_tokens(session, row.owner_id)
-            else:
-                # 鉴权关闭：没有可归属的令牌，只需要补齐平台地址这类托管参数。
-                changed, _issued = await _settle_builtin(session, preset, row.owner_id, row)
-                if changed:
-                    await session.commit()
-            await session.refresh(row)
+        if row.owner_id is not None:
+            await refresh_builtin_tokens(session, row.owner_id)
+        else:
+            # 鉴权关闭：没有可归属的令牌，只需要补齐平台地址这类托管参数。
+            changed, _issued = await _settle_builtin(session, preset, row.owner_id, row)
+            if changed:
+                await session.commit()
+        await session.refresh(row)
     return row
 
 
@@ -923,15 +1019,33 @@ def _ensure_builtin_connection(
     """内置服务器的连接方式由平台维护，只允许改参数。
 
     界面上这些字段也是只读的；这里再挡一次，避免通过 API 把内置脚本替换成别的命令。
+    **唯一例外**是声明了 ``endpoint_editable`` 的 HTTP 内置项（Memora）：它的地址
+    由用户按自己的部署填写，但仍然不能改传输方式、不能塞命令或启动参数。
     """
+    preset = builtin_by_key(row.builtin_key)
+    editable_endpoint = bool(preset is not None and preset.endpoint_editable)
     if transport is not None and _normalize_transport(transport) != row.transport:
         raise McpError("内置 MCP 的连接方式由平台维护，不能修改传输方式", status_code=403)
     if command is not None and str(command).strip() != (row.command or ""):
         raise McpError("内置 MCP 的启动命令由平台维护，不能修改", status_code=403)
     if args is not None and [str(item) for item in args] != list(row.args or []):
         raise McpError("内置 MCP 的启动参数由平台维护，不能修改", status_code=403)
-    if url is not None:
-        raise McpError("内置 MCP 使用 stdio 传输，不能填写服务器地址", status_code=403)
+    if url is not None and not editable_endpoint:
+        raise McpError("内置 MCP 的服务器地址由平台维护，不能修改", status_code=403)
+
+
+def normalize_server_endpoint(row: McpServer, raw: object) -> tuple[str, str]:
+    """按服务声明的路径约定规范化端点（普通服务没有路径限制）。
+
+    首次配置、换址与内置编辑共用这一入口，避免在接口层按 ``builtin_key`` 写分支。
+    """
+    preset = builtin_by_key(row.builtin_key) if row.builtin_key else None
+    return normalize_declared_endpoint(
+        raw,
+        path=preset.endpoint_path if preset is not None else "",
+        hint=preset.endpoint_hint if preset is not None else "",
+        name=preset.name if preset is not None else "",
+    )
 
 
 # --- 查询 -------------------------------------------------------------------
@@ -1254,6 +1368,15 @@ async def _resolve_bindings(
 
         identity_id = binding.identity_id
         link = existing_by_server.get(mcp_id)
+        if preset is not None and preset.memory_provider:
+            # 知识库提供方与「双挂载」事务在 T13 实施；之前先阻止声明为知识库的
+            # 服务产生新绑定（已存在的同一身份绑定原样保留，不新分配）。
+            if link is None or (identity_id and link.identity_id != identity_id):
+                raise McpError(
+                    f"「{row.name}」的知识库绑定将在下一步开放，当前暂不能给智能体分配；"
+                    "需要知识库请先继续使用 Basic Memory",
+                    status_code=409,
+                )
         if identity_id:
             if row.auth_mode != "identity":
                 raise McpError(
@@ -1627,17 +1750,22 @@ def read_view(row: McpServer, *, used_by: int = 0, type_name: str | None = None)
         #: 内置服务器的稳定标识与参数说明；普通服务器为 None / 空数组。
         "builtin_key": row.builtin_key,
         "builtin_params": builtin.params_view(masked) if builtin is not None else [],
-        # --- 独立身份相关（T09 开放；后两项由服务声明决定，T12 起才有真值）---
+        # --- 独立身份相关；末四项由服务声明决定（普通服务为 false / null / 空串）---
         "auth_mode": str(row.auth_mode or AUTH_SHARED),
         "auth_schema": dict(row.auth_schema or {}),
         "binding_policy": str(row.binding_policy or "reusable"),
         "endpoint_revision": int(row.endpoint_revision or 1),
-        # 换址只有平台新建的服务能做（扫描项与内置项的地址由它们自己说了算）。
+        # 换址：平台新建的服务由用户自己维护；内置 HTTP 项（Memora）由声明放开。
+        # 扫描项与其余内置项的连接方式由它们自己说了算，一律不可换址。
         "endpoint_editable": (
             row.source_kind == PLATFORM_SOURCE and row.type_id is None and builtin is None
+        ) or bool(builtin is not None and builtin.endpoint_editable),
+        # 地址格式提示（只在声明过的内置项上有值，界面直接展示给用户）。
+        "endpoint_hint": builtin.endpoint_hint if builtin is not None else "",
+        "supports_verification": bool(
+            builtin is not None and builtin.verification_kind
         ),
-        "supports_verification": False,
-        "memory_provider": None,
+        "memory_provider": builtin.memory_provider if builtin is not None else None,
     }
 
 

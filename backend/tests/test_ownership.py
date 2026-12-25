@@ -167,11 +167,12 @@ async def test_builtin_mcp_servers_are_scoped_to_their_owner(client):
     alice_items = await builtin_items(alice["access_token"])
     bob_items = await builtin_items(bob["access_token"])
     for items in (root_items, alice_items, bob_items):
-        assert len(items) == 3
+        assert len(items) == 4
         assert {item["builtin_key"] for item in items} == {
             "image-gen",
             "coda-admin",
             "task-card",
+            "memora",
         }
 
     root_ids = {item["id"] for item in root_items}

@@ -161,10 +161,33 @@ def normalize_endpoint(raw: object) -> tuple[str, str]:
     return normalized, origin
 
 
+def normalize_declared_endpoint(
+    raw: object,
+    *,
+    path: str = "",
+    hint: str = "",
+    name: str = "",
+) -> tuple[str, str]:
+    """规范化端点，并按服务声明校验路径约定（例如 Memora 只接受 ``/mcp/agent``）。
+
+    ``path`` 为空表示不限制路径；仅接受规范化后**完全相等**的路径，
+    不猜其它部署形态。校验失败的消息面向用户，不回显原始输入。
+    """
+    normalized, origin = normalize_endpoint(raw)
+    if path and urlsplit(normalized).path != path:
+        prefix = f"「{name}」的" if name else ""
+        message = f"{prefix}服务器地址路径必须是 {path}"
+        if hint:
+            message = f"{message}（{hint}）"
+        raise McpError(message, status_code=422)
+    return normalized, origin
+
+
 __all__ = [
     "Binding",
     "CREDENTIAL_MASK",
     "McpError",
+    "normalize_declared_endpoint",
     "normalize_endpoint",
     "normalize_expiry",
     "normalize_name",

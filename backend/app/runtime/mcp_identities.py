@@ -34,11 +34,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from ..builtin_mcp import builtin_by_key
 from ..models import AgentMcpServer, McpIdentity, McpIdentityCredential, McpServer
 from ..security import decrypt, encrypt
 from .mcp_common import (
     CREDENTIAL_MASK,
     McpError,
+    normalize_declared_endpoint,
     normalize_endpoint,
     normalize_expiry,
     normalize_name,
@@ -114,8 +116,22 @@ class IdentityVerifier(Protocol):
     ) -> IdentityProof: ...
 
 
-#: 只读工厂表，后续内置服务在此显式声明，不接受运行时覆盖或数据库模块路径。
-_VERIFIERS: Mapping[str, Callable[[], IdentityVerifier]] = MappingProxyType({})
+def _memora_verifier() -> IdentityVerifier:
+    """Memora 的项目列表核验器。
+
+    **延迟导入**：核验器与本模块共用 :class:`IdentityProof` / :class:`IdentityProject`，
+    模块顶部互相 import 会成环。这里只依赖函数调用时机，不在导入期建立依赖。
+    """
+    from .memora_verifier import MemoraProjectsVerifier
+
+    return MemoraProjectsVerifier()
+
+
+#: 只读工厂表：内置服务在这里**显式**声明核验方式，不接受运行时覆盖、环境开关、
+#: 数据库里的模块路径 —— 数据库只存稳定标识，认不出来的标识一律拒绝操作。
+_VERIFIERS: Mapping[str, Callable[[], IdentityVerifier]] = MappingProxyType(
+    {"memora_projects": _memora_verifier}
+)
 
 
 def _verification_kind(server: McpServer) -> str:
@@ -339,6 +355,14 @@ def _ensure_identity_service(server: McpServer) -> None:
         raise McpError("这个 MCP 服务已停用，请先启用再添加身份", status_code=409)
     if not (server.url or "").strip():
         raise McpError("请先给这个 MCP 服务填写地址", status_code=409)
+
+
+def _endpoint_rule(server: McpServer) -> tuple[str, str, str]:
+    """取内置声明里的路径约定（普通服务没有限制）。"""
+    preset = builtin_by_key(server.builtin_key) if server.builtin_key else None
+    if preset is None:
+        return "", "", ""
+    return preset.endpoint_path, preset.endpoint_hint, preset.name
 
 
 # --- 创建 ---------------------------------------------------------------------
@@ -952,7 +976,10 @@ async def change_endpoint(
         raise McpError("换址需要明确确认", status_code=409)
     if int(server.endpoint_revision or 1) != int(expected_endpoint_revision):
         raise McpError("服务地址已被修改，请刷新后重试", status_code=409)
-    normalized, _origin = normalize_endpoint(url)
+    path, hint, name = _endpoint_rule(server)
+    normalized, _origin = normalize_declared_endpoint(
+        url, path=path, hint=hint, name=name
+    )
     current = (server.url or "").strip()
     if current:
         try:

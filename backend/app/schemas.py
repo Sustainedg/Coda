@@ -607,6 +607,8 @@ class McpServerRead(BaseModel):
     endpoint_revision: int = 1
     #: 能不能改地址（换址要带旧版本并明确确认）
     endpoint_editable: bool = False
+    #: 地址格式提示（内置 HTTP 项按声明给出；空串 = 没有特别约定）
+    endpoint_hint: str = ""
     #: 这个服务能不能核验外部主体（普通手建服务为 False）
     supports_verification: bool = False
     #: 这一项声明的知识库提供方；普通服务为空

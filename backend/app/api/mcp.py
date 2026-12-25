@@ -226,35 +226,48 @@ async def update_mcp_server(
             detail="已保存的 MCP 服务不能切换认证方式；请新建一个服务并重新绑定",
         )
     try:
-        # 独立身份服务换址：端点版本 +1，旧凭据据此失效（与凭据在同一事务里提交）。
+        # 独立身份服务：地址由用户维护，但要区分「首次配置」与「换址」。
+        # * 首次配置（库里还没有地址）：不是换址，不需要确认，也不会让旧凭据失效；
+        # * 换址：端点版本 +1，旧凭据据此失效（与凭据在同一事务里提交）。
         if stored_mode == "identity" and payload.url is not None:
+            desired = payload.url.strip()
             current = (row.url or "").strip()
-            requested = payload.url.strip()
-            same_endpoint = requested == current
-            if not same_endpoint and current and requested:
-                current_norm, _ = normalize_endpoint(current)
-                requested_norm, _ = normalize_endpoint(requested)
-                same_endpoint = current_norm == requested_norm
-            if not same_endpoint:
-                if not payload.confirm_endpoint_change:
+            if not current:
+                if not desired:
                     raise mcp_service.McpError(
-                        "更换服务器地址需要明确确认", status_code=409
+                        "独立身份服务需要填写服务器地址", status_code=422
                     )
-                if payload.expected_endpoint_revision is None:
-                    raise mcp_service.McpError(
-                        "更换服务器地址需要带上当前的地址版本", status_code=409
+                # 地址按端点规则规范化：拒绝 userinfo / query / fragment，
+                # 非回环地址只允许 HTTPS；内置服务声明的路径约定（例如 Memora 的
+                # /mcp/agent）也在同一处校验。规范化结果写回请求，供下面统一落库。
+                normalized, _origin = mcp_service.normalize_server_endpoint(row, desired)
+                payload = payload.model_copy(update={"url": normalized})
+            else:
+                same_endpoint = desired == current
+                if not same_endpoint:
+                    current_norm, _ = normalize_endpoint(current)
+                    requested_norm, _ = mcp_service.normalize_server_endpoint(row, desired)
+                    same_endpoint = current_norm == requested_norm
+                if not same_endpoint:
+                    if not payload.confirm_endpoint_change:
+                        raise mcp_service.McpError(
+                            "更换服务器地址需要明确确认", status_code=409
+                        )
+                    if payload.expected_endpoint_revision is None:
+                        raise mcp_service.McpError(
+                            "更换服务器地址需要带上当前的地址版本", status_code=409
+                        )
+                    row = await identities.change_endpoint(
+                        session,
+                        owner_id=owner_id_for(user),
+                        server_id=row.id,
+                        expected_endpoint_revision=payload.expected_endpoint_revision,
+                        url=payload.url,
+                        confirm=True,
                     )
-                row = await identities.change_endpoint(
-                    session,
-                    owner_id=owner_id_for(user),
-                    server_id=row.id,
-                    expected_endpoint_revision=payload.expected_endpoint_revision,
-                    url=payload.url,
-                    confirm=True,
-                )
-            # 换址由 change_endpoint 写好地址；规范化后等价（例如仅末尾斜杠不同）
-            # 视为未换址。两种情况都不再用请求里的 url 覆盖服务行。
-            payload = payload.model_copy(update={"url": None})
+                # 换址由 change_endpoint 写好地址；规范化后等价（例如仅末尾斜杠不同）
+                # 视为未换址。两种情况都不再用请求里的 url 覆盖服务行。
+                payload = payload.model_copy(update={"url": None})
         row = await mcp_service.update_row(
             session,
             row,

@@ -6,6 +6,10 @@
  */
 export function shortPath(value: string | null | undefined, fallback = '默认目录'): string {
   if (!value) return fallback
-  const parts = value.replace(/\/+$/, '').split('/')
-  return parts[parts.length - 1] || value
+  const trimmed = value.replace(/[\\/]+$/, '')
+  const parts = trimmed.split(/[\\/]+/)
+  const last = parts[parts.length - 1]
+  if (last) return last
+  // 只有根路径（如 `/`、`E:\`）时没有可用的最后一段，回退到原值
+  return trimmed || value
 }

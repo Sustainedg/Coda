@@ -309,7 +309,8 @@ def mcp_mount(self, ctx):         # McpMount(home_name="codebuddy-home",
 - `login_argv`：内核没有 `login` 子命令，但 `--serve` 暴露了登录 API，所以声明
   `[sys.executable, codebuddy_login.py]`。助手的工作流（见 §3.7）：
   起临时 `--serve`（回环 + `--auth none`）→ `POST /api/v1/auth/account/login` 拿 `authUrl`
-  → `segno` 渲染二维码并打印 `QR_IMAGE=<png>`（平台通用登录协议）→ 轮询
+  → `segno` 渲染二维码并打印 `QR_IMAGE=<png>`（平台通用登录协议含 `QR_IMAGE=` / `AUTH_LINK=` /
+  `DEVICE_CODE=` / `INPUT_PROMPT=`；本内核只用二维码）→ 轮询
   `/api/v1/auth/account/status` 直到 `authenticated`。站点选择：`CODEBUDDY_LOGIN_METHOD`
   > `CODEBUDDY_INTERNET_ENVIRONMENT` > `settings*.json` 的 `env` > 默认 `internal`。
 
@@ -388,7 +389,7 @@ session 文件是**本机密钥加密**的，平台不解析内容，只做字�
 | 文件 | 改动 |
 | --- | --- |
 | `backend/app/agents/builtin/codebuddy_cli.py` | 适配器（唯一的功能代码） |
-| `backend/app/agents/builtin/codebuddy_login.py` | 可视化登录助手（`login_argv` 指向它，按 `QR_IMAGE=` 协议输出二维码） |
+| `backend/app/agents/builtin/codebuddy_login.py` | 可视化登录助手（`login_argv` 指向它，按平台通用登录协议输出 `QR_IMAGE=` 二维码） |
 | `backend/app/agents/builtin/codebuddy_accounts.py` | 账号槽位：存档 / 切换 / 删除（多账号） |
 | `backend/app/agents/base.py` | `RuntimeAccount`、`AuthStatus.accounts`、`activate_account()` / `remove_account()` / `supports_accounts()` |
 | `backend/app/api/runtimes.py` | 账号切换 / 删除接口 |

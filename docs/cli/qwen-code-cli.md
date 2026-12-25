@@ -404,7 +404,7 @@ def skill_invocation(self, tool_name, tool_input):
 | 步骤 | 实现 |
 | --- | --- |
 | 发起 | `POST https://chat.qwen.ai/api/v1/oauth2/device/code`（form：`client_id`、`scope`、`code_challenge`（PKCE S256，`hashlib.sha256 + base64url`）、`code_challenge_method=S256`）→ `device_code` / `user_code` / `verification_uri` / `verification_uri_complete` / `interval` / `expires_in` |
-| 出码 | `segno.make(verification_uri_complete).save(png)`，打印 `QR_IMAGE=<绝对路径>`；同时打印 `INPUT_PROMPT=` 不需要——设备码**无需回填任何东西**，用户在浏览器里确认配对码即可（比 Antigravity 的 OOB 体验好） |
+| 出码 | `segno.make(verification_uri_complete).save(png)`，打印 `QR_IMAGE=<绝对路径>`（平台通用登录协议含 `QR_IMAGE=` / `AUTH_LINK=` / `DEVICE_CODE=` / `INPUT_PROMPT=`）；不打印 `INPUT_PROMPT=`——设备码**无需回填任何东西**，用户在浏览器里确认配对码即可（比 Antigravity 的 OOB 体验好） |
 | 轮询 | 每 `interval` 秒 `POST .../oauth2/token`（form：`grant_type=urn:ietf:params:oauth:grant-type:device_code`、`client_id`、`device_code`、`code_verifier`）；`status=pending` 继续等；`access_token` 到手即成功退出 0 |
 | 落盘 | 把 `{access_token, token_type, refresh_token, resource_url, expiry_date}` 写进**平台统一的登录家**（见下），0600 |
 | 收尾 | 删二维码（短期凭据）与临时文件；超时 / `access_denied` / `expired_token` 退出 1 |
@@ -455,7 +455,7 @@ Qwen 是单账号模型（`oauth_creds.json` 一份），平台侧「账号槽�
 | 文件 | 改动 |
 | --- | --- |
 | `backend/app/agents/builtin/qwen_cli.py` | **新增**适配器（唯一的功能代码） |
-| `backend/app/agents/builtin/qwen_login.py` | **新增**设备码登录助手（`login_argv` 指向它，输出 `QR_IMAGE=`） |
+| `backend/app/agents/builtin/qwen_login.py` | **新增**设备码登录助手（`login_argv` 指向它，按平台通用登录协议输出 `QR_IMAGE=`） |
 | `backend/tests/test_adapters.py` | 注册表断言 + invocation/parse/权限/env/settings 注入用例（用真实 stream-json 样本） |
 | `backend/tests/test_architecture.py` | `BUILTIN_IDS` 加 `"qwen-cli"`；`KERNEL_SKILL_MARKERS` 加 `".qwen/skills"` / `"QWEN_HOME"` |
 | `backend/tests/test_qwen_login.py` | 登录助手：PKCE、二维码、假服务主链路 |

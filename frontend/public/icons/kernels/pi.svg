@@ -1,3 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
-  <path d="M4 6h16v2.5h-2.5V19H15V8.5H9V19H6.5V8.5H4V6z"/>
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Pi Coding Agent：用户提供的原色图形（原本 viewBox 0 0 800 800），
+     按约定缩放进 24×24 统一画布，三块原色保留。logo_style = "image" 按原色显示。 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" role="img" aria-label="Pi Coding Agent">
+  <path fill="#F09082" d="M4.9587 4.9587H15.5208V12H12V8.4795H4.9587Z"/>
+  <path fill="#4D9ABF" d="M4.9587 8.4795H8.4795V12H12V15.5208H8.4795V19.0416H4.9587Z"/>
+  <path fill="#F1BE58" d="M15.5208 12H19.0416V19.0416H15.5208Z"/>
 </svg>

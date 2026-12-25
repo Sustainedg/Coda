@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -12,11 +13,13 @@ from ..base import (
     AgentContext,
     AgentDefinition,
     AgentRun,
+    AuthStatus,
     Capabilities,
     ConfigField,
     FieldType,
     Invocation,
     Runtime,
+    RuntimeAccount,
     RuntimeProvisioner,
 )
 from ..events import (
@@ -43,6 +46,14 @@ from ..skills import (
     scan_skill_roots,
 )
 from ..metering import PROTOCOL_OPENAI_RESPONSES
+#: 账号槽位（平台侧多账号）：Codex 自己只有一份登录态，槽位负责存档 / 切换。
+from .codex_accounts import (
+    activate as _activate_saved_account,
+    active_account,
+    list_saved,
+    read_live_auth,
+    remove as _remove_saved_account,
+)
 from .util import (
     as_list,
     codex_compaction_overrides,
@@ -78,6 +89,9 @@ _TRANSPORT_EXEC = "exec"
 #: 仅用于 app-server ``initialize`` 的客户端标识，不参与任何版本判断。
 _CLIENT_VERSION = "0.1"
 
+#: 平台代跑的 Codex 登录助手（设备码登录，独立脚本）。
+_LOGIN_HELPER = Path(__file__).resolve().with_name("codex_login.py")
+
 
 def codex_home() -> Path:
     """Codex 的配置目录（``CODEX_HOME`` 优先，其次 ``~/.codex``）。"""
@@ -85,6 +99,15 @@ def codex_home() -> Path:
     if override:
         return Path(override).expanduser()
     return Path.home() / ".codex"
+
+
+def _live_auth_valid(blos: bytes) -> bool:
+    """``auth.json`` 字节是否是可用登录态（合法对象且 ``tokens`` 是对象）。"""
+    try:
+        data = json.loads(blos.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return isinstance(data, dict) and isinstance(data.get("tokens"), dict)
 
 
 @register_agent
@@ -109,6 +132,7 @@ class CodexAgent(AgentDefinition):
         uninstall_argv=npm_cli("uninstall", "-g", "@openai/codex"),
         latest_argv=npm_cli("view", "@openai/codex", "version"),
         prepare_argv=npm_prepare_argv("@openai/codex"),
+        login_argv=[sys.executable or "python3", str(_LOGIN_HELPER)],
         homepage="https://developers.openai.com/codex/cli/",
     )
     api_key_env = "OPENAI_API_KEY"
@@ -280,6 +304,73 @@ class CodexAgent(AgentDefinition):
         root = codex_home()
         carry = [(str(root / name), name) for name in _CARRY_FILES if (root / name).is_file()]
         return SkillMount(home_name="codex-home", carry=carry)
+
+    # -- 登录状态与多账号槽位 ------------------------------------------------
+
+    def auth_status(self) -> AuthStatus:
+        """读文件判断本机 Codex 登录态（不联网、不跑 CLI、不吐 token）。"""
+        try:
+            saved = list_saved()
+        except (RuntimeError, OSError) as exc:
+            return AuthStatus(
+                required=True,
+                logged_in=None,
+                detail=f"无法读取 Codex 账号槽位（{exc}），请检查 Codex 家目录权限",
+            )
+        accounts = [
+            RuntimeAccount(
+                id=str(item["id"]),
+                label=str(item.get("label") or item["id"]),
+                detail=item.get("detail"),
+                active=bool(item.get("active")),
+            )
+            for item in saved
+        ]
+        auth_path = codex_home() / "auth.json"
+        if not auth_path.is_file():
+            return AuthStatus(
+                required=True,
+                logged_in=False,
+                detail=(
+                    "未检测到 Codex 登录凭据。可在详情里点「登录」：平台会显示授权链接和配对码，"
+                    "在浏览器打开链接并填入配对码即可完成登录（登录态保存在本机，之后对话共用；"
+                    "已保存的账号可在这里切换）。"
+                ),
+                accounts=accounts,
+            )
+        try:
+            blos = read_live_auth()
+        except RuntimeError:
+            blos = None
+        if blos is None or not _live_auth_valid(blos):
+            return AuthStatus(
+                required=True,
+                logged_in=False,
+                detail="检测到 Codex 凭据文件但内容不完整或无法读取，请重新登录",
+                accounts=accounts,
+            )
+        detail = "检测到本机 Codex 登录凭据（以运行结果为准）"
+        if len(saved) > 1:
+            detail += f"；已保存 {len(saved)} 个账号，可在详情里切换"
+        try:
+            current = active_account()
+        except (RuntimeError, OSError):
+            current = None
+        return AuthStatus(
+            required=True,
+            logged_in=True,
+            detail=detail,
+            account=current,
+            accounts=accounts,
+        )
+
+    def activate_account(self, account_id: str) -> None:
+        """把一个已保存的 Codex 账号槽位切换到当前登录态。"""
+        _activate_saved_account(account_id)
+
+    def remove_account(self, account_id: str) -> None:
+        """删除一个已保存的 Codex 账号槽位（不影响当前正在用的登录态）。"""
+        _remove_saved_account(account_id)
 
     # -- 构造启动命令 --------------------------------------------------------
 

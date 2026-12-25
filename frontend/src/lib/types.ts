@@ -185,6 +185,10 @@ export interface ProvisionEvent {
   data_url?: string | null
   /** 双向登录（OAuth 授权码）：登录进程请求用户输入时的提示文本 */
   prompt?: string | null
+  /** 设备码登录：授权页面链接（短期凭据，仅在登录进行中的管理员 SSE 里出现） */
+  url?: string | null
+  /** 设备码登录：配对码（短期凭据，仅在登录进行中的管理员 SSE 里出现） */
+  code?: string | null
   /** 登录动作结束时的登录状态 */
   auth?: RuntimeAuth | null
 }

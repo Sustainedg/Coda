@@ -68,6 +68,9 @@ from .mcp_common import (
 from . import mcp_secrets
 from .mcp_execution import (
     AUTH_IDENTITY, AUTH_NONE, AUTH_SHARED,
+    estimate_memory_notice,
+    memory_turn_for_metadata,
+    memory_turn_from_selections,
     McpScenario, McpScope, McpSelection, PrepareOne, PrepareReader, prepare_connections,
     prepare_native, resolve_bindings,
 )
@@ -1368,15 +1371,6 @@ async def _resolve_bindings(
 
         identity_id = binding.identity_id
         link = existing_by_server.get(mcp_id)
-        if preset is not None and preset.memory_provider:
-            # 知识库提供方与「双挂载」事务在 T13 实施；之前先阻止声明为知识库的
-            # 服务产生新绑定（已存在的同一身份绑定原样保留，不新分配）。
-            if link is None or (identity_id and link.identity_id != identity_id):
-                raise McpError(
-                    f"「{row.name}」的知识库绑定将在下一步开放，当前暂不能给智能体分配；"
-                    "需要知识库请先继续使用 Basic Memory",
-                    status_code=409,
-                )
         if identity_id:
             if row.auth_mode != "identity":
                 raise McpError(
@@ -1424,12 +1418,15 @@ async def replace_bindings(
     builtin_owner_id: str | None = None,
     expected_revision: int | None = None,
     allow_deleted: bool = False,
+    profile_updates: Mapping[str, Any] | None = None,
+    force_revision: bool = False,
 ) -> list[Binding]:
     """按目标集合**差量**替换智能体的 MCP 绑定；返回最终写入的绑定。
 
     * 先校验完整目标集合，再写；
     * 只删除被移除的关系、只改身份或位置变了的关系，再按输入顺序写位置；
-    * 每次**有效**变更只递增一次 ``mcp_revision``（用条件更新做并发保护）；
+    * 每次**有效**变更（绑定变化，或 ``profile_updates`` 里的知识库字段变化）
+      只递增一次 ``mcp_revision``（用条件更新做并发保护）；
     * 本函数**不提交**：提交由入口统一做。
 
     ``allow_deleted=True`` 只给「解除**已软删**智能体的占用」用：那种情况下
@@ -1460,10 +1457,21 @@ async def replace_bindings(
         link.mcp_server_id: (link.identity_id, link.position, link.exclusive)
         for link in existing
     }
-    if current == target:
+    effective_profile_updates = {
+        key: value
+        for key, value in (profile_updates or {}).items()
+        if getattr(profile, key, None) != value
+    }
+    if current == target and not effective_profile_updates and not force_revision:
         return resolved
 
     # 先用分配版本抢占写入权，避免两个请求先插入相同行才发现版本冲突。
+    updated_at = datetime.now(timezone.utc)
+    values: dict[str, Any] = {
+        "mcp_revision": current_revision + 1,
+        "updated_at": updated_at,
+        **effective_profile_updates,
+    }
     result = await session.execute(
         update(AgentProfile)
         .where(
@@ -1472,10 +1480,15 @@ async def replace_bindings(
             AgentProfile.mcp_revision == current_revision,
             AgentProfile.deleted_at.is_not(None) if allow_deleted else AgentProfile.deleted_at.is_(None),
         )
-        .values(mcp_revision=current_revision + 1, updated_at=datetime.now(timezone.utc))
+        .values(**values)
     )
     if result.rowcount != 1:
         raise McpError("这个智能体的 MCP 分配已被修改，请刷新后重试", status_code=409)
+    # 把本次条件更新结果同步回 ORM 对象（同一事务内后续读取 / 返回都看到新值）。
+    profile.mcp_revision = current_revision + 1
+    profile.updated_at = updated_at
+    for key, value in effective_profile_updates.items():
+        setattr(profile, key, value)
 
     # 等待写锁期间身份也可能被删除、停用或换址。持锁复核新授权，保留失效旧项的解绑能力。
     for server_id, (identity_id, _, _) in target.items():
@@ -1514,6 +1527,504 @@ async def replace_bindings(
     return resolved
 
 
+def _server_memory_provider(row: McpServer | None) -> str | None:
+    """服务器声明的知识库提供方（只认 ``builtin_mcp`` 的声明，不按 slug 猜）。"""
+    if row is None:
+        return None
+    preset = builtin_by_key(row.builtin_key)
+    if preset is None:
+        return None
+    return preset.memory_provider or None
+
+
+async def _load_server_rows(
+    session: AsyncSession, ids: Sequence[str]
+) -> dict[str, McpServer]:
+    unique = list(dict.fromkeys(str(item) for item in ids if item))
+    if not unique:
+        return {}
+    rows = (
+        await session.execute(select(McpServer).where(McpServer.id.in_(unique)))
+    ).scalars().all()
+    return {row.id: row for row in rows}
+
+
+def _memory_entries(
+    bindings: Sequence[Binding], rows: Mapping[str, McpServer]
+) -> list[tuple[Binding, McpServer]]:
+    """绑定列表里指向「已声明为知识库提供方」的内置服务项（按原顺序）。"""
+    out: list[tuple[Binding, McpServer]] = []
+    for binding in bindings:
+        row = rows.get(binding.mcp_server_id)
+        if row is None or row.deleted_at is not None:
+            continue
+        if _server_memory_provider(row) == "memora":
+            out.append((binding, row))
+    return out
+
+
+def _bindings_differ(left: Sequence[Binding], right: Sequence[Binding]) -> bool:
+    if len(left) != len(right):
+        return True
+    return any(
+        a.mcp_server_id != b.mcp_server_id or a.identity_id != b.identity_id
+        for a, b in zip(left, right)
+    )
+
+
+def _replace_memory_binding(
+    existing: Sequence[Binding],
+    old_memora_server_ids: set[str],
+    target: Binding | None,
+) -> list[Binding]:
+    """只替换知识库对应项，其余绑定的顺序原样保留。"""
+    result: list[Binding] = []
+    placed = False
+    for binding in existing:
+        if binding.mcp_server_id in old_memora_server_ids:
+            if not placed and target is not None:
+                result.append(target)
+                placed = True
+            continue
+        if target is not None and binding.mcp_server_id == target.mcp_server_id:
+            # 目标服务已经在列表里（例如旧数据没被识别成知识库项）：原位换身份。
+            if not placed:
+                result.append(target)
+                placed = True
+            continue
+        result.append(binding)
+    if target is not None and not placed:
+        result.append(target)
+    return result
+
+
+def _validate_memory_provider(value: str) -> str:
+    provider = str(value or "").strip().lower()
+    if provider not in knowledge_base.MEMORY_PROVIDERS:
+        raise McpError(
+            "知识库提供方只能是 basic_memory（Basic Memory）或 memora（Memora）",
+            status_code=422,
+        )
+    return provider
+
+
+def _validate_memory_capability(profile: AgentProfile, provider: str) -> None:
+    """知识库靠 MCP 挂载：内核不支持 MCP 时不能启用。"""
+    from ..agents import get_agent
+
+    try:
+        definition = get_agent(profile.type_id)
+    except KeyError as exc:
+        raise McpError(str(exc), status_code=422) from None
+    if not definition.capabilities.mcp:
+        raise McpError(
+            f"内核「{definition.name}」不支持 MCP，无法启用知识库；请换一个支持 MCP 的内核",
+            status_code=422,
+        )
+    if provider == "memora":
+        compatibility = identity_compatibility(profile.type_id, "http")
+        if not compatibility.ok:
+            raise McpError(
+                f"内核「{definition.name}」{compatibility.reason or '不支持独立身份连接'}，"
+                "无法启用 Memora 知识库",
+                status_code=422,
+            )
+
+
+async def _ensure_basic_memory_project(profile: AgentProfile, mode: str) -> None:
+    """旧提供方（Basic Memory）的项目准备；失败必须阻止本次写入。"""
+    probe = AgentProfile(
+        id=profile.id,
+        name=profile.name,
+        type_id=profile.type_id,
+        memory_enabled=True,
+        memory_mode=mode,
+        memory_provider="basic_memory",
+    )
+    try:
+        await agent_memory.ensure_project(probe)
+    except memory_settings.MemoryNotInstalledError as exc:
+        raise McpError(f"知识库尚未安装，无法启用：{exc}", status_code=422) from None
+    except memory_settings.MemorySettingsError as exc:
+        raise McpError(f"知识库项目准备失败：{exc}", status_code=422) from None
+
+
+def _check_legacy_memory_conflict(
+    profile: AgentProfile,
+    bindings: Sequence[Binding],
+    rows: Mapping[str, McpServer],
+) -> None:
+    """启用 Memora 时，不能再把旧式手工 Basic Memory 留在分配里（避免双挂载）。"""
+    conflicts: list[str] = []
+    for binding in bindings:
+        row = rows.get(binding.mcp_server_id)
+        if row is None or row.deleted_at is not None:
+            continue
+        if _server_memory_provider(row) is not None:
+            continue
+        if row.owner_id != profile.owner_id and row.type_id is None:
+            continue
+        if agent_memory.is_memory_row(row):
+            conflicts.append(row.name)
+    if conflicts:
+        raise McpError(
+            "当前还分配了旧式 Basic Memory 服务「"
+            + "、".join(dict.fromkeys(conflicts))
+            + "」，会与新知识库同时生效；请先移除这些冲突项再启用 Memora",
+            status_code=409,
+        )
+
+
+async def save_agent_mcp_assignment(
+    session: AsyncSession,
+    profile: AgentProfile,
+    bindings: Sequence[Binding],
+    *,
+    form: str,
+    owner_id: str | None = None,
+    builtin_owner_id: str | None = None,
+    expected_revision: int | None = None,
+    confirm_memory_switch: bool = False,
+    allow_deleted: bool = False,
+) -> list[Binding]:
+    """PUT 整表分配的统一入口：绑定变化与知识库提供方切换在同一次事务里完成。
+
+    ``form`` 是 ``bindings``（新形态，服务 + 身份）或 ``mcp_ids``（旧形态）。
+    旧形态不能启用 / 更换 / 关闭 Memora 知识库（需提示升级），但保留旧共享服务
+    的原有行为。
+    """
+    existing_links = await _existing_links(session, profile.id)
+    existing_bindings = [
+        Binding(link.mcp_server_id, link.identity_id) for link in existing_links
+    ]
+    old_enabled = bool(profile.memory_enabled)
+    old_provider = knowledge_base.memory_provider(profile)
+    old_mode = knowledge_base.memory_mode(profile)
+    all_ids = {item.mcp_server_id for item in bindings} | {
+        item.mcp_server_id for item in existing_bindings
+    }
+    rows = await _load_server_rows(session, list(all_ids))
+    final_memora = _memory_entries(bindings, rows)
+    old_memora = _memory_entries(existing_bindings, rows)
+
+    if len(final_memora) > 1:
+        raise McpError("同一轮只能绑定一个 Memora 知识库服务", status_code=409)
+    if final_memora:
+        target_binding, target_row = final_memora[0]
+        if not target_binding.identity_id:
+            raise McpError("Memora 知识库必须选择要使用的身份", status_code=422)
+        if target_row.owner_id != profile.owner_id:
+            raise McpError("资源不存在或无权访问", status_code=404)
+        target_provider = "memora"
+        target_enabled = True
+        target_mode = old_mode
+        old_binding = old_memora[0][0] if old_memora else None
+        switching = old_provider != "memora" or not old_enabled
+        identity_changed = (
+            (old_binding is not None and old_binding.identity_id != target_binding.identity_id)
+            or (
+                old_binding is not None
+                and old_binding.mcp_server_id != target_binding.mcp_server_id
+            )
+            or (old_provider == "memora" and old_enabled and old_binding is None)
+        )
+        needs_confirm = (old_enabled and old_provider != "memora") or (
+            old_enabled and old_provider == "memora" and identity_changed
+        )
+        if needs_confirm and not confirm_memory_switch:
+            raise McpError(
+                "切换知识库提供方或更换 Memora 身份会停用当前知识库，请确认后再保存",
+                status_code=409,
+            )
+        # 旧形态没有显式身份语义：保留已存在的同一身份绑定可以，新建 / 换绑 / 启用不行。
+        if form == "mcp_ids" and (switching or identity_changed or old_binding is None):
+            raise McpError(
+                "旧版 MCP 分配接口不能启用或更换 Memora 知识库，"
+                "请在智能体设定的「记忆」页或新版页面选择身份",
+                status_code=409,
+            )
+        if (switching or identity_changed) and expected_revision is None:
+            raise McpError(
+                "启用或更换 Memora 知识库需要带上分配版本（expected_revision），"
+                "请刷新页面后重试",
+                status_code=409,
+            )
+        _validate_memory_capability(profile, "memora")
+        _check_legacy_memory_conflict(profile, bindings, rows)
+        profile_updates = {
+            "memory_enabled": target_enabled,
+            "memory_provider": target_provider,
+            "memory_mode": target_mode,
+        }
+    else:
+        if old_memora:
+            old_provider_is_memora = old_provider == "memora"
+            target_provider = "memora" if old_provider_is_memora else old_provider
+            target_enabled = False if old_provider_is_memora else old_enabled
+            target_mode = old_mode
+            if form == "mcp_ids":
+                raise McpError(
+                    "旧版 MCP 分配接口不能关闭 Memora 知识库，"
+                    "请在智能体设定的「记忆」页操作或升级页面后重试",
+                    status_code=409,
+                )
+            if old_provider_is_memora and old_enabled and expected_revision is None:
+                raise McpError(
+                    "关闭 Memora 知识库需要带上分配版本（expected_revision），"
+                    "请刷新页面后重试",
+                    status_code=409,
+                )
+        else:
+            # 没有触及知识库：保持原配置原样。
+            target_provider = old_provider
+            target_enabled = old_enabled
+            target_mode = old_mode
+        profile_updates = {
+            "memory_enabled": target_enabled,
+            "memory_provider": target_provider,
+            "memory_mode": target_mode,
+        }
+    return await replace_bindings(
+        session,
+        profile,
+        list(bindings),
+        owner_id=owner_id,
+        builtin_owner_id=builtin_owner_id,
+        expected_revision=expected_revision,
+        allow_deleted=allow_deleted,
+        profile_updates=profile_updates,
+    )
+
+
+async def save_agent_memory(
+    session: AsyncSession,
+    profile: AgentProfile,
+    *,
+    enabled: bool | None = None,
+    provider: str | None = None,
+    mode: str | None = None,
+    binding: Binding | None = None,
+    binding_provided: bool = False,
+    new_protocol: bool = False,
+    expected_revision: int | None = None,
+    expected_revision_provided: bool = False,
+    confirm: bool = False,
+    owner_id: str | None = None,
+    builtin_owner_id: str | None = None,
+    force_revision: bool = False,
+    allow_deleted: bool = False,
+) -> list[Binding]:
+    """PATCH 智能体时的知识库切换入口（与 PUT 共用同一写入逻辑）。
+
+    * 从未改过提供方 / 开关的旧请求：沿用旧行为（只改 Basic Memory），不会隐式
+      切换或关闭 Memora；试图用旧请求改动 Memora 时返回 409 提示升级；
+    * 新请求可提交 ``memory_provider`` / ``memory_binding`` / ``expected_revision``
+      / ``confirm_memory_switch``，与当前完整关系一起算出最终绑定后整笔校验写入。
+    """
+    existing_links = await _existing_links(session, profile.id)
+    existing_bindings = [
+        Binding(link.mcp_server_id, link.identity_id) for link in existing_links
+    ]
+    old_enabled = bool(profile.memory_enabled)
+    old_provider = knowledge_base.memory_provider(profile)
+    old_mode = knowledge_base.memory_mode(profile)
+    all_ids = [item.mcp_server_id for item in existing_bindings]
+    if binding is not None:
+        all_ids.append(binding.mcp_server_id)
+    rows = await _load_server_rows(session, all_ids)
+    old_memora = _memory_entries(existing_bindings, rows)
+    old_memora_ids = {row.id for _, row in old_memora}
+
+    if provider is not None:
+        provider = _validate_memory_provider(provider)
+    if mode is not None and mode not in knowledge_base.MEMORY_MODES:
+        raise McpError("知识库模式只能是 shared 或 private", status_code=422)
+
+    # 旧客户端（没带任何新协议字段）的兼容路径。
+    if old_provider == "memora" and not new_protocol:
+        if enabled is not None and bool(enabled) != old_enabled:
+            if old_enabled and not enabled:
+                raise McpError(
+                    "旧版保存接口不能关闭 Memora 知识库，请在智能体设定的「记忆」页操作，"
+                    "或升级页面后重试",
+                    status_code=409,
+                )
+            raise McpError(
+                "旧版保存接口不能启用 Memora 知识库，请在智能体设定的「记忆」页选择身份，"
+                "并带上分配版本后重试",
+                status_code=409,
+            )
+        return await replace_bindings(
+            session,
+            profile,
+            existing_bindings,
+            owner_id=owner_id,
+            builtin_owner_id=builtin_owner_id,
+            expected_revision=expected_revision,
+            allow_deleted=allow_deleted,
+            profile_updates={
+                "memory_enabled": old_enabled,
+                "memory_provider": "memora",
+                "memory_mode": old_mode,
+            },
+            force_revision=force_revision,
+        )
+
+    target_provider = provider or old_provider
+    target_enabled = old_enabled if enabled is None else bool(enabled)
+    final_bindings = list(existing_bindings)
+    identity_changed = False
+    switching_to_memora = False
+
+    if target_provider == "memora":
+        target_mode = old_mode  # 切走保留旧 Basic Memory 模式
+        if target_enabled:
+            target_row: McpServer | None = None
+            if binding_provided and binding is not None:
+                if not binding.identity_id:
+                    raise McpError("Memora 知识库必须选择要使用的身份", status_code=422)
+                target_binding = binding
+                target_row = rows.get(binding.mcp_server_id)
+                if target_row is None and binding.mcp_server_id not in rows:
+                    loaded = await _load_server_rows(session, [binding.mcp_server_id])
+                    rows.update(loaded)
+                    target_row = rows.get(binding.mcp_server_id)
+                if (
+                    target_row is None
+                    or target_row.deleted_at is not None
+                    or _server_memory_provider(target_row) != "memora"
+                ):
+                    raise McpError("选择的不是可用的 Memora 知识库服务", status_code=422)
+                if target_row.owner_id != profile.owner_id:
+                    raise McpError("资源不存在或无权访问", status_code=404)
+            elif old_enabled and old_provider == "memora" and old_memora:
+                target_binding = old_memora[0][0]
+                target_row = old_memora[0][1]
+            elif not old_enabled and old_provider == "memora" and old_memora:
+                # 关闭后绑定应已移除；历史脏数据仍有绑定也要求显式重新选择。
+                raise McpError(
+                    "重新启用 Memora 知识库前请先选择要使用的身份",
+                    status_code=422,
+                )
+            elif old_enabled and old_provider == "memora" and not old_memora:
+                raise McpError(
+                    "智能体启用了 Memora 知识库但缺少身份绑定，请先选择身份",
+                    status_code=409,
+                )
+            else:
+                raise McpError(
+                    "启用 Memora 知识库必须选择要使用的身份", status_code=422
+                )
+            old_binding = old_memora[0][0] if old_memora else None
+            switching_to_memora = old_provider != "memora" or not old_enabled
+            identity_changed = old_binding is not None and (
+                old_binding.identity_id != target_binding.identity_id
+                or old_binding.mcp_server_id != target_binding.mcp_server_id
+            )
+            if old_provider == "memora" and old_enabled and old_binding is None:
+                identity_changed = True
+            needs_confirm = (old_enabled and old_provider != "memora") or (
+                old_enabled and old_provider == "memora" and identity_changed
+            )
+            if needs_confirm and not confirm:
+                raise McpError(
+                    "切换知识库提供方或更换 Memora 身份会停用当前知识库，请确认后再保存",
+                    status_code=409,
+                )
+            if (switching_to_memora or identity_changed) and not expected_revision_provided:
+                raise McpError(
+                    "启用或更换 Memora 知识库需要带上分配版本（expected_revision），"
+                    "请刷新页面后重试",
+                    status_code=409,
+                )
+            _validate_memory_capability(profile, "memora")
+            final_bindings = _replace_memory_binding(
+                existing_bindings, old_memora_ids, target_binding
+            )
+            _check_legacy_memory_conflict(profile, final_bindings, rows)
+        else:
+            # 关闭 Memora（或选择 Memora 但保持关闭）：移除对应绑定，保留提供方。
+            if old_enabled and old_provider == "memora" and old_memora and not expected_revision_provided:
+                raise McpError(
+                    "关闭 Memora 知识库需要带上分配版本（expected_revision），"
+                    "请刷新页面后重试",
+                    status_code=409,
+                )
+            if old_enabled and old_provider != target_provider and not confirm:
+                raise McpError(
+                    "切换知识库提供方会停用当前知识库，请确认后再保存",
+                    status_code=409,
+                )
+            final_bindings = _replace_memory_binding(
+                existing_bindings, old_memora_ids, None
+            )
+    else:
+        target_provider = "basic_memory"
+        if old_provider == "memora":
+            # 从 Memora 切回 Basic Memory：保留旧 mode，先确认、再准备项目。
+            target_mode = old_mode if mode is None else mode
+            if old_enabled and not confirm:
+                raise McpError(
+                    "从 Memora 切换到 Basic Memory 会停用 Memora 知识库，请确认后再保存",
+                    status_code=409,
+                )
+            if (
+                (old_enabled or target_enabled)
+                and old_provider != target_provider
+                and old_enabled
+                and not expected_revision_provided
+            ):
+                raise McpError(
+                    "切换知识库提供方需要带上分配版本（expected_revision），"
+                    "请刷新页面后重试",
+                    status_code=409,
+                )
+            if target_enabled:
+                _validate_memory_capability(profile, "basic_memory")
+                await _ensure_basic_memory_project(profile, target_mode)
+            final_bindings = _replace_memory_binding(
+                existing_bindings, old_memora_ids, None
+            )
+        else:
+            target_mode = old_mode if mode is None else mode
+            if target_enabled and (not old_enabled or target_mode != old_mode):
+                _validate_memory_capability(profile, "basic_memory")
+                await _ensure_basic_memory_project(profile, target_mode)
+            final_bindings = list(existing_bindings)
+
+    state_or_binding_changed = (
+        target_enabled != old_enabled
+        or target_provider != old_provider
+        or _bindings_differ(final_bindings, existing_bindings)
+    )
+    if (
+        (old_provider == "memora" or target_provider == "memora")
+        and state_or_binding_changed
+        and not expected_revision_provided
+    ):
+        raise McpError(
+            "修改 Memora 知识库配置需要带上分配版本（expected_revision），"
+            "请刷新页面后重试",
+            status_code=409,
+        )
+
+    return await replace_bindings(
+        session,
+        profile,
+        final_bindings,
+        owner_id=owner_id,
+        builtin_owner_id=builtin_owner_id,
+        expected_revision=expected_revision,
+        allow_deleted=allow_deleted,
+        profile_updates={
+            "memory_enabled": target_enabled,
+            "memory_provider": target_provider,
+            "memory_mode": target_mode,
+        },
+        force_revision=force_revision,
+    )
+
+
 async def set_agent_mcp_servers(
     session: AsyncSession,
     profile: AgentProfile,
@@ -1538,6 +2049,13 @@ async def set_agent_mcp_servers(
     existing_by_server = {link.mcp_server_id: link for link in existing}
     for link in existing:
         if link.identity_id and link.mcp_server_id not in wanted:
+            row = await session.get(McpServer, link.mcp_server_id)
+            if _server_memory_provider(row) == "memora":
+                raise McpError(
+                    "旧版 MCP 分配接口不能关闭 Memora 知识库，"
+                    "请在智能体设定的「记忆」页操作或升级页面后重试",
+                    status_code=409,
+                )
             raise McpError(
                 "这个智能体绑定了独立身份，请先在「MCP」页显式解绑，再移除该服务",
                 status_code=409,
@@ -1557,10 +2075,11 @@ async def set_agent_mcp_servers(
             for mcp_id in wanted
         ]
     )
-    await replace_bindings(
+    await save_agent_mcp_assignment(
         session,
         profile,
         bindings,
+        form="mcp_ids",
         owner_id=owner_id,
         builtin_owner_id=builtin_owner_id,
         expected_revision=expected_revision,
@@ -1576,6 +2095,8 @@ async def set_agent_mcp_bindings(
     owner_id: str | None = None,
     builtin_owner_id: str | None = None,
     expected_revision: int | None = None,
+    confirm_memory_switch: bool = False,
+    allow_deleted: bool = False,
 ) -> list[Binding]:
     """按**新形态**整表替换智能体的 MCP 绑定（服务 + 身份）。
 
@@ -1587,13 +2108,16 @@ async def set_agent_mcp_bindings(
 
     本函数**不提交**：提交由 API 入口统一做。
     """
-    return await replace_bindings(
+    return await save_agent_mcp_assignment(
         session,
         profile,
         normalize_bindings(list(bindings)),
+        form="bindings",
         owner_id=owner_id,
         builtin_owner_id=builtin_owner_id,
         expected_revision=expected_revision,
+        confirm_memory_switch=confirm_memory_switch,
+        allow_deleted=allow_deleted,
     )
 
 
@@ -1955,8 +2479,32 @@ async def prepare_mcp_home(
             raise McpError("本轮智能体与执行范围不一致，请刷新重试", status_code=409)
         if selections is None:
             selections = await resolve_bindings(session, scope, profile, override_ids=override_ids)
+    if (
+        include_memory
+        and profile is not None
+        and knowledge_base.uses_memora(profile)
+        and not ctx.auxiliary
+    ):
+        # 启用 Memora 却缺少可用绑定 / 身份 / 凭据时明确失败，绝不降级成无工具运行。
+        # 节点级覆盖排除了 Memora 时该口径返回 None（只影响本轮，不写数据库）。
+        if selections is not None and override_ids is None:
+            # 调用方已经解析出无密选择（普通对话 / 召唤等）：直接复用，避免重复查库。
+            memory_turn_from_selections(
+                profile,
+                selections,
+                scenario=scope.scenario if scope is not None else McpScenario.CHAT,
+                strict=True,
+            )
+        elif session is not None:
+            await memory_turn_for_metadata(
+                session,
+                profile,
+                override_ids=override_ids,
+                scenario=scope.scenario if scope is not None else McpScenario.CHAT,
+                strict=True,
+            )
     internal_task_card = bool(task_card_context_id) and definition.capabilities.mcp
-    add_memory = include_memory and profile is not None and knowledge_base.memory_enabled(profile)
+    add_memory = include_memory and profile is not None and knowledge_base.uses_basic_memory(profile)
     if selections is not None:
         # 传入的选择必须属于本轮：**每一项**都要核对范围（只看第一条不够）。
         for item in selections:

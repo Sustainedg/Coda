@@ -368,10 +368,19 @@ export const api = {
       body: JSON.stringify({ mcp_ids: mcpIds }),
     }),
   /** 整表替换智能体的 MCP 绑定（服务 + 独立身份），带分配版本做并发检测。 */
-  setAgentMcpBindings: (id: string, bindings: AgentMcpBinding[], expectedRevision: number) =>
+  setAgentMcpBindings: (
+    id: string,
+    bindings: AgentMcpBinding[],
+    expectedRevision: number,
+    confirmMemorySwitch = false,
+  ) =>
     request<AgentProfile>(`/api/agents/${encodeURIComponent(id)}/mcp-servers`, {
       method: 'PUT',
-      body: JSON.stringify({ expected_revision: expectedRevision, bindings }),
+      body: JSON.stringify({
+        expected_revision: expectedRevision,
+        bindings,
+        confirm_memory_switch: confirmMemorySwitch,
+      }),
     }),
 
   // --- 运行时（各 CLI 内核的安装 / 更新 / 卸载）-----------------------------

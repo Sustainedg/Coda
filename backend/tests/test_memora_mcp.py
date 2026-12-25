@@ -1637,10 +1637,10 @@ async def test_memora_verify_detects_changed_subject_and_disables_identity(
     assert listed["active_credential"] is None
 
 
-async def test_memora_binding_blocked_until_knowledge_base_switch(
+async def test_memora_binding_allowed_after_knowledge_base_switch(
     auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
-    """T13 之前阻止知识库声明服务的新绑定，避免进入双挂载中间状态。"""
+    """T13 起知识库提供方与绑定同事务切换；旧接口仍不得隐式关闭 Memora。"""
     upstream = _upstream()
     _install_verifier(monkeypatch, upstream)
     token, owner_id, row = await _ready_memora(auth_client, "memora-binding-guard")
@@ -1677,20 +1677,27 @@ async def test_memora_binding_blocked_until_knowledge_base_switch(
         },
         headers=auth_headers(token),
     )
-    assert new_form.status_code == 409, new_form.text
-    assert "知识库" in new_form.json()["detail"]
-    assert await bindings() == []
-    assert await revision() == before_revision
+    assert new_form.status_code == 200, new_form.text
+    body = new_form.json()
+    assert body["memory_enabled"] is True
+    assert body["memory_provider"] == "memora"
+    assert body["mcp_revision"] == before_revision + 1
+    stored = await bindings()
+    assert len(stored) == 1
+    assert stored[0].mcp_server_id == mcp_id
+    assert stored[0].identity_id == identity_id
+    assert await revision() == before_revision + 1
 
+    # 旧 mcp_ids 接口试图移除 Memora 绑定 → 409 提示升级，关系与版本不变。
     old_form = await auth_client.put(
         f"/api/agents/{agent['id']}/mcp-servers",
-        json={"mcp_ids": [mcp_id]},
+        json={"mcp_ids": []},
         headers=auth_headers(token),
     )
     assert old_form.status_code == 409
-    assert await bindings() == []
-    assert await revision() == before_revision
-    # 该用户仍是 Basic Memory，没有进入双挂载中间态。
+    assert "Memora" in old_form.json()["detail"]
+    assert len(await bindings()) == 1
+    assert await revision() == before_revision + 1
     assert owner_id
 
 

@@ -54,6 +54,26 @@ def is_memory_spec(spec: McpServerSpec) -> bool:
     )
 
 
+def is_memory_row(row: object) -> bool:
+    """判断一条库里的 MCP 服务器行是不是旧式手工 Basic Memory（不读取任何密钥）。
+
+    只用于切到 Memora 时提示先移除冲突项；**只按真实进程特征判断**（stdio + ``bm mcp``），
+    不靠 slug 猜陌生服务。旧平台知识库启用时的历史手工项去重仍走 :func:`is_memory_spec`。
+    """
+    transport = str(getattr(row, "transport", "stdio") or "stdio").strip().lower()
+    if transport != "stdio":
+        return False
+    command = os.path.basename(
+        str(getattr(row, "command", "") or "").replace("\\", "/")
+    ).lower()
+    if command not in {"bm", "bm.exe"}:
+        return False
+    return any(
+        str(arg).strip().lower() == "mcp"
+        for arg in (getattr(row, "args", ()) or ())
+    )
+
+
 async def memory_spec(profile: AgentProfile) -> McpServerSpec:
     """构造该智能体的 Basic Memory MCP 规格（未安装 bm 时抛「未安装」错误）。
 
@@ -117,6 +137,9 @@ async def memory_spec(profile: AgentProfile) -> McpServerSpec:
 async def ensure_project(profile: AgentProfile) -> str:
     """确保该智能体的知识库项目存在，返回项目名。"""
     project = knowledge_base.project_name(profile)
+    # 只有旧提供方（Basic Memory）才触发旧项目准备；Memora 不碰本地 bm。
+    if not knowledge_base.uses_basic_memory(profile):
+        return project
     await memory_settings.ensure_project(project)
     return project
 
@@ -137,6 +160,8 @@ async def ensure_enabled_projects() -> None:
             )
         ).scalars().all()
     for profile in profiles:
+        if not knowledge_base.uses_basic_memory(profile):
+            continue
         try:
             await ensure_project(profile)
         except Exception:  # noqa: BLE001 - 补登记失败不阻断其它项目 / 启动

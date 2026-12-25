@@ -24,6 +24,9 @@ export interface ConfigField {
 /** 平台知识库（Basic Memory）的两种归属方式。 */
 export type KnowledgeBaseMode = 'shared' | 'private'
 
+/** 知识库提供方：Basic Memory（旧库）或 Memora（外部知识库）。 */
+export type KnowledgeBaseProvider = 'basic_memory' | 'memora'
+
 /**
  * 凭据编辑器里的一行草稿。
  *
@@ -317,6 +320,8 @@ export interface AgentMcpBrief {
   identity_name?: string | null
   /** 身份状态：endpoint_changed / disabled / needs_key / unverified / ready */
   identity_state?: string | null
+  /** 这个服务声明的知识库提供方（Memora 为 memora；普通服务为空） */
+  memory_provider?: string | null
 }
 
 /** 一条「服务 + 独立身份」绑定（提交给 PUT /api/agents/{id}/mcp-servers 的 bindings 项）。 */
@@ -381,6 +386,8 @@ export interface AgentProfile {
   memory_enabled: boolean
   /** 知识库模式：shared = 共享项目；private = 本智能体独立项目 */
   memory_mode: 'shared' | 'private'
+  /** 知识库提供方：默认 basic_memory；切到 memora 才使用外部知识库 */
+  memory_provider?: KnowledgeBaseProvider
   type_id: string
   gateway_id?: string | null
   /** 指定的内核账号槽位（多账号内核、官方链路）；空 = 跟随内核当前登录的账号 */

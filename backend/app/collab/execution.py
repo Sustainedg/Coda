@@ -19,6 +19,7 @@ from typing import Any, AsyncIterator
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .. import knowledge_base
 from ..agents import AgentContext, AgentDefinition, get_agent
 from ..agents.events import AgentEvent
 from ..models import AgentProfile, Gateway, new_id
@@ -27,7 +28,7 @@ from ..runtime.credentials import decrypt_for_profile
 from ..runtime.gateway import bind_gateway
 from ..runtime.kernel_network import resolve as resolve_network
 from ..runtime.manager import ActiveRun
-from ..runtime.mcp import prepare_mcp_home
+from ..runtime.mcp import McpError, memory_turn_for_metadata, prepare_mcp_home
 from ..runtime.runner import stream_run
 from ..runtime.skills import prepare_skill_home
 from ..settings import get_settings
@@ -305,9 +306,25 @@ async def _build_context(
     definition = resolved.definition
 
     text = prompt
+    override_mcp_ids = node.mcp_ids if node else None
+    try:
+        memory_turn = await memory_turn_for_metadata(
+            session,
+            profile,
+            override_ids=override_mcp_ids,
+            strict=True,
+        )
+    except McpError as exc:
+        node_name = (
+            (node.label or node.key) if node is not None else "当前节点"
+        )
+        raise StepError(f"节点「{node_name}」的知识库配置无效：{exc}") from None
+    knowledge_notice = knowledge_base.turn_notice(profile, memory_turn)
     # 统一拼装（核心记忆 + 用户偏好 + 人格 + 凭据说明，见 app.persona）：与对话域同一份，
     # 协作节点天然带着各自智能体的记忆（协作 C5「不共享记忆」指不共享对话历史，两者不冲突）。
-    system_prompt = compose_system_prompt(profile, resolved.credentials)
+    system_prompt = compose_system_prompt(
+        profile, resolved.credentials, knowledge_notice=knowledge_notice
+    )
     if system_prompt and not definition.capabilities.native_system_prompt:
         # 适配器不接受独立人格参数时，把人格折进这一轮的输入（同对话链路的做法）
         text = f"[system]\n{system_prompt}\n\n{prompt}"
@@ -342,7 +359,7 @@ async def _build_context(
     )
     warnings += await prepare_mcp_home(
         session, definition, profile, None, ctx,
-        scope_id=home_scope, override_ids=node.mcp_ids if node else None,
+        scope_id=home_scope, override_ids=override_mcp_ids,
     )
     return ctx, warnings
 

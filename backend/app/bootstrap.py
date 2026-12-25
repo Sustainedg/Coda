@@ -472,12 +472,16 @@ async def backfill_agent_memory(session: AsyncSession) -> int:
         profile = await session.get(AgentProfile, profile_id)
         if profile is None or profile.deleted_at is not None:
             continue
+        # 已显式选择新提供方（Memora）的智能体不能被旧回填覆盖。
+        if str(getattr(profile, "memory_provider", "") or "").strip().lower() == "memora":
+            continue
         modes = {
             _legacy_memory_mode(memory_rows[link.mcp_server_id])
             for link in agent_links
             if link.mcp_server_id in memory_rows
         }
         profile.memory_enabled = True
+        profile.memory_provider = "basic_memory"
         profile.memory_mode = "private" if "private" in modes else "shared"
         for link in agent_links:
             await session.delete(link)

@@ -4,19 +4,37 @@
 所以放在叶子层，由 `app.persona`（拼提示词）与 `runtime/agent_memory.py`
 （运行时挂 MCP）共用，避免两处各推一套项目名。
 
-两种模式：
+两种提供方：
+
+* ``basic_memory``（默认）：平台内置的 Basic Memory；
+* ``memora``：外部 Memora 知识库，身份从 ``agent_mcp_servers`` 读取。
+
+Basic Memory 的两种模式：
 
 * ``shared``：所有开启共享的智能体看默认库 ``main`` + 共享库 ``agent-shared``；
 * ``private``：每个智能体一个独立项目 ``agent-<id 前 8 位>``，互相看不到。
 
-`memory_enabled=False` 时整个知识库不挂载，行为与升级前一致。
+``memory_mode`` 只表示 Basic Memory 的 shared/private；切到 Memora 时保留旧值，
+方便再切回来。``memory_enabled=False`` 时整个知识库不挂载，行为与升级前一致。
 """
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from .models import AgentProfile
 
 #: 可选模式（顺序即界面顺序）。
 MEMORY_MODES = ("shared", "private")
+
+#: 可选的知识库提供方（缺失/脏值一律按默认的 basic_memory 处理）。
+MEMORY_PROVIDERS = ("basic_memory", "memora")
+DEFAULT_PROVIDER = "basic_memory"
+
+#: 界面 / 日志用的中文提供方名称。
+PROVIDER_LABELS = {
+    "basic_memory": "Basic Memory",
+    "memora": "Memora",
+}
 
 #: 共享知识库的主项目（与既有部署里的 ``agent-shared`` 一致，升级不搬库）。
 SHARED_PROJECT = "agent-shared"
@@ -36,9 +54,29 @@ def memory_mode(profile: AgentProfile) -> str:
     return value if value in MEMORY_MODES else "shared"
 
 
+def memory_provider(profile: AgentProfile) -> str:
+    """归一化知识库提供方；缺失或脏值一律按 ``basic_memory`` 处理。"""
+    value = str(getattr(profile, "memory_provider", "") or "").strip().lower()
+    return value if value in MEMORY_PROVIDERS else DEFAULT_PROVIDER
+
+
 def memory_enabled(profile: AgentProfile) -> bool:
     """该智能体是否启用了平台知识库。"""
     return bool(getattr(profile, "memory_enabled", False))
+
+
+def uses_basic_memory(profile: AgentProfile) -> bool:
+    """是否「启用且使用 Basic Memory」（旧提供方）。
+
+    旧项目准备、共享预热、旧回填与 ``bm_*`` 提示词都只认这一条；新提供方
+    一律不触发这些旧链路。
+    """
+    return memory_enabled(profile) and memory_provider(profile) == "basic_memory"
+
+
+def uses_memora(profile: AgentProfile) -> bool:
+    """是否「启用且使用 Memora」。"""
+    return memory_enabled(profile) and memory_provider(profile) == "memora"
 
 
 def project_name(profile: AgentProfile) -> str:
@@ -60,8 +98,11 @@ def notice(profile: AgentProfile) -> str | None:
 
     只有把「有这个知识库」明确写进提示词，智能体才会主动用 MCP 工具读写；
     光挂 MCP 服务器时，模型可能一轮都想不起来去调用。
+
+    **只给旧提供方（Basic Memory）**：Memora 的提示词由
+    :func:`turn_notice` 按本轮已确认的选择生成，避免把 ``bm_*`` 规则发给新库。
     """
-    if not memory_enabled(profile):
+    if not uses_basic_memory(profile):
         return None
     if memory_mode(profile) == "private":
         project = project_name(profile)
@@ -85,13 +126,67 @@ def notice(profile: AgentProfile) -> str | None:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class MemoryTurn:
+    """本轮实际生效的知识库选择（**只有元数据，没有任何秘密**）。
+
+    由运行层根据可信范围与已确认的分配算出；提示词生成是纯函数，不读数据库。
+    """
+
+    provider: str
+    #: 服务展示名（仅用于跟踪 / 排障，不写进提示词）。
+    server_name: str | None = None
+
+
+def memora_notice() -> str:
+    """Memora 知识库的本轮提示词（纯文本，不含身份 / 令牌 / 项目正文 / 自造工具名）。"""
+    return (
+        f"{_NOTICE_HEADER}\n"
+        "你已启用平台知识库（Memora 外部知识库）。\n"
+        "- 只能通过已挂载的 Memora MCP 工具访问；不要用 Glob / ls / find 在本机文件系统里找笔记。\n"
+        "- 先调用 list_projects 获取当前身份可见的项目，再以返回的 project_id 调用 search_notes 检索、"
+        "read_note 读正文、create_note 写新笔记。\n"
+        "- 默认只在你的私有项目里读写；需要写入共享项目时，必须由用户明确指出目标项目，"
+        "且该项目授予 write 或 delete 权限。\n"
+        "- 更新笔记前先读取并保存它的 sha256，写入时使用 expected_sha256 做冲突校验；"
+        "发生冲突时重新读取最新内容后再决定，不要直接覆盖。\n"
+        "- 权限不足时如实报告，不要改走其他项目或其他途径；不要编造工具名或项目 ID，"
+        "以工具返回的实际结果为准。"
+    )
+
+
+def turn_notice(profile: AgentProfile | None, turn: MemoryTurn | None) -> str | None:
+    """按本轮已确认的知识库选择生成提示词（纯函数，不读数据库）。
+
+    * 没选（``turn is None``）或未启用：返回 ``None``（显式不追加）；
+    * ``basic_memory``：只沿用旧的 ``bm_*`` 提示词；
+    * ``memora``：生成 Memora 专用提示词。
+    """
+    if profile is None or turn is None:
+        return None
+    if turn.provider == "memora":
+        return memora_notice() if uses_memora(profile) else None
+    if turn.provider == "basic_memory":
+        return notice(profile)
+    return None
+
+
 __all__ = [
     "MEMORY_MODES",
+    "MEMORY_PROVIDERS",
+    "DEFAULT_PROVIDER",
+    "PROVIDER_LABELS",
+    "MemoryTurn",
     "SHARED_PROJECT",
     "SHARED_PROJECTS",
+    "memora_notice",
     "memory_enabled",
     "memory_mode",
+    "memory_provider",
     "mode_label",
     "notice",
     "project_name",
+    "turn_notice",
+    "uses_basic_memory",
+    "uses_memora",
 ]

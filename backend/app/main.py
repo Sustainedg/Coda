@@ -227,6 +227,7 @@ async def lifespan(app: FastAPI):
                 .where(
                     AgentProfile.memory_enabled == True,  # noqa: E712
                     AgentProfile.memory_mode == "shared",
+                    AgentProfile.memory_provider == "basic_memory",
                     AgentProfile.deleted_at.is_(None),
                 )
                 .limit(1)

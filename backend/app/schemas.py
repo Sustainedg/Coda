@@ -151,6 +151,19 @@ class AgentCredentialBrief(BaseModel):
     masked: str | None = None
 
 
+class AgentMcpBinding(BaseModel):
+    """一项绑定：一个 MCP 服务 + 可选的**独立身份**。
+
+    绑定指向**身份**，绝不指向「当前那枚 Token」——换钥只改身份里的凭据。
+    共享服务的 ``identity_id`` 必须为空。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mcp_server_id: str = Field(min_length=1, max_length=200)
+    identity_id: str | None = Field(default=None, max_length=64)
+
+
 class AgentProfileCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     type_id: str
@@ -168,6 +181,8 @@ class AgentProfileCreate(BaseModel):
     #: 平台知识库：关闭 = 不挂 Basic Memory；shared = 共享项目，private = 独立项目。
     memory_enabled: bool = False
     memory_mode: Literal["shared", "private"] = "shared"
+    #: 知识库提供方：basic_memory（默认，旧库）/ memora（创建完成后在设定页配置身份）。
+    memory_provider: Literal["basic_memory", "memora"] = "basic_memory"
     gateway_id: str | None = None
     #: 多账号内核的账号槽位；只在「官方默认」链路生效（自定义网关不依赖内核登录态）
     account_id: str | None = None
@@ -199,6 +214,11 @@ class AgentProfileUpdate(BaseModel):
     #: 平台知识库开关与模式；``None`` = 不改。
     memory_enabled: bool | None = None
     memory_mode: Literal["shared", "private"] | None = None
+    #: 知识库提供方与显式身份选择（新协议；缺省沿用原配置，旧请求不会隐式切库）。
+    memory_provider: Literal["basic_memory", "memora"] | None = None
+    memory_binding: AgentMcpBinding | None = None
+    expected_revision: int | None = Field(default=None, ge=0, strict=True)
+    confirm_memory_switch: bool | None = None
     gateway_id: str | None = None
     #: 多账号内核的账号槽位；传 null 表示跟随内核当前登录的账号
     account_id: str | None = None
@@ -208,6 +228,16 @@ class AgentProfileUpdate(BaseModel):
     enabled: bool | None = None
     #: 分组名；空串表示移出分组（归入「未分组」）
     group_name: str | None = Field(default=None, max_length=60)
+
+    @model_validator(mode="after")
+    def _validate_memory_wire_fields(self) -> "AgentProfileUpdate":
+        if "expected_revision" in self.model_fields_set and self.expected_revision is None:
+            raise ValueError("分配版本不能为 null")
+        if "memory_provider" in self.model_fields_set and self.memory_provider is None:
+            raise ValueError("知识库提供方不能为 null")
+        if "confirm_memory_switch" in self.model_fields_set and self.confirm_memory_switch is None:
+            raise ValueError("切换确认标记不能为 null")
+        return self
 
 
 class AgentSkillBrief(BaseModel):
@@ -235,6 +265,8 @@ class AgentMcpBrief(BaseModel):
     identity_name: str | None = None
     #: 身份状态：endpoint_changed / disabled / needs_key / unverified / ready
     identity_state: str | None = None
+    #: 这个服务声明的知识库提供方（Memora 为 memora；普通服务为空）。
+    memory_provider: str | None = None
 
 
 class AgentProfileRead(BaseModel):
@@ -256,6 +288,7 @@ class AgentProfileRead(BaseModel):
     #: 平台知识库：是否启用，以及共享 / 独立模式（见 app.knowledge_base）。
     memory_enabled: bool = False
     memory_mode: Literal["shared", "private"] = "shared"
+    memory_provider: Literal["basic_memory", "memora"] = "basic_memory"
     type_id: str
     gateway_id: str | None = None
     #: 指定使用的内核账号槽位；空 = 跟随内核当前登录的账号
@@ -301,19 +334,6 @@ class AgentSkillsUpdate(BaseModel):
     skill_ids: list[str] = Field(default_factory=list)
 
 
-class AgentMcpBinding(BaseModel):
-    """一项绑定：一个 MCP 服务 + 可选的**独立身份**。
-
-    绑定指向**身份**，绝不指向「当前那枚 Token」——换钥只改身份里的凭据。
-    共享服务的 ``identity_id`` 必须为空。
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    mcp_server_id: str = Field(min_length=1, max_length=200)
-    identity_id: str | None = Field(default=None, max_length=64)
-
-
 class AgentMcpUpdate(BaseModel):
     """整表替换智能体的 MCP 分配。
 
@@ -328,6 +348,8 @@ class AgentMcpUpdate(BaseModel):
     bindings: list[AgentMcpBinding] | None = None
     #: 分配版本（并发检测）；新客户端必须带上，旧客户端可不带。
     expected_revision: int | None = Field(default=None, ge=0, strict=True)
+    #: 切换知识库提供方 / 更换 Memora 身份时的显式确认（MCP 入口也可能连带切换）。
+    confirm_memory_switch: bool = False
 
     @model_validator(mode="after")
     def _exactly_one_form(self) -> "AgentMcpUpdate":

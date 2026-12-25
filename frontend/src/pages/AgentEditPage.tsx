@@ -26,6 +26,8 @@ import {
 import { api, ApiError } from '../lib/api'
 import { gatewaysFor } from '../lib/agentGateways'
 import {
+  memoryBindingFromAgent,
+  memorySwitchNotice,
   useAgentDraft,
   validateCredentialDrafts,
   type AgentDraftApi,
@@ -182,9 +184,11 @@ export function AgentEditPage() {
     {
       label: '记忆',
       value: agent.memory_enabled
-        ? agent.memory_mode === 'private'
-          ? '独立知识库'
-          : '共享知识库'
+        ? agent.memory_provider === 'memora'
+          ? 'Memora 知识库'
+          : agent.memory_mode === 'private'
+            ? '独立知识库'
+            : '共享知识库'
         : '未启用',
     },
     { label: '技能', value: `${agent.skills.length} 项` },
@@ -267,7 +271,9 @@ export function AgentEditPage() {
             />
           )}
           {tab === 'model' && <AgentModelPanel agent={agent} types={types} draft={draftApi} />}
-          {tab === 'memory' && <AgentMemoryPanel types={types} draft={draftApi} />}
+          {tab === 'memory' && (
+            <AgentMemoryPanel agent={agent} types={types} draft={draftApi} />
+          )}
           {tab === 'env' && <AgentEnvPanel types={types} draft={draftApi} />}
           {tab === 'skills' && <AgentSkillsPanel agent={agent} onSaved={load} />}
           {tab === 'mcp' && <AgentMcpPanel agent={agent} onSaved={load} />}
@@ -640,20 +646,38 @@ function AgentModelPanel({
 /* ---------- 记忆（长期记忆 / 偏好 / 知识库） ---------- */
 
 function AgentMemoryPanel({
+  agent,
   types,
   draft: draftApi,
 }: {
+  agent: AgentProfile
   types: AgentType[]
   draft: AgentDraftApi
 }) {
-  const { draft, patch, save, busy, error, savedScope, dirty } = draftApi
+  const { draft, patch, save, reloadMemory, busy, error, savedScope, dirty, stale } =
+    draftApi
 
   const selected = types.find((type) => type.id === draft.typeId) ?? null
   const mcpSupported = selected?.capabilities.mcp ?? false
+  const savedBinding = memoryBindingFromAgent(agent)
+  const switchNotice = memorySwitchNotice(draft, agent)
 
   return (
     <section className="stack">
       {error && <div className="banner err">{error}</div>}
+      {stale.memory && (
+        <div className="banner warn">
+          知识库配置已在别处更新（版本已过期），当前草稿已保留；保存会被拒绝并要求刷新，请先核对后再操作。
+          <button
+            type="button"
+            className="btn sm"
+            disabled={busy === 'memory'}
+            onClick={() => void reloadMemory()}
+          >
+            加载最新配置
+          </button>
+        </div>
+      )}
 
       <AgentSettingsSection
         title="长期记忆"
@@ -680,16 +704,25 @@ function AgentMemoryPanel({
 
       <AgentSettingsSection
         title="知识库"
-        hint="平台共享的 Basic Memory 知识库：开启后平台自动把它的 MCP 工具挂到这个智能体。"
+        hint="平台知识库：可选 Basic Memory 或 Memora；开启后平台自动把对应 MCP 工具挂到这个智能体。"
         icon={<MemoryIcon size={15} />}
       >
         <div className="form-grid">
           <KnowledgeBaseFields
             enabled={draft.memoryEnabled}
             mode={draft.memoryMode}
+            provider={draft.memoryProvider}
+            onProviderChange={(value) => patch({ memoryProvider: value })}
             onEnabledChange={(value) => patch({ memoryEnabled: value })}
             onModeChange={(value) => patch({ memoryMode: value })}
+            memoryBinding={draft.memoryBinding}
+            onMemoryBindingChange={(value) => patch({ memoryBinding: value })}
             mcpSupported={mcpSupported}
+            agentId={agent.id}
+            agentIdentitySupport={agent.mcp_identity_support}
+            agentIdentityReason={agent.mcp_identity_reason}
+            savedIdentityId={savedBinding?.identityId ?? null}
+            switchNotice={switchNotice}
             label={null}
           />
         </div>
@@ -967,6 +1000,7 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
     loading,
     error,
     notice,
+    staleNotice,
     baseline,
     draft,
     setDraft,
@@ -990,6 +1024,19 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
     <section className="stack">
       {error && <div className="banner err">{error}</div>}
       {notice && <div className="banner ok">{notice}</div>}
+      {staleNotice && (
+        <div className="banner warn">
+          {staleNotice}
+          <button
+            type="button"
+            className="btn sm"
+            disabled={saving}
+            onClick={() => void retryConsistent()}
+          >
+            重新读取
+          </button>
+        </div>
+      )}
       {!supportsMcp ? (
         <div className="banner info">该内核不支持 MCP，这个智能体不会连任何 MCP 服务器。</div>
       ) : (

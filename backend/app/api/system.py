@@ -19,6 +19,7 @@ from ..models import AgentProfile, Conversation, Gateway, PlatformSetting, User
 from ..persona import compose_system_prompt
 from ..runtime import availability as availability_service
 from ..runtime import context as context_service
+from ..runtime import mcp_execution
 from ..runtime import memory_settings as memory_service
 from ..runtime import registry
 from ..runtime import titles
@@ -243,12 +244,16 @@ async def set_context_settings(
                 raise HTTPException(status_code=422, detail=str(exc)) from None
             profile = await session.get(AgentProfile, conversation.agent_profile_id)
             active_run = registry.active_for(conversation.id)
+            # 与对话面板同一口径：只读已授权元数据，不可用时省略知识库提示并降级为近似。
+            knowledge_notice, _approximate = await mcp_execution.estimate_memory_notice(
+                session, profile
+            )
             used, _ = await context_service.conversation_usage(
                 session,
                 conversation,
                 # 与面板 ⑤ 同一份拼装（记忆 + 人格，不带凭据块）：校验「上限不能低于
                 # 当前已用量」时漏掉记忆块，用户就能把上限设到低于真实已用、压缩立刻触发。
-                compose_system_prompt(profile, None),
+                compose_system_prompt(profile, None, knowledge_notice=knowledge_notice),
                 active_run_id=active_run.id if active_run else None,
             )
             # 校验用**实际生效**的上限：自动模式跟随内核窗口时，上限可能不是用户填的那个。
@@ -260,7 +265,13 @@ async def set_context_settings(
                 )
             context_service.write_override(conversation, settings)
             await session.commit()
-            return _context_settings_view(settings)
+            view = _context_settings_view(settings)
+            if _approximate:
+                view["knowledge_base_estimate"] = "approximate"
+                view["knowledge_base_note"] = (
+                    "知识库提示当前不可用，已省略该提示并按近似值估算上下文上限"
+                )
+            return view
         try:
             settings = context_service.validate_settings(
                 payload.limit_tokens, payload.threshold_ratio, payload.limit_mode

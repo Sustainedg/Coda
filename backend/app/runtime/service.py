@@ -25,6 +25,7 @@ from ..devices import dispatch as device_dispatch
 from ..devices import service as device_service
 from ..devices.tables import Device
 from ..image_ingest import ingest_images
+from .. import knowledge_base
 from ..models import AgentProfile, Conversation, Gateway, Message
 from ..persona import compose_system_prompt
 from ..settings import get_settings
@@ -137,6 +138,9 @@ def resolve_runtime(
 #: 「显式忽略对话级模型」，与「主场没有对话级模型」（同为 None）区分开。
 SUMMON_IGNORE_MODEL = "__summon_ignore_model__"
 
+#: build_context 的「知识库提示未指定」哨兵：保持旧的默认拼装（仅 Basic Memory）。
+_KNOWLEDGE_AUTO = object()
+
 
 async def build_context(
     session: AsyncSession,
@@ -151,6 +155,7 @@ async def build_context(
     model_override: str | None = None,
     session_id: str | None = None,
     credentials: dict[str, str] | None = None,
+    knowledge_notice: str | None | object = _KNOWLEDGE_AUTO,
 ) -> AgentContext:
     """组装一次运行的 :class:`AgentContext`。
 
@@ -190,8 +195,14 @@ async def build_context(
         # 内核级网络设置：CLI 子进程由运行层注入代理变量，API 内核自己建客户端时读取。
         network_mode=network.mode,
         network_proxy=network.proxy_url,
-        # 统一拼装（核心记忆 + 用户偏好 + 人格 + 凭据说明）：六处消费点只有这一份实现。
-        system_prompt=compose_system_prompt(profile, credentials),
+        # 统一拼装（核心记忆 + 用户偏好 + 知识库 + 人格 + 凭据说明）：只有这一份实现。
+        system_prompt=(
+            compose_system_prompt(profile, credentials)
+            if knowledge_notice is _KNOWLEDGE_AUTO
+            else compose_system_prompt(
+                profile, credentials, knowledge_notice=knowledge_notice
+            )
+        ),
         credentials=credentials,
         workspace_dir=workspace,
         session_id=conversation.session_id if session_id is None else session_id,
@@ -665,6 +676,14 @@ async def _prepare_reserved(
         selections = await mcp_execution.resolve_bindings(session, scope, profile)
     except mcp_execution.McpError as exc:
         raise ConfigurationError(str(exc)) from None
+    # 知识库提示按本轮**已确认的无密选择**生成：估算、压缩与实际发送共用同一份文本。
+    try:
+        memory_turn = mcp_execution.memory_turn_from_selections(
+            profile, selections, scenario=scenario
+        )
+    except mcp_execution.McpError as exc:
+        raise ConfigurationError(str(exc)) from None
+    knowledge_notice = knowledge_base.turn_notice(profile, memory_turn)
 
     try:
         workspace = getattr(payload, "workspace_dir", None) or resolve_workspace(conversation)
@@ -697,7 +716,9 @@ async def _prepare_reserved(
         prompt_text = f"{content}\n\n{notice}" if notice else content
         credentials = await decrypt_for_profile(session, profile.id)
         # 估算口径与 ① 实际发送同一份拼装：记忆块同样计入「会不会触发压缩」的判断。
-        effective_system_prompt = compose_system_prompt(profile, credentials)
+        effective_system_prompt = compose_system_prompt(
+            profile, credentials, knowledge_notice=knowledge_notice
+        )
 
         # 落库的仍是用户原文 + 附件说明；任务卡协议只进本轮请求，不污染对话记录。
         if not regenerate:
@@ -718,12 +739,13 @@ async def _prepare_reserved(
             ctx = await build_context(
                 session, definition, profile, gateway, conversation, prompt_text, history, workspace,
                 model_override=SUMMON_IGNORE_MODEL, session_id=None, credentials=credentials,
+                knowledge_notice=knowledge_notice,
             )
             ctx.prompt = prior_context_prompt(history, ctx.prompt)
         else:
             ctx = await build_context(
                 session, definition, profile, gateway, conversation, prompt_text, history, workspace,
-                credentials=credentials,
+                credentials=credentials, knowledge_notice=knowledge_notice,
             )
         # 原生压缩口径：上限 / 阈值在估算与压缩都算完之后再下发，保证与平台压缩同一份。
         apply_context_policy(ctx, context_settings, conversation)

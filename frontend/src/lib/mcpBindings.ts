@@ -366,6 +366,50 @@ export function validateDraft(
   }
 }
 
+/**
+ * 从 MCP 页改绑 / 解除 Memora 时的确认文案（空串表示无需确认）。
+ *
+ * 与智能体设定页共用同一判断：跨提供方、换身份、关闭 Memora 都会停用旧知识库并
+ * 移除绑定，确认后才带 ``confirm_memory_switch=true``。
+ */
+export function memorySwitchConfirmation(
+  agent: AgentProfile,
+  baseline: McpBindingDraft[],
+  draft: McpBindingDraft[],
+  servers: McpServer[],
+): string | null {
+  const memoraIds = new Set<string>()
+  for (const server of servers) {
+    if (server.memory_provider === 'memora') memoraIds.add(server.id)
+  }
+  for (const brief of agent.mcp_servers ?? []) {
+    if (brief.memory_provider === 'memora') memoraIds.add(brief.id)
+  }
+  const baselineMemora = baseline.find((item) => memoraIds.has(item.mcpServerId))
+  const draftMemora = draft.find((item) => memoraIds.has(item.mcpServerId))
+  const oldEnabled = Boolean(agent.memory_enabled)
+  const oldProvider = agent.memory_provider === 'memora' ? 'memora' : 'basic_memory'
+  const switchingProvider =
+    Boolean(draftMemora) && oldEnabled && oldProvider !== 'memora'
+  const closingMemora = oldEnabled && oldProvider === 'memora' && !draftMemora
+  const identityChanged =
+    oldEnabled &&
+    oldProvider === 'memora' &&
+    Boolean(draftMemora) &&
+    (baselineMemora?.identityId ?? null) !== (draftMemora?.identityId ?? null)
+  if (!switchingProvider && !closingMemora && !identityChanged) return null
+  const parts: string[] = []
+  if (switchingProvider) {
+    parts.push('保存后会停用当前的 Basic Memory 知识库并切换到 Memora。')
+  }
+  if (closingMemora) {
+    parts.push('保存后会停用当前的 Memora 知识库并移除绑定。')
+  }
+  if (identityChanged) parts.push('保存后会更换当前使用的 Memora 身份。')
+  parts.push('不会迁移已有笔记，原知识库中的内容保持不动。确定继续吗？')
+  return parts.join('')
+}
+
 function describeError(error: unknown): string {
   if (error instanceof ApiError) return `${error.status} · ${error.message}`
   return error instanceof Error ? error.message : String(error)
@@ -485,6 +529,7 @@ export function useAgentMcpAssignment(
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [staleNotice, setStaleNotice] = useState<string | null>(null)
   const [baseline, setBaseline] = useState<McpBindingDraft[]>(() => fromAgent(agent))
   const [draft, setDraft] = useState<McpBindingDraft[]>(() => fromAgent(agent))
   const [baseRevision, setBaseRevision] = useState<number>(agent.mcp_revision ?? 0)
@@ -495,6 +540,11 @@ export function useAgentMcpAssignment(
   const inconsistentReloadRef = useRef('')
   const wasConsistentRef = useRef(assignmentConsistent(agent))
   const savingRef = useRef(false)
+  const agentIdRef = useRef(agent.id)
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const baselineRef = useRef(baseline)
+  baselineRef.current = baseline
 
   const reloadCatalog = useCallback(async () => {
     setLoading(true)
@@ -519,6 +569,7 @@ export function useAgentMcpAssignment(
     const key = `${agent.id}:${agent.mcp_revision ?? 0}`
     if (key === appliedKeyRef.current) return
     const ok = assignmentConsistent(agent)
+    const sameAgent = agentIdRef.current === agent.id
     setConsistent(ok)
     if (!ok) {
       // 不记下这次键：重新读取拿回一致的读模型后还要能继续同步。
@@ -531,6 +582,19 @@ export function useAgentMcpAssignment(
       }
       return
     }
+    if (sameAgent && !bindingsEqual(draftRef.current, baselineRef.current)) {
+      // 同一智能体在别处保存（例如知识库切换改了绑定与版本）：保留本地草稿与旧版本号，
+      // 明确提示版本过期；保存时由服务端 409 拒绝，确认后再刷新最新分配。
+      appliedKeyRef.current = key
+      wasConsistentRef.current = true
+      inconsistentReloadRef.current = ''
+      agentIdRef.current = agent.id
+      setConsistent(true)
+      setStaleNotice(
+        'MCP 分配已在别处更新（版本已过期），当前草稿已保留；保存会被拒绝并刷新最新分配，请先核对或重新读取。',
+      )
+      return
+    }
     appliedKeyRef.current = key
     inconsistentReloadRef.current = ''
     if (!wasConsistentRef.current) setError(null)
@@ -539,6 +603,8 @@ export function useAgentMcpAssignment(
     setBaseline(next)
     setDraft(next)
     setBaseRevision(agent.mcp_revision ?? 0)
+    agentIdRef.current = agent.id
+    setStaleNotice(null)
   }, [agent.id, agent.mcp_revision, agent.mcp_servers, agent.mcp_ids, agent, onSaved])
 
   const selected = types.find((type) => type.id === agent.type_id) ?? null
@@ -597,6 +663,7 @@ export function useAgentMcpAssignment(
       const fresh = await api.getAgent(agent.id)
       const ok = assignmentConsistent(fresh)
       appliedKeyRef.current = `${fresh.id}:${fresh.mcp_revision ?? 0}`
+      agentIdRef.current = fresh.id
       setConsistent(ok)
       if (ok) {
         const next = fromAgent(fresh)
@@ -604,6 +671,7 @@ export function useAgentMcpAssignment(
         setBaseline(next)
         setDraft(next)
         setBaseRevision(fresh.mcp_revision ?? 0)
+        setStaleNotice(null)
       } else {
         wasConsistentRef.current = false
         setError('MCP 分配数据仍不一致，已禁止覆盖，请刷新页面后重试')
@@ -631,10 +699,17 @@ export function useAgentMcpAssignment(
     setError(null)
     setNotice(null)
     try {
+      let confirmMemory = false
+      const confirmation = memorySwitchConfirmation(agent, baseline, draft, servers)
+      if (confirmation) {
+        if (!window.confirm(confirmation)) return
+        confirmMemory = true
+      }
       const result = await api.setAgentMcpBindings(
         agent.id,
         toAgentBindingsPayload(draft),
         baseRevision,
+        confirmMemory,
       )
       if (!assignmentConsistent(result)) {
         // 保存响应的读模型自身不一致：不能拿它当「保存成功」的事实，
@@ -652,6 +727,7 @@ export function useAgentMcpAssignment(
         return
       }
       appliedKeyRef.current = `${result.id}:${result.mcp_revision ?? 0}`
+      agentIdRef.current = result.id
       wasConsistentRef.current = true
       setConsistent(true)
       const next = fromAgent(result)
@@ -659,6 +735,7 @@ export function useAgentMcpAssignment(
       setDraft(next)
       setBaseRevision(result.mcp_revision ?? 0)
       setNotice('已保存 MCP 分配')
+      setStaleNotice(null)
       await identityLists.reloadMany(identityServerIds)
       await onSaved()
     } catch (e) {
@@ -673,12 +750,14 @@ export function useAgentMcpAssignment(
           // 冲突说明本端草稿基于的版本已过期：放弃本地草稿，恢复为最新完整分配，
           // 让用户在最新状态上重新操作 —— 继续保留旧草稿会把其他端刚提交的修改覆盖掉。
           appliedKeyRef.current = `${fresh.id}:${fresh.mcp_revision ?? 0}`
+          agentIdRef.current = fresh.id
           wasConsistentRef.current = true
           setConsistent(true)
           const latest = fromAgent(fresh)
           setBaseline(latest)
           setDraft(latest)
           setBaseRevision(fresh.mcp_revision ?? 0)
+          setStaleNotice(null)
           await identityLists.reloadMany(identityServerIds)
           void onSaved().catch(() => undefined)
           setError(`${describeError(e)} · 已刷新最新版本，请确认当前分配后重新保存（未自动重试）`)
@@ -702,14 +781,16 @@ export function useAgentMcpAssignment(
       setSaving(false)
     }
   }, [
-    agent.id,
+    agent,
     baseRevision,
+    baseline,
     consistent,
     dirty,
     draft,
     identityLists,
     identityServerIds,
     onSaved,
+    servers,
     validation,
   ])
 
@@ -721,6 +802,7 @@ export function useAgentMcpAssignment(
     loading,
     error,
     notice,
+    staleNotice,
     baseline,
     draft,
     setDraft,

@@ -699,7 +699,7 @@ async def release_mcp_identity_binding(
             for item in current
             if not (item.mcp_server_id == mcp_id and item.identity_id == identity_id)
         ]
-        await mcp_service.replace_bindings(
+        await mcp_service.set_agent_mcp_bindings(
             session,
             profile,
             remaining,

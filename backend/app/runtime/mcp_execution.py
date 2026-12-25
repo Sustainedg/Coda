@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -28,11 +29,14 @@ from typing import Any, Awaitable, Callable, Sequence
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from .. import knowledge_base
 from ..agents.base import AgentDefinition
 from ..agents.mcp import McpServerSpec
 from ..builtin_mcp import builtin_by_key
 from ..models import AgentMcpServer, AgentProfile, McpIdentity, McpIdentityCredential, McpServer
 from .mcp_common import McpError, normalize_endpoint, owner_key
+
+logger = logging.getLogger("coda")
 
 #: 服务支持的认证模式。出现别的值就是「未知身份模式」，必须报错。
 AUTH_SHARED = "shared"
@@ -299,6 +303,7 @@ async def resolve_bindings(
                 required=False,
                 profile_revision=int(profile.mcp_revision or 0),
                 endpoint_revision=int(server.endpoint_revision or 1),
+                memory_provider=_memory_provider(server),
             )
         )
     return selections
@@ -351,7 +356,191 @@ async def _identity_selection(
         profile_revision=int(profile.mcp_revision or 0),
         identity_version=int(identity.version or 1),
         endpoint_revision=int(server.endpoint_revision or 1),
+        memory_provider=_memory_provider(server),
     )
+
+
+def _memory_provider(server: McpServer) -> str | None:
+    """服务声明的知识库提供方（仅平台内置声明，手建同名服务永远为空）。"""
+    preset = builtin_by_key(server.builtin_key)
+    if preset is None:
+        return None
+    return preset.memory_provider or None
+
+
+def memory_turn_from_selections(
+    profile: AgentProfile | None,
+    selections: Sequence[McpSelection],
+    *,
+    scenario: McpScenario = McpScenario.CHAT,
+    strict: bool = True,
+) -> knowledge_base.MemoryTurn | None:
+    """按本轮**已选好**的 MCP 选择算出知识库提示选择（纯函数，不读数据库）。
+
+    * 辅助运行 / 未启用：不追加；
+    * Basic Memory：沿用旧提供方；
+    * Memora：必须恰好选中一个声明为 Memora 的服务，否则视为配置错误
+      （``strict=False`` 时返回 ``None``，供估算点降级省略提示）。
+    """
+    if scenario is McpScenario.AUXILIARY or profile is None:
+        return None
+    if knowledge_base.uses_basic_memory(profile):
+        return knowledge_base.MemoryTurn(provider="basic_memory")
+    if not knowledge_base.uses_memora(profile):
+        return None
+    found = [item for item in (selections or ()) if item.memory_provider == "memora"]
+    if not found:
+        if strict:
+            raise McpError(
+                "智能体启用了 Memora 知识库，但本轮没有可用的身份绑定；"
+                "请先在智能体设定的「记忆」页选择身份",
+                status_code=409,
+            )
+        return None
+    if len(found) > 1:
+        if strict:
+            raise McpError("同一轮只能绑定一个 Memora 知识库服务", status_code=409)
+        return None
+    return knowledge_base.MemoryTurn(provider="memora", server_name=found[0].name)
+
+
+async def memory_turn_for_metadata(
+    session: AsyncSession,
+    profile: AgentProfile | None,
+    *,
+    override_ids: Sequence[str] | None = None,
+    scenario: McpScenario = McpScenario.COLLAB_STEP,
+    strict: bool = True,
+) -> knowledge_base.MemoryTurn | None:
+    """只用**已授权元数据**解析本轮知识库选择（不取密、不发 HTTP、不建目录）。
+
+    协作节点覆盖与估算点都用这一份口径：
+
+    * ``override_ids is None``：跟随智能体自己的完整分配；
+    * 给了列表：以它为准（列表里没有 Memora 即本轮排除，不报错）；
+    * 启用了 Memora 却缺少可用绑定 / 身份 / 凭据元数据时，``strict=True`` 明确
+      报配置错误；``strict=False`` 返回 ``None`` 让估算点省略提示并注明近似。
+    """
+    if scenario is McpScenario.AUXILIARY or profile is None:
+        return None
+    if knowledge_base.uses_basic_memory(profile):
+        return knowledge_base.MemoryTurn(provider="basic_memory")
+    if not knowledge_base.uses_memora(profile):
+        return None
+
+    def _reject(message: str, status_code: int = 409) -> None:
+        """严格模式抛配置错误；估算降级模式返回 None（调用方直接 return）。"""
+        if strict:
+            raise McpError(message, status_code=status_code)
+        return None
+
+    if profile.deleted_at is not None:
+        return _reject("这个智能体已被删除，它绑定的 Memora 身份不能继续使用")
+    if session is None:
+        return _reject("无法读取 Memora 知识库绑定")
+
+    links = list(
+        (
+            await session.execute(
+                select(AgentMcpServer)
+                .where(AgentMcpServer.agent_profile_id == profile.id)
+                .order_by(AgentMcpServer.position)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    links_by_server = {link.mcp_server_id: link for link in links}
+    if override_ids is None:
+        candidate_ids = list(links_by_server)
+    else:
+        candidate_ids = list(dict.fromkeys(str(item) for item in override_ids))
+    if not candidate_ids:
+        if override_ids is not None:
+            # 节点明确排除了全部普通 MCP（例如 mcp_ids=[]）：本轮不追加 Memora。
+            return None
+        return _reject("智能体启用了 Memora 知识库，但没有绑定可用的身份")
+
+    rows = {
+        row.id: row
+        for row in (
+            await session.execute(select(McpServer).where(McpServer.id.in_(candidate_ids)))
+        )
+        .scalars()
+        .all()
+    }
+    memora_rows = [
+        row
+        for row in rows.values()
+        if row.deleted_at is None and _memory_provider(row) == "memora"
+    ]
+    if not memora_rows:
+        if override_ids is not None:
+            # 节点明确排除了 Memora：本轮不追加任何 Memora 提示，不报错。
+            return None
+        return _reject("智能体启用了 Memora 知识库，但没有绑定可用的身份")
+    if len(memora_rows) > 1:
+        return _reject("同一轮只能绑定一个 Memora 知识库服务")
+    server = memora_rows[0]
+    if owner_key(server.owner_id) != owner_key(profile.owner_id):
+        # 先校验归属再谈绑定：不向调用方泄露他人服务名称或是否存在身份。
+        return _reject("资源不存在或无权访问", status_code=404)
+    link = links_by_server.get(server.id)
+    if link is None or not link.identity_id:
+        return _reject(
+            f"「{server.name}」还没有绑定身份，请先在智能体设定的「记忆」页选择身份"
+        )
+    if not server.enabled or not server.available:
+        return _reject(f"「{server.name}」已停用或不可用，请先在「MCP」页检查服务配置")
+    identity = await session.get(McpIdentity, link.identity_id)
+    if (
+        identity is None
+        or identity.deleted_at is not None
+        or not identity.enabled
+        or identity.mcp_server_id != server.id
+        or owner_key(identity.owner_id) != owner_key(profile.owner_id)
+    ):
+        return _reject(f"「{server.name}」绑定的身份不可用，请重新选择身份或关闭知识库")
+    credential = (
+        await session.execute(
+            select(McpIdentityCredential).where(
+                McpIdentityCredential.identity_id == identity.id,
+                McpIdentityCredential.status == "active",
+            )
+        )
+    ).scalars().first()
+    if credential is None:
+        return _reject(f"身份「{identity.name}」没有可用的凭据（待换钥）")
+    if credential.expires_at is not None and credential.expires_at <= datetime.now(timezone.utc):
+        return _reject(f"身份「{identity.name}」的凭据已过期（待换钥）")
+    if int(credential.verified_revision) != int(server.endpoint_revision or 1):
+        return _reject(f"「{server.name}」的地址已变更，请重新验证身份后再使用")
+    return knowledge_base.MemoryTurn(provider="memora", server_name=server.name)
+
+
+async def estimate_memory_notice(
+    session: AsyncSession, profile: AgentProfile | None
+) -> tuple[str | None, bool]:
+    """估算点用的知识库提示：返回 ``(提示文本或 None, 是否近似)``。
+
+    只读已授权元数据，不取密、不发 HTTP、不建目录；不可用时省略提示并标记近似，
+    绝不让单个未就绪服务拖垮整个上下文概览。
+    """
+    if profile is None:
+        return None, False
+    try:
+        if knowledge_base.uses_basic_memory(profile):
+            return knowledge_base.notice(profile), False
+        if not knowledge_base.uses_memora(profile):
+            return None, False
+        turn = await memory_turn_for_metadata(
+            session, profile, scenario=McpScenario.CHAT, strict=False
+        )
+        text = knowledge_base.turn_notice(profile, turn)
+        return text, text is None
+    except Exception as exc:  # noqa: BLE001 - 估算辅助降级不能拖垮概览
+        logger.warning("知识库提示估算降级：%s", type(exc).__name__)
+        return None, True
 
 
 # --- 连接准备 -----------------------------------------------------------------

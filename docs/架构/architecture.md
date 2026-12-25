@@ -693,9 +693,11 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
 - 前端 `MessageView` 按工具名前缀隐藏内部工具轨迹（否则同一轮会同时出现工具卡与
   任务卡）；只影响展示，不改事件与落库。
 
-**知识库 MCP（平台内部能力）**：智能体的 `memory_enabled` / `memory_mode` 是平台级字段
-（不是内核 ConfigField，换内核记忆归属不变）。启用后 `prepare_mcp_home` 会滤掉手工分配的旧
-Basic Memory 条目，并追加一条内部 server（slug `basic-memory`）：
+**知识库 MCP（平台内部能力）**：智能体的 `memory_enabled` / `memory_provider` / `memory_mode`
+是平台级字段（不是内核 ConfigField，换内核记忆归属不变）。`memory_provider` 只取
+`basic_memory`（默认，旧库）或 `memora`；`memory_mode` 只属于 Basic Memory，切走时保留旧值。
+Basic Memory 启用后 `prepare_mcp_home` 会滤掉手工分配的旧 Basic Memory 条目，并追加一条
+内部 server（slug `basic-memory`）：
 
 - `shared`：共享库，可见 `main` + `agent-shared`（复数约束补丁缺失时回落单项目
   `agent-shared`），优先用平台内常驻 streamable-http 进程，避免每轮重启 `bm mcp` 的冷启动；
@@ -703,6 +705,15 @@ Basic Memory 条目，并追加一条内部 server（slug `basic-memory`）：
 - 项目注册以 `config.json` 为权威，`runtime/memory_settings.ensure_project` 会抢救
   「数据库有、config 没有」的半截项目；
 - 提示词由 `app/knowledge_base.notice` 注入，明确项目名、工具名与调用约定。
+
+Memora 则来自普通 MCP 分配（内置项 `memory_provider=memora`，身份从 `agent_mcp_servers`
+读取，不在 profile 另存身份或 Token）：两条写入口（`PATCH /api/agents/{id}` 与
+`PUT .../mcp-servers`）共用同一事务，计算最终完整绑定与提供方后由 `replace_bindings`
+一次写入；同一保存操作 `mcp_revision` 最多加一。启用 / 更换身份 / 跨提供方切换需要
+`expected_revision` 与显式确认；关闭或从新 PUT 移除 Memora 时保留 `memory_provider=memora`、
+身份与远端数据，但不自动开启旧库。本轮提示词按实际挂载生成（先 `list_projects`，再用
+`project_id` 调 `search_notes` / `read_note` / `create_note`，更新用 `expected_sha256`），
+辅助任务与节点排除不追加；估算点只读已授权元数据，不可用时省略提示并注明近似。
 
 详见 [`功能文档/记忆系统.md`](../功能文档/记忆系统.md) §3.4–§3.7。
 

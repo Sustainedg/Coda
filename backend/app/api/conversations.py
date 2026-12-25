@@ -19,6 +19,7 @@ from ..devices.service import DeviceError
 from ..models import AgentProfile, Conversation, Gateway, Message, TraceEvent, User
 from ..persona import compose_system_prompt
 from ..runtime import context as context_service
+from ..runtime import mcp_execution
 from ..runtime import registry
 from ..runtime import skills as skill_service
 from ..runtime import task_cards as task_card_service
@@ -343,6 +344,10 @@ async def get_conversation_context(
     conversation = await _owned_conversation(conversation_id, session, user)
     profile = conversation_profile(conversation, await _related(session, conversation))
     settings = await context_service.resolve_settings(session, conversation)
+    # 估算只用已授权元数据（不取密 / 不发 HTTP / 不建目录）；不可用时省略知识库提示并注明近似。
+    knowledge_notice, approximate = await mcp_execution.estimate_memory_notice(
+        session, profile
+    )
     # 运行中优先读一手账本：网关 / 原生在请求终态就写了 context_tokens，
     # 消息还没落库时面板也能看到最新数字（见 runtime.context.conversation_usage）。
     active_run = registry.active_for(conversation.id)
@@ -350,10 +355,15 @@ async def get_conversation_context(
         session,
         conversation,
         # 估算点不带凭据块（现状口径），但记忆与人格必须算进去——面板数字与实际发送共用一份拼装。
-        compose_system_prompt(profile, None),
+        compose_system_prompt(profile, None, knowledge_notice=knowledge_notice),
         active_run_id=active_run.id if active_run else None,
     )
-    return context_service.usage_view(used, settings, conversation, measured=measured)
+    view = context_service.usage_view(used, settings, conversation, measured=measured)
+    if approximate:
+        view["estimation"] = (
+            f"{view['estimation']}；知识库提示当前不可用，已省略（本次估算为近似值）"
+        )
+    return view
 
 
 @router.get("/{conversation_id}/trace")

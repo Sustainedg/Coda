@@ -20,6 +20,7 @@ from sqlmodel import select
 from .. import avatars, knowledge_base
 from ..agents import AgentContext, AgentDefinition, get_agent as get_definition
 from ..agents.base import Availability
+from ..builtin_mcp import builtin_by_key
 from ..credentials import CredentialError
 from ..credentials import reads as credential_reads
 from ..db import SessionLocal, get_session
@@ -106,6 +107,8 @@ def _validate_memory_capability(definition: AgentDefinition) -> None:
 
 async def _ensure_memory_project(profile: AgentProfile) -> None:
     """启用 / 切换模式时把项目准备好，失败直接回 422（别让用户以为已经生效）。"""
+    if not knowledge_base.uses_basic_memory(profile):
+        return
     try:
         await agent_memory.ensure_project(profile)
     except memory_service.MemoryNotInstalledError as exc:
@@ -226,6 +229,7 @@ async def _mcp_briefs(
         if row is None:
             continue
         identity = identities.get(link.identity_id) if link.identity_id else None
+        preset = builtin_by_key(row.builtin_key)
         briefs.append(
             AgentMcpBrief(
                 id=row.id,
@@ -246,6 +250,7 @@ async def _mcp_briefs(
                     if identity is not None and not hide_identity
                     else None
                 ),
+                memory_provider=preset.memory_provider if preset is not None else None,
             )
         )
     return briefs
@@ -295,6 +300,7 @@ async def _to_read(
         core_memory=profile.core_memory or "",
         memory_enabled=bool(profile.memory_enabled),
         memory_mode=knowledge_base.memory_mode(profile),
+        memory_provider=knowledge_base.memory_provider(profile),
         type_id=profile.type_id,
         gateway_id=profile.gateway_id,
         account_id=profile.account_id,
@@ -469,6 +475,14 @@ async def create_agent(
     # 不传 = 不用内置头像包（界面按 id 稳定兜底一张），只有真的带了编号才校验形状。
     if payload.avatar_preset is not None and not avatars.is_valid_preset(payload.avatar_preset):
         raise HTTPException(status_code=422, detail="头像包编号不合法")
+    if payload.memory_provider == "memora":
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Memora 知识库需要在创建智能体后再配置：请先完成创建，"
+                "到「记忆」页选择 Memora 身份并启用"
+            ),
+        )
     if payload.memory_enabled:
         _validate_memory_capability(definition)
     profile = AgentProfile(
@@ -483,6 +497,7 @@ async def create_agent(
         core_memory=payload.core_memory or "",
         memory_enabled=payload.memory_enabled,
         memory_mode=payload.memory_mode,
+        memory_provider=payload.memory_provider,
         gateway_id=gateway_id,
         account_id=account_id,
         model=payload.model,
@@ -539,9 +554,69 @@ async def update_agent(
     profile = await _active_profile(profile_id, session)
     require_owned(profile, user)
     data = payload.model_dump(exclude_unset=True)
-    type_changed = bool(data.get("type_id")) and data["type_id"] != profile.type_id
+    # 知识库字段在批量赋值之前取走并记下旧状态：否则先改对象再比较，切换检查会失效。
     was_memory_enabled = bool(profile.memory_enabled)
+    was_memory_provider = knowledge_base.memory_provider(profile)
     was_memory_mode = knowledge_base.memory_mode(profile)
+    req_memory_enabled = data.pop("memory_enabled", None)
+    req_memory_mode = data.pop("memory_mode", None)
+    req_memory_provider = data.pop("memory_provider", None)
+    memory_binding_raw = data.pop("memory_binding", None)
+    has_expected_revision = "expected_revision" in data
+    req_expected_revision = data.pop("expected_revision", None)
+    has_confirm_switch = "confirm_memory_switch" in data
+    req_confirm_switch = bool(data.pop("confirm_memory_switch", False) or False)
+    has_memory_binding = memory_binding_raw is not None
+    new_memory_protocol = any(
+        (
+            req_memory_provider is not None,
+            has_memory_binding,
+            has_expected_revision,
+            has_confirm_switch,
+        )
+    )
+    memory_binding = (
+        mcp_service.Binding(
+            str(memory_binding_raw.get("mcp_server_id") or ""),
+            memory_binding_raw.get("identity_id"),
+        )
+        if has_memory_binding
+        else None
+    )
+    type_changed = bool(data.get("type_id")) and data["type_id"] != profile.type_id
+    # 管理员在新身份操作中没有跨用户豁免：跨用户编辑只能改不涉及独立授权 / Memora
+    # 知识库状态的普通字段（改名、核心记忆、Basic Memory 模式等）。
+    if profile.owner_id != owner_id_for(user):
+        target_provider = req_memory_provider or was_memory_provider
+        target_enabled = (
+            was_memory_enabled if req_memory_enabled is None else bool(req_memory_enabled)
+        )
+        memory_state_changed = (
+            target_provider != was_memory_provider
+            or target_enabled != was_memory_enabled
+            or (
+                target_provider == "basic_memory"
+                and req_memory_mode is not None
+                and req_memory_mode != was_memory_mode
+            )
+        )
+        requested_ids = (
+            [memory_binding.mcp_server_id] if memory_binding is not None else []
+        )
+        involves_identity = await mcp_service.involves_identity(
+            session, profile.id, requested_ids
+        )
+        touches_identity = has_memory_binding or (
+            involves_identity and (memory_state_changed or type_changed)
+        )
+        touches_memora = (
+            (was_memory_provider == "memora" or target_provider == "memora")
+            and memory_state_changed
+        )
+        if touches_identity or touches_memora or (
+            type_changed and was_memory_provider == "memora"
+        ):
+            raise HTTPException(status_code=404, detail="资源不存在或无权访问")
     try:
         definition = get_definition(data.get("type_id") or profile.type_id)
     except KeyError as exc:
@@ -613,24 +688,51 @@ async def update_agent(
             "avatar_preset",
         }:
             setattr(profile, field, value)
-    if profile.memory_enabled and not definition.capabilities.mcp:
-        # 换到不支持 MCP 的内核：静默关掉知识库，别让一次换内核被 422 卡住。
-        profile.memory_enabled = False
-        profile.memory_mode = "shared"
-    if profile.memory_enabled and (
-        not was_memory_enabled or knowledge_base.memory_mode(profile) != was_memory_mode
-    ):
-        _validate_memory_capability(definition)
-        await _ensure_memory_project(profile)
+    # 换到不支持 MCP 的内核时，旧提供方（Basic Memory）沿用原行为静默关闭；
+    # Memora 的绑定会在下面 _drop_incompatible_mcp_servers 里要求显式解绑。
+    effective_enabled = req_memory_enabled
+    effective_mode = req_memory_mode
+    effective_provider = req_memory_provider
+    if not definition.capabilities.mcp:
+        wanted_provider = effective_provider or was_memory_provider
+        wanted_enabled = (
+            was_memory_enabled if effective_enabled is None else bool(effective_enabled)
+        )
+        if wanted_provider == "basic_memory" and wanted_enabled:
+            effective_enabled = False
+            effective_mode = "shared"
+    dropped_mcp = False
     if data.get("type_id"):
         # 换内核后，原来分配的技能 / 内核专属 MCP 可能不属于新型号，直接丢弃并在响应里体现。
         try:
             await _drop_incompatible_skills(profile, session)
-            await _drop_incompatible_mcp_servers(profile, session)
+            dropped_mcp = await _drop_incompatible_mcp_servers(profile, session)
         except mcp_service.McpError as exc:
             # 换到不兼容的内核（例如带着独立身份换内核）：要求先显式解绑。
             await session.rollback()
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+    owner_filter = None if user.role == "admin" else (profile.owner_id or user.id)
+    builtin_owner_id = profile.owner_id or owner_id_for(user)
+    try:
+        await mcp_service.save_agent_memory(
+            session,
+            profile,
+            enabled=effective_enabled,
+            provider=effective_provider,
+            mode=effective_mode,
+            binding=memory_binding,
+            binding_provided=has_memory_binding,
+            new_protocol=new_memory_protocol,
+            expected_revision=req_expected_revision,
+            expected_revision_provided=has_expected_revision,
+            confirm=req_confirm_switch,
+            owner_id=owner_filter,
+            builtin_owner_id=builtin_owner_id,
+            force_revision=dropped_mcp,
+        )
+    except mcp_service.McpError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
     profile.updated_at = datetime.now(timezone.utc)
     session.add(profile)
     if "credentials" in payload.model_fields_set:
@@ -644,6 +746,16 @@ async def update_agent(
     await session.commit()
     await session.refresh(profile)
     _warn_memory_length(profile)
+    if (
+        knowledge_base.uses_basic_memory(profile)
+        and knowledge_base.memory_mode(profile) == "shared"
+        and (
+            not was_memory_enabled
+            or was_memory_provider != "basic_memory"
+            or was_memory_mode != "shared"
+        )
+    ):
+        _spawn_background(agent_memory.warm_shared())
     statuses = await availability_service.for_types([profile.type_id])
     return (await _to_read(profile, session, statuses.get(profile.type_id), viewer=user)).model_dump()
 
@@ -753,7 +865,7 @@ async def _drop_incompatible_skills(profile: AgentProfile, session: AsyncSession
     await session.flush()
 
 
-async def _drop_incompatible_mcp_servers(profile: AgentProfile, session: AsyncSession) -> None:
+async def _drop_incompatible_mcp_servers(profile: AgentProfile, session: AsyncSession) -> bool:
     """平台通用的 MCP 服务器与内核无关，保留；从某个内核配置扫来的要跟着内核一起换掉。
 
     **独立身份**不静默删除：它带着本人的授权，换内核时要求用户先显式解绑
@@ -786,11 +898,7 @@ async def _drop_incompatible_mcp_servers(profile: AgentProfile, session: AsyncSe
             await session.delete(link)
             changed = True
     await session.flush()
-    if changed:
-        profile.mcp_revision = int(profile.mcp_revision or 0) + 1
-        profile.updated_at = datetime.now(timezone.utc)
-        session.add(profile)
-        await session.flush()
+    return changed
 
 
 @router.put("/{profile_id}/mcp-servers")
@@ -834,6 +942,7 @@ async def set_agent_mcp_servers(
                 owner_id=owner_id,
                 builtin_owner_id=builtin_owner_id,
                 expected_revision=payload.expected_revision,
+                confirm_memory_switch=payload.confirm_memory_switch,
             )
         else:
             await mcp_service.set_agent_mcp_servers(
@@ -894,6 +1003,7 @@ async def duplicate_agent(
             gateway_id = None
     # 刻意不复制 account_id：账号槽位是机器级资产，普通成员复制管理员的智能体时不能
     # 顺带继承「替全机选登录态」的能力（否则管理员设的绑定就被复制绕过了）。
+    source_provider = knowledge_base.memory_provider(profile)
     clone = AgentProfile(
         name=f"{profile.name} 副本",
         type_id=profile.type_id,
@@ -905,9 +1015,13 @@ async def duplicate_agent(
         # 记忆跟人走：副本是「同一个智能体的拷贝」，人格与记忆都该完整带过去。
         user_preferences=profile.user_preferences or "",
         core_memory=profile.core_memory or "",
-        # 知识库设置跟着智能体走：共享模式继续共享；独立模式由克隆体的新 id 自动开新项目。
-        memory_enabled=bool(profile.memory_enabled),
+        # 知识库设置跟着智能体走：Basic Memory 照旧复制；来源是 Memora 时默认关闭，
+        # 不带任何身份绑定（身份级授权属于本人，副本不能顺带继承）。
+        memory_enabled=(
+            False if source_provider == "memora" else bool(profile.memory_enabled)
+        ),
         memory_mode=knowledge_base.memory_mode(profile),
+        memory_provider=source_provider,
         gateway_id=gateway_id,
         model=profile.model,
         options=dict(profile.options or {}),
@@ -918,7 +1032,7 @@ async def duplicate_agent(
     session.add(clone)
     await session.commit()
     await session.refresh(clone)
-    if knowledge_base.memory_enabled(clone):
+    if knowledge_base.uses_basic_memory(clone):
         try:
             await _ensure_memory_project(clone)
         except HTTPException as exc:

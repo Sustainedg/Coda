@@ -625,7 +625,8 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
   在新地址重新录入。运行侧只认实际执行者已绑定的
   身份：每轮只解析一枚 `active` 凭据（不轮询、不因失败借用其它凭据），没有可用凭据时在取密前
   以配置错误阻断；能否使用该组合只看适配器的 `mcp_compatibility(transport, auth_mode)`
-  （默认 `unknown`，`openai-harness` 对 HTTP + Bearer + tools 声明 `supported`）。身份与凭据
+  （默认 `unknown`，进程内内核 `openai-harness` 及其派生的自建 OpenAI 兼容内核只对
+  HTTP + Bearer + tools 声明 `supported`）。身份与凭据
   值只经 `app/security.py` 加密，接口只回掩码。
   `builtin_key` 为空的则是用户在「MCP」页新建的，可编辑 / 停用 / 删除。
   `type_id` 非空（`source_kind=user`）是从某个内核自己的配置里只读扫出来的，**只能分配给同内核**
@@ -649,7 +650,8 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
   技能与 MCP **共用同一个「家」**（`AgentContext.home_dir`）：同一个隔离目录里既有分配到的技能，
   也有分配到的 MCP 声明，每次运行重建，取消分配即立刻消失。（只把配置写进工作目录的内核
   没有这个家，框架不会凭空给它建一个空目录。）
-- **进程内内核（`openai-harness`）**：每次运行在 `definition.stream()` 里建一个 `McpPool`，
+- **进程内内核（`openai-harness` 及其派生的自建 OpenAI 兼容内核）**：每次运行在
+  `definition.stream()` 里建一个 `McpPool`，
   在第一次模型请求前并行连接所有服务器并汇总工具（`mcp__<slug>__<tool>`），运行结束 / 取消时
   在 `finally` 里关闭连接、终止 stdio 子进程。单个服务器连接 / 握手失败只产出一条 `log` 告警，
   不阻断对话；工具调用超时返回 `is_error` 结果，模型可以继续。入口 / 调用超时、每服务器工具数、

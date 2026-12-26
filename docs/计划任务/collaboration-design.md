@@ -1500,5 +1500,5 @@ ticket.updated 6 / run.status 1`，且 6 步时间线与 2 张工单的字段与
 | --- | --- |
 | `backend/app/collab/execution.py` | `_build_context` 透传 `override_ids` 并走同一套身份准备 / 清理；身份错误转 `StepError` |
 | `backend/app/collab/api.py` · `schemas.py` | 图引用与节点覆盖校验（拒绝外部身份、未绑定身份、重复 key 绕过） |
-| `backend/app/im/bridge.py` · `devices/dispatch.py` · `runtime/service.py` | 各入口实际执行者的身份解析与既有隔离复用 |
+| `backend/app/im/bridge.py` · `api/devices.py` · `runtime/service.py` | 各入口实际执行者的身份解析与既有隔离复用 |
 | `backend/tests/test_mcp_execution_paths.py` | 协作两节点并发 / 身份切换 / 解绑后拒绝 / 清理、IM 复用与越权、设备点名与续聊、召唤清 session |

@@ -49,9 +49,11 @@
 - **列表只回摘要**（id / 名字 / 状态），详情按需再查 —— 防一次调用把几十 KB 灌进上下文；
 - `skill_get` 的 SKILL.md 正文超 2000 字截断；
 - 401 时错误信息会提示：内置服务器由平台自动补发令牌（令牌失效时当场换新，不必重启平台）。
-- **MCP 工具只管共享服务**：`mcp_list` / `mcp_create` / `mcp_update` / `mcp_delete` 面向普通共享
-  服务器；平台内置的「Memora」是独立身份型服务（`auth_mode=identity`，换址需界面确认、凭据按
-  身份录入与核验），请到「MCP」页维护，工具不会代为换址或管理身份/令牌。
+- **MCP 工具主要面向普通共享服务**：`mcp_list` / `mcp_create` / `mcp_update` / `mcp_delete`
+  不提供独立身份型服务（`auth_mode=identity`，如平台内置的「Memora」）的换址确认与身份 / 令牌
+  管理 —— `mcp_update` 不带 `confirm_endpoint_change` / `expected_endpoint_revision`，无法对
+  已填地址的 Memora 换址（首次填写地址、或修改 `enabled` / `name` / `description` 不受影响）。
+  Memora 的地址、身份与凭据请到「MCP」页维护。
 
 ## 4. 安全注意
 

@@ -251,9 +251,13 @@ Codex `-c` 覆盖），为空 = 不干预。
   `runtime/mcp.py` 只做门面、不得被它们回导；适配器只消费叶子契约 `agents/mcp.py`。
   每轮只解析实际执行者绑定的一个身份的一枚 `active` 凭据（不轮询、失败不借用），
   没有可用凭据 / 地址已变更 / 身份停用等在**取密前**以配置错误阻断；换址必须带
-  `expected_endpoint_revision` 与确认，端点版本递增后旧凭据 `endpoint_changed` 失效。
+  `expected_endpoint_revision` 与确认，端点版本递增后旧凭据的 `verified_revision` 落后于
+  `endpoint_revision`（**身份状态**变为 `endpoint_changed` 失效）；凭据行本身只有
+  `active` / `standby` / `retired` 三种状态。
 - **唯一能力判据**：`AgentDefinition.mcp_compatibility(transport, auth_mode)`，默认 `unknown`，
-  只有实测组合才声明 `supported`（`openai-harness` 目前只验证 HTTP + Bearer + tools）。
+  只有实测组合才声明 `supported`（进程内内核 `openai-harness` 及其派生的自建 OpenAI 兼容
+  内核目前只验证 HTTP + Bearer + tools；`openai-harness` 本身 `selectable=False`，用户新建
+  智能体时选到的是自建 OpenAI 兼容内核）。
   分配、换内核、运行、接口读模型都问它，禁止各处维护内核清单。
 - **与知识库一致**：Memora 内置项的 `memory_provider=memora`，智能体 `memory_enabled/provider`
   与 MCP 绑定是同一份分配事实；`PATCH /api/agents/{id}` 与 `PUT /api/agents/{id}/mcp-servers`

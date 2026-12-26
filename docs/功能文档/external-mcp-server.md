@@ -1,5 +1,7 @@
 # 对外 MCP Server
 
+> **实施状态**：M1–M3 已完成（协议、鉴权、工具与资源、观测投影、协作编排、stdio 代理、管理接口、前端面板与测试）；M4（`admin_ro` / `admin_rw` 平台配置管理工具）仅预留作用域、尚未绑定工具，属可选增强；另有一项已知边界（出站 MCP 未透传 `X-Coda-Hop-Count`）。详见 §10。
+
 ## 1. 功能定位
 
 Coda 作为标准 **MCP Server** 对外提供服务，让 Cursor、Claude Code、Claude Desktop、Codex、Antigravity 等外部客户端安全地调用 Coda 的智能体与多智能体协作组，并通过多种互补视图观测运行进度、工具调用与报错根因。
@@ -162,3 +164,29 @@ cd frontend && npm run build
 ```
 
 新增测试：`tests/test_mcp_server_architecture.py`、`test_mcp_server_protocol.py`、`test_mcp_server_auth.py`、`test_mcp_server_observe.py`、`test_mcp_server_stream_and_resources.py`、`test_mcp_server_collab.py`、`test_coda_mcp_proxy.py`。
+
+## 10. 实施状态与未完成项
+
+### 10.1 已完成（M1–M3）
+
+| 范围 | 状态 | 落地位置 |
+| --- | --- | --- |
+| 独立旁路域与分层守卫 | ✅ 已完成 | `backend/app/mcp_server/`、`tests/test_mcp_server_architecture.py` |
+| JSON-RPC 2.0 / MCP 协议叶子 | ✅ 已完成 | `protocol.py` |
+| `mcp_access_tokens` 表与旧库补列登记 | ✅ 已完成 | `tables.py`、`db.py` |
+| `cmcp_` 令牌签发/校验/作用域/白名单/并发/过期/吊销及改口令联动 | ✅ 已完成 | `auth.py`、`api.py`、`api/auth.py` |
+| Streamable HTTP `/api/mcp`（会话、SSE、心跳、取消、hop 入站拦截） | ✅ 已完成 | `transport.py` |
+| 工具注册中心与 19 个工具（agents / observe / conversations / collab） | ✅ 已完成 | `registry.py`、`tools/*.py` |
+| 只读 Resources（`coda://agents` 与运行/对话/协作资源模板共 11 项） | ✅ 已完成 | `tools/resources.py` |
+| 统一观测投影、游标对齐与 `run_id` / `parts` 持久化 | ✅ 已完成 | `observer.py`、`bridge.py`、`runtime/service.py` |
+| 管理面 `/api/mcp-tokens` 与前端「外部 MCP」面板 | ✅ 已完成 | `api.py`、`ExternalMcpPanel.tsx` |
+| 纯 stdio 代理与桌面打包校验 | ✅ 已完成 | `scripts/mcp/coda_mcp_proxy.py`、`desktop/scripts/prepare-backend.mjs` |
+| 配置门控与局域网放行策略 | ✅ 已完成 | `settings.py`、`lan_guard.py` |
+| 自动化测试（7 个文件，最近一次运行 52 项通过） | ✅ 已完成 | `backend/tests/test_mcp_server_*.py`、`test_coda_mcp_proxy.py` |
+
+### 10.2 未完成 / 可选后续
+
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| M4：`admin_ro` / `admin_rw` 平台配置管理工具 | ⏳ 未实现（可选） | 作用域元数据与令牌勾选已预留，但当前没有任何工具绑定；默认不勾选，不影响现有功能与安全边界。平台已有等价的「系统管理 MCP」（`scripts/mcp/coda_admin_mcp_server.py`），如要做 M4 需另行评审写操作授权、`confirm=true` 与审计口径 |
+| 出站 `X-Coda-Hop-Count` 透传 | ⏳ 未实现（已知边界） | 当前只做入站跳数校验；出站 HTTP MCP 客户端尚未自动递增并透传该请求头，防回环闭环可按需补齐 |

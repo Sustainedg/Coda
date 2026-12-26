@@ -24,6 +24,7 @@ from ..db import SessionLocal
 from ..models import AgentProfile, Conversation
 from ..runtime import titles
 from ..runtime.manager import registry
+from ..runtime.mcp_execution import McpScenario
 from ..runtime.task_cards import strip_task_card
 from ..runtime.service import (
     ConfigurationError,
@@ -83,9 +84,20 @@ async def ensure_conversation(
     profile = await session.get(AgentProfile, profile_id) if profile_id else None
     if profile is None or profile.deleted_at is not None:
         raise ConfigurationError("这个 IM 机器人还没绑定可用的智能体，请到对应智能体的「设定 → IM」标签里选一个")
+    # 聊天必须属于这个连接（防伪造 / 串连接）。
+    if chat.connection_id != connection.id:
+        raise ConfigurationError("这个聊天不属于当前 IM 连接，已拒绝复用")
+    # 选定智能体必须**精确**归这个连接的所有者（`None` 只匹配无主本机行）：
+    # 否则一轮运行会用到别人的网关 / 凭据，等于借身份越权。
+    if profile.owner_id != connection.owner_id:
+        raise ConfigurationError("这个 IM 机器人绑定的智能体不属于当前账号，请重新选择")
     if chat.conversation_id:
         existing = await session.get(Conversation, chat.conversation_id)
-        same_agent = existing is not None and existing.agent_profile_id == profile.id
+        # 归属不一致（伪造 / 串库 / 换绑到别的用户）时禁止复用，另开一条新对话。
+        same_owner = existing is not None and existing.owner_id == connection.owner_id
+        same_agent = (
+            same_owner and existing is not None and existing.agent_profile_id == profile.id
+        )
         if existing is not None and existing.archived is False and same_agent:
             return existing
         chat.conversation_id = None
@@ -142,7 +154,13 @@ async def dispatch_message(connection: ImConnection, message: InboundMessage) ->
         if not content and stored:
             content = "（收到附件，请查看）"
         payload = SendMessage(content=content, attachments=stored)
-        prepared = await prepare_run(session, conversation.id, payload)
+        prepared = await prepare_run(
+            session,
+            conversation.id,
+            payload,
+            scenario=McpScenario.IM,
+            owner_id=row.owner_id,
+        )
         await session.commit()
     if prepared.title_pending:
         titles.schedule(

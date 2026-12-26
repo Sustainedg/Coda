@@ -141,6 +141,15 @@ SUMMON_IGNORE_MODEL = "__summon_ignore_model__"
 #: build_context 的「知识库提示未指定」哨兵：保持旧的默认拼装（仅 Basic Memory）。
 _KNOWLEDGE_AUTO = object()
 
+#: build_context 的「会话 id 未指定」哨兵：默认沿用 ``conversation.session_id``。
+#: 召唤轮显式传 ``session_id=None``（不续接主场内核会话）必须与「没传」区分开，
+#: 否则 ``None`` 会回退到对话的会话 id，把被召唤者接到主场的内核会话上。
+_SESSION_AUTO = object()
+
+#: prepare_run 的「归属未指定」哨兵：默认沿用 ``conversation.owner_id``。
+#: 与「显式传入 None（本机 / 鉴权关闭）」区分开，避免可信调用方传 None 时被当成未传。
+_OWNER_AUTO = object()
+
 
 async def build_context(
     session: AsyncSession,
@@ -153,7 +162,7 @@ async def build_context(
     workspace: str,
     *,
     model_override: str | None = None,
-    session_id: str | None = None,
+    session_id: str | None | object = _SESSION_AUTO,
     credentials: dict[str, str] | None = None,
     knowledge_notice: str | None | object = _KNOWLEDGE_AUTO,
 ) -> AgentContext:
@@ -205,7 +214,9 @@ async def build_context(
         ),
         credentials=credentials,
         workspace_dir=workspace,
-        session_id=conversation.session_id if session_id is None else session_id,
+        session_id=(
+            conversation.session_id if session_id is _SESSION_AUTO else session_id
+        ),
         history=history,
         prompt=prompt,
     )
@@ -546,8 +557,25 @@ async def prepare_run(
     payload: Any,
     *,
     trace_enabled: bool = False,
+    scenario: mcp_execution.McpScenario | None = None,
+    owner_id: str | None | object = _OWNER_AUTO,
 ) -> PreparedRun:
-    return await _prepare_turn(session, conversation_id, payload, trace_enabled)
+    """准备一轮对话运行。
+
+    ``scenario`` / ``owner_id`` 由**可信调用方**（IM 桥、设备执行方、API）显式传入：
+
+    * ``owner_id`` 默认沿用 ``conversation.owner_id``；传入值必须是后端已核验的归属，
+      绝不能用请求里的 user_id / tenant_id；
+    * ``scenario`` 用于把 IM / 远程执行等入口标成本轮的真实场景（默认按发消息 / 重生成 / 召唤推断）。
+    """
+    return await _prepare_turn(
+        session,
+        conversation_id,
+        payload,
+        trace_enabled,
+        scenario=scenario,
+        owner_id=owner_id,
+    )
 
 
 async def regenerate_last(
@@ -558,12 +586,25 @@ async def regenerate_last(
 
 
 async def _prepare_turn(
-    session: AsyncSession, conversation_id: str, payload: Any, trace_enabled: bool
+    session: AsyncSession,
+    conversation_id: str,
+    payload: Any,
+    trace_enabled: bool,
+    *,
+    scenario: mcp_execution.McpScenario | None = None,
+    owner_id: str | None | object = _OWNER_AUTO,
 ) -> PreparedRun:
     if not registry.reserve(conversation_id):
         raise ConfigurationError("这条对话正在回复，请等本轮结束后再发送")
     try:
-        return await _prepare_reserved(session, conversation_id, payload, trace_enabled)
+        return await _prepare_reserved(
+            session,
+            conversation_id,
+            payload,
+            trace_enabled,
+            scenario=scenario,
+            owner_id=owner_id,
+        )
     except BaseException:
         # 注册之后初始化轨迹等步骤仍可能失败，此时还没有后台任务负责清理。
         run = registry.active_for(conversation_id)
@@ -596,7 +637,13 @@ async def _cleanup_managed_files(record: mcp_secrets.CleanupRecord | None) -> No
 
 
 async def _prepare_reserved(
-    session: AsyncSession, conversation_id: str, payload: Any, trace_enabled: bool
+    session: AsyncSession,
+    conversation_id: str,
+    payload: Any,
+    trace_enabled: bool,
+    *,
+    scenario: mcp_execution.McpScenario | None = None,
+    owner_id: str | None | object = _OWNER_AUTO,
 ) -> PreparedRun:
     regenerate = payload is None
     conversation = await _load(session, Conversation, conversation_id)
@@ -655,19 +702,24 @@ async def _prepare_reserved(
 
     # —— 范围与选择：先确定「这一轮是谁在跑、能用什么」，再读历史 / 取密 / 物化 ——
     # 范围**只由后端构造**：对话归属是可信来源，绝不从请求字段推导。
-    scenario = (
-        mcp_execution.McpScenario.SUMMON
-        if summon_profile_id
-        else (
-            mcp_execution.McpScenario.REGENERATE
-            if regenerate
-            else mcp_execution.McpScenario.CHAT
-        )
-    )
+    if summon_profile_id:
+        scope_scenario = mcp_execution.McpScenario.SUMMON
+    elif scenario is not None:
+        # 可信调用方（IM / 远程执行等）显式声明的真实场景。
+        scope_scenario = scenario
+    elif regenerate:
+        scope_scenario = mcp_execution.McpScenario.REGENERATE
+    else:
+        scope_scenario = mcp_execution.McpScenario.CHAT
+    scope_owner = conversation.owner_id if owner_id is _OWNER_AUTO else owner_id
+    if owner_id is not _OWNER_AUTO and conversation.owner_id != scope_owner:
+        # 可信调用方传来的归属必须与父对话一致：不一致说明上游授权与对话不匹配，
+        # 直接拒绝，绝不按外部传入的 owner 去取密。
+        raise ConfigurationError("本轮运行归属与对话归属不一致，已拒绝执行")
     scope = mcp_execution.build_scope(
-        owner_id=conversation.owner_id,
+        owner_id=scope_owner,
         profile_id=profile.id,
-        scenario=scenario,
+        scenario=scope_scenario,
         conversation_id=conversation.id,
         device_id=device.id if device is not None else None,
     )
@@ -679,7 +731,7 @@ async def _prepare_reserved(
     # 知识库提示按本轮**已确认的无密选择**生成：估算、压缩与实际发送共用同一份文本。
     try:
         memory_turn = mcp_execution.memory_turn_from_selections(
-            profile, selections, scenario=scenario
+            profile, selections, scenario=scope_scenario
         )
     except mcp_execution.McpError as exc:
         raise ConfigurationError(str(exc)) from None

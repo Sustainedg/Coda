@@ -17,7 +17,32 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+#: 协作节点**不接受**的身份 / 授权字段：节点的身份只能来自
+#: 「该节点智能体已绑定的身份服务」，绝不写进协作图或运行快照（实施手册 T14.1）。
+_FORBIDDEN_NODE_FIELDS = frozenset(
+    {
+        "identity",
+        "identity_id",
+        "credential",
+        "credential_id",
+        "token",
+        "mcp_token",
+        "owner_id",
+        "subject_key",
+        "secret",
+        "bindings",
+        "mcp_bindings",
+        "api_key",
+        "authorization",
+        "headers",
+        "env",
+        "user_id",
+        "tenant_id",
+    }
+)
 
 
 class Duty(str, Enum):
@@ -129,6 +154,33 @@ class NodeSpec(BaseModel):
     mcp_ids: list[str] | None = None
     x: float = 0
     y: float = 0
+
+    @field_validator("skill_ids", "mcp_ids", mode="before")
+    @classmethod
+    def _reject_object_entries(cls, value: Any) -> Any:
+        """节点级分配只接受**服务 / 技能的 id 字符串**，不接受对象或含身份信息的元素。"""
+        if value is None:
+            return None
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("节点级分配必须是 id 字符串数组")
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("节点级分配的元素只能是 id 字符串，不能是对象")
+        return list(value)
+
+    @model_validator(mode="after")
+    def _reject_authorization_fields(self) -> "NodeSpec":
+        """节点不增加身份 / Token / 归属字段：identity_id、token、owner_id 一律拒绝。"""
+        extra = self.model_extra or {}
+        hit = sorted(
+            key for key in extra if str(key).strip().lower() in _FORBIDDEN_NODE_FIELDS
+        )
+        if hit:
+            raise ValueError(
+                "协作节点不接受身份或授权字段：" + "、".join(hit)
+                + "；身份只能来自该节点智能体已绑定的服务"
+            )
+        return self
 
 
 class EdgeSpec(BaseModel):

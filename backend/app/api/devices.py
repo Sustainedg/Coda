@@ -38,6 +38,7 @@ from ..devices.service import DeviceError
 from ..devices.tables import Device
 from ..models import AgentProfile, Conversation, User
 from ..runtime import registry
+from ..runtime.mcp_execution import McpScenario
 from ..runtime.service import new_conversation, prepare_run, start_run
 from ..schemas import SendMessage
 from ..settings import get_settings
@@ -610,11 +611,9 @@ async def _owned_agents(
     if include_all:
         picked = usable
     else:
-        owned = [row for row in usable if row.owner_id == owner_id]
-        if not owned and owner_id is not None:
-            # 归属用户一个都没有：不给看别人的（执行方也不会用别人的智能体跑）。
-            return []
-        picked = owned or usable
+        # 精确归属：只给归属用户自己的行。``owner_id`` 为 ``None``（鉴权关闭 / 本机）
+        # 时也只匹配无主行，绝不能退回到「别人的智能体」——那会让来客借身份越权。
+        picked = [row for row in usable if row.owner_id == owner_id]
     return [
         {
             "id": row.id,
@@ -641,29 +640,27 @@ async def run_on_device(
     来客只负责发指令，不碰凭据。
     """
     owner_id = grant.device.owner_id
-    profile = None
+    # 来客点名要哪一个智能体（「对话页选了对应设备的智能体」）时先解析出来；没点名就留给
+    # 续接 / 新建逻辑按原对话或内核类型决定。
+    explicit_profile = None
     if payload.agent_profile_id:
-        # 来客点名要哪一个智能体（「对话页选了对应设备的智能体」）：
         # 只认归属用户自己的、没删掉、还能用的那一个。
-        profile = await _named_profile(session, owner_id, payload.agent_profile_id)
-        if profile is None:
+        explicit_profile = await _named_profile(session, owner_id, payload.agent_profile_id)
+        if explicit_profile is None:
             raise HTTPException(
                 status_code=404,
                 detail="指定的智能体不在我这边（可能已删除），请重新选一个",
             )
-    if profile is None:
-        profile = await _pick_profile(session, owner_id, payload.agent_type_id)
-    if profile is None:
-        raise HTTPException(
-            status_code=409,
-            detail=f"这边没有可用的「{payload.agent_type_id}」智能体，先在「智能体」页建一个",
-        )
-    conversation = await _remote_conversation(session, payload, profile, owner_id)
+    conversation, profile = await _remote_conversation(
+        session, payload, explicit_profile, owner_id
+    )
     try:
         prepared = await prepare_run(
             session,
             conversation.id,
             SendMessage(content=payload.prompt, workspace_dir=payload.workspace_dir),
+            scenario=McpScenario.REMOTE,
+            owner_id=owner_id,
         )
     except Exception as exc:  # noqa: BLE001 - 运行层的配置错误要变成可读的 409
         raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -733,7 +730,7 @@ async def _named_profile(
     row = await session.get(AgentProfile, profile_id)
     if row is None or row.deleted_at is not None or not row.enabled:
         return None
-    if owner_id is not None and row.owner_id != owner_id:
+    if row.owner_id != owner_id:
         return None
     return row
 
@@ -754,33 +751,77 @@ async def _pick_profile(
     if not usable:
         return None
     owned = [row for row in usable if row.owner_id == owner_id]
-    if owned:
-        # 多个时优先用设为默认的那个（界面上的五角星）。
-        owned.sort(key=lambda row: (not bool(row.is_default), row.created_at))
-        return owned[0]
-    if owner_id is None:
-        return usable[0]
-    return None
+    if not owned:
+        # 精确归属：没有自己的就用不了别人的（``None`` 只匹配无主行）。
+        return None
+    # 多个时优先用设为默认的那个（界面上的五角星）。
+    owned.sort(key=lambda row: (not bool(row.is_default), row.created_at))
+    return owned[0]
 
 
 async def _remote_conversation(
     session: AsyncSession,
     payload: DeviceRunRequest,
-    profile: AgentProfile,
+    explicit_profile: AgentProfile | None,
     owner_id: str | None,
-) -> Conversation:
-    """取（续）或建执行方那条对话。"""
+) -> tuple[Conversation, AgentProfile]:
+    """取（续）或建执行方那条对话，并返回**本轮实际执行**的智能体。
+
+    续接旧对话时必须核对「点名目标」与旧对话实际绑定的智能体是否一致：
+
+    * 显式点名了别的智能体 → 409，绝不能继续以旧对话的智能体运行（会串身份 / 串历史）；
+    * 没点名（旧客户端）→ 按旧对话实际绑定的 profile 重新校验，而不是随便挑一个同类型；
+    * 跨归属一律 404。
+    """
     if payload.conversation_id:
         conversation = await session.get(Conversation, payload.conversation_id)
-        if conversation is None:
+        if conversation is None or conversation.owner_id != owner_id:
             raise HTTPException(status_code=404, detail="要续接的对话不存在")
-        if conversation.owner_id != owner_id:
-            raise HTTPException(status_code=404, detail="要续接的对话不存在")
+        if explicit_profile is not None:
+            if (
+                conversation.agent_profile_id
+                and conversation.agent_profile_id != explicit_profile.id
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "这条对话属于另一个智能体，不能改用点名的智能体继续；"
+                        "请新建一条对话"
+                    ),
+                )
+            profile = explicit_profile
+        elif conversation.agent_profile_id:
+            profile = await _named_profile(
+                session, owner_id, conversation.agent_profile_id
+            )
+            if profile is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="这条对话原来的智能体已不可用，请重新选择智能体",
+                )
+        else:
+            profile = await _pick_profile(session, owner_id, payload.agent_type_id)
+            if profile is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"这边没有可用的「{payload.agent_type_id}」智能体，"
+                        "先在「智能体」页建一个"
+                    ),
+                )
         if payload.model:
             conversation.model = payload.model
         session.add(conversation)
         await session.commit()
-        return conversation
+        return conversation, profile
+    profile = explicit_profile or await _pick_profile(
+        session, owner_id, payload.agent_type_id
+    )
+    if profile is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"这边没有可用的「{payload.agent_type_id}」智能体，先在「智能体」页建一个",
+        )
     conversation = new_conversation(profile, payload.title, payload.workspace_dir)
     conversation.owner_id = owner_id
     if payload.model:
@@ -788,4 +829,4 @@ async def _remote_conversation(
     session.add(conversation)
     await session.commit()
     await session.refresh(conversation)
-    return conversation
+    return conversation, profile

@@ -14,6 +14,7 @@ import { SkillPicker } from './SkillPicker'
 import { McpPicker } from './McpPicker'
 import { Modal } from './Modal'
 import { ACTIONS, DUTIES, EDGE_KINDS, SCOPES, isWarningIssue, type TeamDraft } from '../lib/collabDraft'
+import { assignableCollabMcp, invalidCollabMcpIds } from '../lib/mcpBindings'
 import type {
   CollabBudget, CollabEdge, CollabEdgeKind, CollabIssue, CollabNode,
   CollabWorkspaceScope, CollabDuty as Duty, AgentProfile, AgentType, Skill, McpServer,
@@ -338,14 +339,14 @@ function NodeOverridesSection({
   const supportsSkills = !!agentType?.capabilities.skills
   const supportsMcp = !!agentType?.capabilities.mcp
   const matchingSkills = skills.filter((skill) => skill.type_id === agent?.type_id)
-  const assignableMcp = mcpServers.filter(
-    (server) => !server.type_id || server.type_id === agent?.type_id,
-  )
+  // 独立身份服务只允许选「这个节点智能体已绑定」的那些；共享服务仍按内核过滤。
+  const assignableMcp = assignableCollabMcp(mcpServers, agent)
   const skillIds = node.skill_ids ?? null
   const mcpIds = node.mcp_ids ?? null
+  const invalidMcp = invalidCollabMcpIds(mcpIds, mcpServers, agent)
   const nameOf = (id: string) =>
     matchingSkills.find((skill) => skill.id === id)?.name
-    ?? assignableMcp.find((server) => server.id === id)?.name
+    ?? mcpServers.find((server) => server.id === id)?.name
     ?? id
 
   const toggleInList = (kind: 'skill_ids' | 'mcp_ids', current: string[] | null, id: string) => {
@@ -441,6 +442,24 @@ function NodeOverridesSection({
                   自定义{mcpIds && mcpIds.length > 0 ? `（${mcpIds.length} 个）` : ''}
                 </button>
               </div>
+              {invalidMcp.length > 0 && (
+                <div className="banner warn" style={{ marginTop: 6 }}>
+                  有 {invalidMcp.length} 个已选服务在当前智能体下不可用（多半是切换了智能体，
+                  原来的独立身份不归它）。请移除后重新选择：
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    style={{ marginLeft: 8 }}
+                    onClick={() =>
+                      onPatch({
+                        mcp_ids: (mcpIds ?? []).filter((id) => !invalidMcp.includes(id)),
+                      })
+                    }
+                  >
+                    移除失效项
+                  </button>
+                </div>
+              )}
               {mcpIds !== null && mcpIds.length > 0 && (
                 <div className="row wrap" style={{ gap: 5, marginTop: 6 }}>
                   {mcpIds.map((id) => (

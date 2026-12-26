@@ -689,19 +689,23 @@ async def consume_chat(
         yield protocol.chat_finished(assistant.id, "error", error=str(exc))
         return
 
-    assistant.agent_profile_id = prepared_step.profile.id
-    session.add(assistant)
-    await session.commit()
-    yield protocol.chat_started(
-        assistant.id,
-        run.id,
-        prepared_step.profile.name,
-        entry.key,
-    )
-
-    handle = execution.chat_registry.register(
-        run.id, f"chat:{assistant.id}", prepared_step.profile.name, entry.key
-    )
+    try:
+        assistant.agent_profile_id = prepared_step.profile.id
+        session.add(assistant)
+        await session.commit()
+        yield protocol.chat_started(
+            assistant.id,
+            run.id,
+            prepared_step.profile.name,
+            entry.key,
+        )
+        handle = execution.chat_registry.register(
+            run.id, f"chat:{assistant.id}", prepared_step.profile.name, entry.key
+        )
+    except BaseException:
+        # 准备成功但还没进入事件流就失败 / 消费端断开：同样要释放含密产物与目录锁。
+        await execution.release_prepared(prepared_step)
+        raise
     text_parts: list[str] = []
     parts: list[dict[str, Any]] = []
     usage: dict[str, Any] = {}
@@ -723,6 +727,7 @@ async def consume_chat(
         yield protocol.chat_event(assistant.id, AgentEvent(EventType.ERROR, text=str(exc)))
     finally:
         execution.chat_registry.finish(f"chat:{assistant.id}")
+        await execution.release_prepared(prepared_step)
 
     raw_text = "".join(text_parts)
     body = extract_chat_body(raw_text)
@@ -1158,17 +1163,22 @@ async def _run_step(
         state.stop, state.reason, state.status = True, str(exc), RunStatus.ERROR.value
         return
 
-    step.agent_profile_id = prepared_step.profile.id
-    session.add(step)
-    await session.commit()
+    try:
+        step.agent_profile_id = prepared_step.profile.id
+        session.add(step)
+        await session.commit()
 
-    yield protocol.step_started(
-        step.id, run.id, ticket.id, node.key, node.duty.value, prepared_step.profile.name
-    )
-    for warning in prepared_step.warnings:
-        yield protocol.notice(warning, "warn", step_id=step.id)
+        yield protocol.step_started(
+            step.id, run.id, ticket.id, node.key, node.duty.value, prepared_step.profile.name
+        )
+        for warning in prepared_step.warnings:
+            yield protocol.notice(warning, "warn", step_id=step.id)
 
-    handle = execution.registry.register(run.id, step.id, prepared_step.profile.name, node.key)
+        handle = execution.registry.register(run.id, step.id, prepared_step.profile.name, node.key)
+    except BaseException:
+        # 准备成功但还没进入事件流就失败 / 消费端断开：释放含密产物与目录锁。
+        await execution.release_prepared(prepared_step)
+        raise
     text_parts: list[str] = []
     parts: list[dict[str, Any]] = []
     usage: dict[str, Any] = {}
@@ -1191,6 +1201,7 @@ async def _run_step(
         yield protocol.step_event(step.id, AgentEvent(EventType.ERROR, text=str(exc)))
     finally:
         execution.registry.finish(step.id)
+        await execution.release_prepared(prepared_step)
 
     audit = execution.finish_audit(prepared_step)
     raw_text = "".join(text_parts)
@@ -1446,9 +1457,13 @@ async def _repair_round(
     except execution.StepError:
         # 修复轮的准备失败不该把原始错误吞掉：按「修不了」处理
         return None
-    handle = execution.registry.register(
-        plan.run.id, f"{plan.step_id}:repair", prepared.profile.name, plan.node.key
-    )
+    try:
+        handle = execution.registry.register(
+            plan.run.id, f"{plan.step_id}:repair", prepared.profile.name, plan.node.key
+        )
+    except BaseException:
+        await execution.release_prepared(prepared)
+        raise
     text_parts: list[str] = []
     usage: dict[str, Any] = {}
     try:
@@ -1458,6 +1473,7 @@ async def _repair_round(
         return None
     finally:
         execution.registry.finish(f"{plan.step_id}:repair")
+        await execution.release_prepared(prepared)
     plan.usage.update(usage)
     parsed = parse_work_order("".join(text_parts))
     if not parsed.ok or parsed.order is None:

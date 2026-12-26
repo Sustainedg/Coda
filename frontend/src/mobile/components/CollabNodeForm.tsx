@@ -3,6 +3,7 @@ import { ACTIONS, DUTIES, SCOPES, sanitizeKey } from '../../lib/collabDraft'
 import { SkillPicker } from '../../components/SkillPicker'
 import { McpPicker } from '../../components/McpPicker'
 import { MobileSheet } from './MobileSheet'
+import { assignableCollabMcp, invalidCollabMcpIds } from '../../lib/mcpBindings'
 import type {
   CollabDuty, CollabNode, CollabTicketAction, CollabWorkspaceScope,
   AgentProfile, AgentType, Skill, McpServer,
@@ -223,7 +224,7 @@ export function CollabNodeForm({
       {pickerOpen === 'mcp' && (
         <MobileSheet full title={`协作 MCP · ${form.label || form.key}`} onClose={() => setPickerOpen(null)}>
           <McpPicker
-            servers={mcpServers.filter((server) => !server.type_id || server.type_id === agent?.type_id)}
+            servers={assignableCollabMcp(mcpServers, agent)}
             selected={form.mcp_ids ?? []}
             onChange={(next) => set({ mcp_ids: next })}
           />
@@ -249,9 +250,10 @@ function NodeOverridesFields({
   const supportsSkills = !!agentType?.capabilities.skills
   const supportsMcp = !!agentType?.capabilities.mcp
   const matchingSkills = skills.filter((skill) => skill.type_id === agent?.type_id)
-  const assignableMcp = mcpServers.filter((server) => !server.type_id || server.type_id === agent?.type_id)
+  const assignableMcp = assignableCollabMcp(mcpServers, agent)
   const skillIds = form.skill_ids ?? null
   const mcpIds = form.mcp_ids ?? null
+  const invalidMcp = invalidCollabMcpIds(mcpIds, mcpServers, agent)
 
   if (!agent) return null
   return (
@@ -303,6 +305,21 @@ function NodeOverridesFields({
               自定义{mcpIds && mcpIds.length > 0 ? `（${mcpIds.length}）` : ''}
             </label>
           </div>
+          {invalidMcp.length > 0 && (
+            <div className="banner warn" style={{ marginTop: 6 }}>
+              有 {invalidMcp.length} 个已选服务在当前智能体下不可用（多半是切换了智能体）。
+              <button
+                type="button"
+                className="btn ghost sm"
+                style={{ marginLeft: 8 }}
+                onClick={() =>
+                  set({ mcp_ids: (mcpIds ?? []).filter((id) => !invalidMcp.includes(id)) })
+                }
+              >
+                移除失效项
+              </button>
+            </div>
+          )}
           <span className="field-help">只影响这个协作，不改智能体页面的 MCP 分配。</span>
         </div>
       )}

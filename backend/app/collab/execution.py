@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -29,12 +30,22 @@ from ..runtime.gateway import bind_gateway
 from ..runtime.kernel_network import resolve as resolve_network
 from ..runtime.manager import ActiveRun
 from ..runtime.mcp import McpError, memory_turn_for_metadata, prepare_mcp_home
+from ..runtime import mcp_secrets
+from ..runtime.mcp_execution import (
+    McpScenario,
+    McpScope,
+    McpSelection,
+    build_scope,
+    resolve_bindings,
+)
 from ..runtime.runner import stream_run
 from ..runtime.skills import prepare_skill_home
 from ..settings import get_settings
 from .graph import budget_from_storable, effective_workspace_scope
 from .schemas import NodeSpec, WorkspaceScope
 from .tables import CollabRun
+
+logger = logging.getLogger("coda")
 
 #: 审计快照的体积上限（避免把巨大的工作目录翻一遍）
 MAX_AUDIT_FILES = 2000
@@ -61,6 +72,8 @@ class PreparedStep:
     #: 共享工作目录在运行前的指纹（只读节点才做）
     audit_before: dict[str, Any] = field(default_factory=dict)
     audit_root: str | None = None
+    #: 本轮含密 MCP 产物的清理记录（协作由 PreparedStep 持有，见实施手册 T07/T14）。
+    cleanup: mcp_secrets.CleanupRecord | None = None
 
 
 class StepRegistry:
@@ -245,10 +258,20 @@ class ResolvedProfile:
     credentials: dict[str, str]
     cwd: str
     scope: WorkspaceScope
+    #: 本次运行归属与实际智能体归属是否一致；不一致时**禁止**使用独立身份服务。
+    identity_allowed: bool = True
+    #: 本轮 MCP 执行范围（只由后端构造）与已解析的无密选择；步骤 / 聊天共用同一份。
+    mcp_scope: McpScope | None = None
+    selections: list[McpSelection] | None = None
 
 
 async def _resolve_profile(
-    session: AsyncSession, *, run: CollabRun, node: NodeSpec
+    session: AsyncSession,
+    *,
+    run: CollabRun,
+    node: NodeSpec,
+    scenario: McpScenario = McpScenario.COLLAB_STEP,
+    step_id: str | None = None,
 ) -> ResolvedProfile:
     """把节点上的智能体与运行参数解析出来（步骤与聊天共用）。"""
     profile = await session.get(AgentProfile, node.agent_profile_id)
@@ -261,6 +284,33 @@ async def _resolve_profile(
         definition = get_agent(profile.type_id)
     except KeyError as exc:
         raise StepError(str(exc)) from None
+
+    # —— 独立身份路径：先核对运行归属、实际 profile 与节点声明，再取密 ——
+    # 范围只由后端构造（owner 取**实际执行智能体**的归属），先做一次只读选择：
+    # 越权 / 未绑定 / 归属不一致都在 bind_gateway、decrypt_for_profile 与 _step_cwd 之前
+    # 拒绝，保证零取密、零建目录。
+    identity_allowed = run.owner_id == profile.owner_id
+    node_name = node.label or node.key
+    # 归属不一致时**先只按元数据**判断是否用到独立身份：命中就用安全文案拒绝，
+    # 不去解析身份状态（否则会把别人的身份名 / 停用 / 过期等状态泄露到报错里）。
+    if not identity_allowed and await _uses_identity_service(session, profile, node):
+        raise StepError(
+            f"节点「{node_name}」使用了独立身份服务，"
+            "但本次运行的归属与该智能体的归属不一致，无法使用它的身份"
+        )
+    mcp_scope = build_scope(
+        owner_id=profile.owner_id,
+        profile_id=profile.id,
+        scenario=scenario,
+        collab_run_id=run.id,
+        collab_step_id=step_id,
+    )
+    try:
+        selections = await resolve_bindings(
+            session, mcp_scope, profile, override_ids=node.mcp_ids
+        )
+    except McpError as exc:
+        raise StepError(f"节点「{node_name}」的 MCP 配置无效：{exc}") from None
 
     gateway_row = await session.get(Gateway, profile.gateway_id) if profile.gateway_id else None
     binding = bind_gateway(definition, gateway_row)
@@ -283,7 +333,41 @@ async def _resolve_profile(
         credentials=await decrypt_for_profile(session, profile.id),
         cwd=cwd,
         scope=scope,
+        identity_allowed=identity_allowed,
+        mcp_scope=mcp_scope,
+        selections=selections,
     )
+
+
+async def _uses_identity_service(
+    session: AsyncSession, profile: AgentProfile, node: NodeSpec
+) -> bool:
+    """本节点是否会用到「独立身份」服务（只看元数据，**不校验身份状态**、不取密）。
+
+    归属不一致时用它做安全前置判断，避免把对方身份的名称 / 状态泄露进报错。
+    节点给了 ``mcp_ids`` 以它为准（``[]`` = 不选普通项）；``None`` 表示继承智能体绑定。
+    """
+    from sqlalchemy import select as sa_select
+
+    from ..models import AgentMcpServer, McpServer
+
+    if node.mcp_ids is not None:
+        candidate = list(node.mcp_ids)
+    else:
+        links = (
+            await session.execute(
+                sa_select(AgentMcpServer).where(
+                    AgentMcpServer.agent_profile_id == profile.id
+                )
+            )
+        ).scalars().all()
+        candidate = [link.mcp_server_id for link in links if link.identity_id]
+    if not candidate:
+        return False
+    servers = (
+        await session.execute(sa_select(McpServer).where(McpServer.id.in_(candidate)))
+    ).scalars().all()
+    return any((row.auth_mode or "shared") == "identity" for row in servers)
 
 
 async def _build_context(
@@ -294,6 +378,8 @@ async def _build_context(
     prompt: str,
     history: list[dict[str, str]] | None = None,
     node: NodeSpec | None = None,
+    scope: McpScope | None = None,
+    cleanup: mcp_secrets.CleanupRecord | None = None,
 ) -> tuple[AgentContext, list[str]]:
     """组装一次运行的上下文，并把分配到的技能与 MCP 物化进该内核的隔离目录。
 
@@ -307,17 +393,33 @@ async def _build_context(
 
     text = prompt
     override_mcp_ids = node.mcp_ids if node else None
+    node_name = (node.label or node.key) if node is not None else "当前节点"
+    # —— 先走 T06 的共享门面拿到本轮无密选择，再据此生成提示 / 物化 ——
+    # scope=None 是旧路径（单测直接调本函数）；正式协作都会带上范围。
+    scope = scope if scope is not None else resolved.mcp_scope
+    selections = resolved.selections if scope is not None else None
+    if scope is not None:
+        if selections is None:
+            try:
+                selections = await resolve_bindings(
+                    session, scope, profile, override_ids=override_mcp_ids
+                )
+            except McpError as exc:
+                raise StepError(f"节点「{node_name}」的 MCP 配置无效：{exc}") from None
+        if not resolved.identity_allowed and any(item.is_identity for item in selections):
+            raise StepError(
+                f"节点「{node_name}」使用了独立身份服务，"
+                "但本次运行的归属与该智能体的归属不一致，无法使用它的身份"
+            )
     try:
         memory_turn = await memory_turn_for_metadata(
             session,
             profile,
             override_ids=override_mcp_ids,
+            scenario=scope.scenario if scope is not None else McpScenario.COLLAB_STEP,
             strict=True,
         )
     except McpError as exc:
-        node_name = (
-            (node.label or node.key) if node is not None else "当前节点"
-        )
         raise StepError(f"节点「{node_name}」的知识库配置无效：{exc}") from None
     knowledge_notice = knowledge_base.turn_notice(profile, memory_turn)
     # 统一拼装（核心记忆 + 用户偏好 + 人格 + 凭据说明，见 app.persona）：与对话域同一份，
@@ -353,14 +455,25 @@ async def _build_context(
     )
     # 技能与 MCP 共用一个「家」：先物化技能定下 home_dir，MCP 再复用它（顺序不能反）。
     # 协作专属分配（node.skill_ids / node.mcp_ids 非 None）在这条路径上覆盖默认来源。
+    # 独立身份可能写入按轮独立的凭据：同一 profile 同一通道并行时要追加本次准备的
+    # 唯一 execution_id，避免两个并行步骤共用一个隔离「家」互相覆盖。
+    final_scope_id = home_scope
+    if scope is not None and selections and any(item.is_identity for item in selections):
+        final_scope_id = f"{home_scope}-{scope.execution_id}"
     warnings = await prepare_skill_home(
         session, definition, profile, None, ctx,
-        scope_id=home_scope, override_ids=node.skill_ids if node else None,
+        scope_id=final_scope_id, override_ids=node.skill_ids if node else None,
     )
-    warnings += await prepare_mcp_home(
-        session, definition, profile, None, ctx,
-        scope_id=home_scope, override_ids=override_mcp_ids,
-    )
+    try:
+        warnings += await prepare_mcp_home(
+            session, definition, profile, None, ctx,
+            scope_id=final_scope_id, override_ids=override_mcp_ids,
+            scope=scope, selections=selections, cleanup=cleanup,
+        )
+    except McpError as exc:
+        # 物化 / 受限读取 / 含密写入失败都要转成 StepError（带节点名与安全原因）；
+        # 绝不能把原始 McpError 抛到 engine（那里只捕获 StepError，会把步骤卡死）。
+        raise StepError(f"节点「{node_name}」的 MCP 连接准备失败：{exc}") from None
     return ctx, warnings
 
 
@@ -385,14 +498,31 @@ async def prepare_step(
     prompt: str,
 ) -> PreparedStep:
     """解析智能体与智能体、组装一次工单步骤的上下文。"""
-    resolved = await _resolve_profile(session, run=run, node=node)
-    ctx, warnings = await _build_context(
+    resolved = await _resolve_profile(
         session,
-        resolved=resolved,
-        home_scope=_home_scope(run.id, resolved.profile.id, "step"),
-        prompt=prompt,
+        run=run,
         node=node,
+        scenario=McpScenario.COLLAB_STEP,
+        step_id=step_id,
     )
+    # 范围只由后端构造（在 _resolve_profile 里已建好）：运行归属来自 CollabRun.owner_id，
+    # 执行者取实际 profile；本次准备的 execution_id 与清理记录保持一致。
+    scope = resolved.mcp_scope
+    assert scope is not None
+    cleanup = mcp_secrets.CleanupRecord(execution_id=scope.execution_id)
+    try:
+        ctx, warnings = await _build_context(
+            session,
+            resolved=resolved,
+            home_scope=_home_scope(run.id, resolved.profile.id, "step"),
+            prompt=prompt,
+            node=node,
+            scope=scope,
+            cleanup=cleanup,
+        )
+    except BaseException:
+        await release_prepared_record(cleanup)
+        raise
 
     prepared = PreparedStep(
         profile=resolved.profile,
@@ -404,6 +534,7 @@ async def prepare_step(
             budget_from_storable(run.budget).step_timeout_seconds
         ),
         warnings=warnings,
+        cleanup=cleanup,
     )
     if resolved.scope is not WorkspaceScope.WRITE:
         prepared.audit_root = resolved.cwd
@@ -424,14 +555,25 @@ async def prepare_chat(
     ``prompt.build_chat_prompt`` 折进这一轮正文；这里仍保持 ``session_id=None``，
     避免不同设备 / 重试时悄悄续接到旧服务端会话。
     """
-    resolved = await _resolve_profile(session, run=run, node=node)
-    ctx, warnings = await _build_context(
-        session,
-        resolved=resolved,
-        home_scope=_home_scope(run.id, resolved.profile.id, "chat"),
-        prompt=prompt,
-        node=node,
+    resolved = await _resolve_profile(
+        session, run=run, node=node, scenario=McpScenario.COLLAB_CHAT
     )
+    scope = resolved.mcp_scope
+    assert scope is not None
+    cleanup = mcp_secrets.CleanupRecord(execution_id=scope.execution_id)
+    try:
+        ctx, warnings = await _build_context(
+            session,
+            resolved=resolved,
+            home_scope=_home_scope(run.id, resolved.profile.id, "chat"),
+            prompt=prompt,
+            node=node,
+            scope=scope,
+            cleanup=cleanup,
+        )
+    except BaseException:
+        await release_prepared_record(cleanup)
+        raise
     return PreparedStep(
         profile=resolved.profile,
         definition=resolved.definition,
@@ -442,6 +584,7 @@ async def prepare_chat(
             budget_from_storable(run.budget).step_timeout_seconds
         ),
         warnings=warnings,
+        cleanup=cleanup,
     )
 
 
@@ -452,8 +595,31 @@ async def stream_step(prepared: PreparedStep, handle: ActiveRun) -> AsyncIterato
     正在跑的这一步按它开跑时的值算。
     """
     handle.timeout_seconds = prepared.step_timeout_seconds
-    async for event in stream_run(prepared.definition, prepared.ctx, handle):
-        yield event
+    try:
+        async for event in stream_run(prepared.definition, prepared.ctx, handle):
+            yield event
+    finally:
+        # 正常结束 / 异常 / 取消都清理本轮的含密 MCP 产物（幂等；只删登记过的文件）。
+        await release_prepared(prepared)
+
+
+async def release_prepared_record(record: mcp_secrets.CleanupRecord | None) -> None:
+    """清理一份含密产物清理记录（幂等；失败只告警，不覆盖原异常或取消）。"""
+    if record is None or record.is_empty():
+        return
+    if not record.home:
+        record.files.clear()
+        return
+    try:
+        for warning in mcp_secrets.cleanup_managed_files(Path(record.home), record):
+            logger.warning("清理协作 MCP 含密产物未完成：%s", warning)
+    except (OSError, McpError):
+        logger.warning("清理协作 MCP 含密产物失败，请检查隔离目录与清理清单")
+
+
+async def release_prepared(prepared: PreparedStep) -> None:
+    """释放一次已准备好的步骤（清理含密产物）。"""
+    await release_prepared_record(prepared.cleanup)
 
 
 def finish_audit(prepared: PreparedStep) -> dict[str, Any]:

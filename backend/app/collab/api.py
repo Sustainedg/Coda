@@ -16,7 +16,7 @@ from sqlmodel import select
 from .. import attachments
 from ..auth_deps import current_user, owner_id_for, require_owned
 from ..db import SessionLocal, get_session
-from ..models import AgentProfile, McpServer, Skill, User, utcnow
+from ..models import AgentMcpServer, AgentProfile, McpServer, Skill, User, utcnow
 from ..transport.sse import sse_stream
 from .bus import bus, chat_bus
 from . import engine, execution, graph as graph_service, store
@@ -81,7 +81,14 @@ async def _assert_graph_refs_owned(
 
     可见口径与列表一致（见 ``runtime/skills.py`` 与 ``runtime/mcp.py``）：共享技能、内核配置
     扫来的共享 MCP 人人可用；平台通用技能 / 通用 MCP 与内置 MCP 按用户隔离（内置项各用户各一份）。
+
+    **独立身份引用即使对管理员也不放行**：节点引用了「独立身份」形态的服务时，必须同时满足
+    「服务归当前用户」「该节点智能体归属当前用户」「该节点智能体确实绑定了这个服务」三项。
+    身份选择只能来自智能体已绑定的服务，不能借协作图写别人的身份 / Token。最终权限判断仍在
+    ``collab/execution.py`` 调共享门面复核。
     """
+    actor_owner = owner_id_for(user)
+    await _assert_identity_refs_owned(session, user, graph, actor_owner)
     if user.role == "admin":
         return
     owner_id = user.id
@@ -120,6 +127,117 @@ async def _assert_graph_refs_owned(
                             f"不属于你的{label}，请重新选择自己的"
                         ),
                     )
+
+
+async def _assert_identity_refs_owned(
+    session: AsyncSession,
+    user: User,
+    graph: GraphSpec,
+    actor_owner: str | None,
+) -> None:
+    """校验协作图里的**独立身份**引用（管理员也要查）。
+
+    只做表级引用检查（不 import ``runtime``）：服务是独立身份形态时，要求
+    「服务归当前用户」「节点智能体归当前用户」「节点智能体已绑定该服务」三者同时成立。
+    节点 ``mcp_ids is None`` 表示继承智能体自己的绑定，同样要核对（否则管理员
+    可以在图里引用别人「带独立身份绑定」的智能体来借身份）。已删除的服务 / 智能体
+    也不能继续被引用。
+    """
+    profile_ids = {node.agent_profile_id for node in graph.nodes}
+    if not profile_ids:
+        return
+    profiles = {
+        row.id: row
+        for row in (
+            await session.execute(
+                select(AgentProfile).where(AgentProfile.id.in_(list(profile_ids)))
+            )
+        )
+        .scalars()
+        .all()
+    }
+    # 继承节点（mcp_ids is None）会用到智能体自己绑定的身份服务：先把它们找出来。
+    inherited: dict[str, set[str]] = {}
+    links = (
+        await session.execute(
+            select(AgentMcpServer).where(
+                AgentMcpServer.agent_profile_id.in_(list(profile_ids)),
+                AgentMcpServer.identity_id.is_not(None),
+            )
+        )
+    ).scalars().all()
+    bound = {
+        (link.agent_profile_id, link.mcp_server_id)
+        for link in links
+        if link.identity_id
+    }
+    for link in links:
+        if link.identity_id:
+            inherited.setdefault(link.agent_profile_id, set()).add(link.mcp_server_id)
+
+    # 按**下标**与 graph.nodes 对齐：草稿允许重复 node.key，不能用 key 去重，
+    # 否则同 key 的第二个节点会覆盖第一个节点的引用集合、绕过校验。
+    node_refs: list[set[str]] = []
+    for node in graph.nodes:
+        refs = set(node.mcp_ids) if node.mcp_ids is not None else set(
+            inherited.get(node.agent_profile_id, ())
+        )
+        node_refs.append(refs)
+    if not any(node_refs):
+        return
+    all_ids = {ref for refs in node_refs for ref in refs}
+    servers = {
+        row.id: row
+        for row in (
+            await session.execute(select(McpServer).where(McpServer.id.in_(list(all_ids))))
+        )
+        .scalars()
+        .all()
+    }
+
+    for node, refs in zip(graph.nodes, node_refs):
+        if not refs:
+            continue
+        name = node.label or node.key
+        profile = profiles.get(node.agent_profile_id)
+        for ref in refs:
+            server = servers.get(ref)
+            if server is None or (server.auth_mode or "shared") != "identity":
+                continue
+            if server.deleted_at is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"节点「{name}」引用的独立身份服务已被删除，请重新选择",
+                )
+            if profile is not None and profile.deleted_at is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"节点「{name}」的智能体已被删除，不能引用它的身份服务",
+                )
+            if server.owner_id != actor_owner:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"节点「{name}」引用了不属于你的独立身份服务，"
+                        "请重新选择自己的服务"
+                    ),
+                )
+            if profile is None or profile.owner_id != actor_owner:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"节点「{name}」的智能体不属于你，不能使用它的独立身份"
+                    ),
+                )
+            # 显式引用的服务必须真正绑定在这个智能体上；继承节点天然满足。
+            if node.mcp_ids is not None and (node.agent_profile_id, ref) not in bound:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"节点「{name}」引用的独立身份服务没有绑定这个智能体，"
+                        "请先在智能体设定里选择身份"
+                    ),
+                )
 
 
 async def _owned_team(team_id: str, session: AsyncSession, user: User):
@@ -220,7 +338,15 @@ async def duplicate_team(
     session: AsyncSession = Depends(get_session),
     user: Annotated[User, Depends(current_user)] = None,
 ) -> TeamRead:
-    await _owned_team(team_id, session, user)
+    source = await _owned_team(team_id, session, user)
+    # 复制也是一次「写入」：旧图里可能残留别人的智能体 / 技能 / 身份服务，
+    # 复制前同样要校验，不能让复制绕过创建 / 修改时的归属检查。
+    try:
+        graph = graph_service.from_storable(source.graph)
+    except ValueError:
+        graph = GraphSpec()
+    await _assert_graph_agents_owned(session, user, graph)
+    await _assert_graph_refs_owned(session, user, graph)
     try:
         team = await store.duplicate_team(session, team_id, owner_id=owner_id_for(user))
     except store.TeamNotFound as exc:

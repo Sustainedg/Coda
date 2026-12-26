@@ -76,11 +76,11 @@ async def test_build_context_passes_node_overrides_to_materialization(monkeypatc
 
     calls: dict[str, list | None] = {}
 
-    async def fake_skill_home(_session, _definition, _profile, _conversation, _ctx, *, scope_id=None, override_ids=None):
+    async def fake_skill_home(_session, _definition, _profile, _conversation, _ctx, *, scope_id=None, override_ids=None, **_kwargs):
         calls["skills"] = override_ids
         return []
 
-    async def fake_mcp_home(_session, _definition, _profile, _conversation, _ctx, *, scope_id=None, override_ids=None):
+    async def fake_mcp_home(_session, _definition, _profile, _conversation, _ctx, *, scope_id=None, override_ids=None, **_kwargs):
         calls["mcp"] = override_ids
         return []
 

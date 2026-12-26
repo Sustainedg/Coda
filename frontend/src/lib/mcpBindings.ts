@@ -825,3 +825,47 @@ export function useAgentMcpAssignment(
     setError,
   }
 }
+
+/**
+ * 协作节点「自定义 MCP」的可选项：共享服务按内核过滤；**独立身份服务只允许选
+ * 该节点智能体已经绑定的那些**（身份来自本人绑定，不能借别人的 Token）。
+ */
+export function isCollabMcpAssignable(
+  server: Pick<McpServer, 'id' | 'type_id' | 'auth_mode' | 'assignable'>,
+  agent: Pick<AgentProfile, 'type_id' | 'mcp_ids'> | undefined,
+): boolean {
+  if (!agent) return false
+  if (server.assignable === false) return false
+  if (server.type_id && server.type_id !== agent.type_id) return false
+  if (server.auth_mode === 'identity' && !(agent.mcp_ids ?? []).includes(server.id)) {
+    return false
+  }
+  return true
+}
+
+/** 协作节点可选的 MCP 服务器（已按上面口径过滤）。 */
+export function assignableCollabMcp(
+  servers: McpServer[],
+  agent: Pick<AgentProfile, 'type_id' | 'mcp_ids'> | undefined,
+): McpServer[] {
+  return servers.filter((server) => isCollabMcpAssignable(server, agent))
+}
+
+/**
+ * 当前节点已选、但**不再可选**的 MCP（例如切换智能体后，原来选的身份服务不归新智能体）。
+ * 返回后由界面提示用户移除，绝不自动指派别的身份。
+ */
+export function invalidCollabMcpIds(
+  mcpIds: string[] | null | undefined,
+  servers: McpServer[],
+  agent: Pick<AgentProfile, 'type_id' | 'mcp_ids'> | undefined,
+): string[] {
+  if (!mcpIds || mcpIds.length === 0) return []
+  // 目录还在加载（空数组）时无法判断是否失效，不要闪出误报。
+  if (servers.length === 0) return []
+  const byId = new Map(servers.map((server) => [server.id, server]))
+  return mcpIds.filter((id) => {
+    const server = byId.get(id)
+    return !server || !isCollabMcpAssignable(server, agent)
+  })
+}

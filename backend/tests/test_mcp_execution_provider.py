@@ -827,7 +827,7 @@ async def test_an_unknown_combination_reaches_neither_implementation(
     async with SessionLocal() as session:
         row = await session.get(AgentProfile, world.profile.id)
         assert row is not None
-        row.type_id = "claude-code"
+        row.type_id = "qwen-cli"
         session.add(row)
         await session.commit()
         # 本轮实际执行的内核按**当前**的 profile 判定（不是旧快照）。

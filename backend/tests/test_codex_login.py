@@ -362,10 +362,15 @@ def test_main_timeout_stops_child_process_and_returns_one(
     pid = pid_path.read_text(encoding="utf-8").strip()
     assert pid
     # 子进程必须已被终止，不能留下继续轮询的进程
-    result = subprocess.run(
-        ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
-    assert pid not in result.stdout.decode("gbk", "replace")
+    if os.name == "nt":
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        assert pid not in result.stdout.decode("gbk", "replace")
+    else:
+        # POSIX 上没有 tasklist：用 kill(pid, 0) 探测进程是否还在（已退出则抛 ProcessLookupError）。
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid), 0)

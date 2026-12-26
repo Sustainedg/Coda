@@ -38,6 +38,7 @@ from ..base import (
     ConfigField,
     FieldType,
     Invocation,
+    McpCompatibility,
     Runtime,
     RuntimeAccount,
     RuntimeProvisioner,
@@ -60,6 +61,7 @@ from ..mcp import (
     McpMount,
     McpServerSpec,
     parse_json_servers,
+    plan_required_http_env,
     to_json_config,
 )
 from ..registry import register_agent
@@ -682,10 +684,26 @@ class CodeBuddyCliAgent(AgentDefinition):
                 notes.append(
                     f"工作目录自带的 {project} 不会生效（本次运行只认平台分配到的 MCP 服务器）"
                 )
+        # 必需 HTTP 服务器的身份令牌只以 ``${CODA_MCP_BEARER_n}`` 占位符出现在配置文件里，
+        # 明文由 build_invocation 注入子进程环境变量：磁盘上不留一个令牌字符。
+        plan = plan_required_http_env(ctx.mcp_servers)
         return McpMount(
             home_name="codebuddy-home",
-            files={_MCP_FILE: to_json_config(ctx.mcp_servers)},
+            files={_MCP_FILE: to_json_config(ctx.mcp_servers, env_plan=plan)},
             notes=notes,
+            secret_free_files=any(spec.required for spec in ctx.mcp_servers),
+        )
+
+    def mcp_compatibility(self, transport: str, auth_mode: str) -> McpCompatibility:
+        """CodeBuddy CLI 支持 HTTP + Bearer 独立身份（环境变量展开，磁盘零明文）。"""
+        base = super().mcp_compatibility(transport, auth_mode)
+        if base.status == "unsupported" or auth_mode in ("shared", "none"):
+            return base
+        if transport == "http":
+            return McpCompatibility("supported")
+        return McpCompatibility(
+            "unknown",
+            f"CodeBuddy CLI 还没有验证过「{transport} + 独立身份」的组合",
         )
 
     # -- 构造启动命令 --------------------------------------------------------
@@ -739,6 +757,9 @@ class CodeBuddyCliAgent(AgentDefinition):
         argv += [str(a) for a in as_list(options.get("extra_args") or [])]
 
         env = self.effective_env(ctx)
+        # 独立身份凭据只经环境变量交付（覆盖同名用户变量，防止被 options["env"] 劫持）。
+        if not ctx.auxiliary:
+            env.update(plan_required_http_env(ctx.mcp_servers or []).env_values)
         # 官方链路的站点选择：只在「没绑自定义网关」时注入，第三方模型服务不需要它。
         network = str(options.get("network_environment") or "").strip()
         if network and not (ctx.gateway_url and ctx.api_key):
@@ -756,9 +777,12 @@ class CodeBuddyCliAgent(AgentDefinition):
         if ctx.home_dir:
             # 严格仅分配：内核只从隔离配置目录里读技能与 MCP。
             env["CODEBUDDY_CONFIG_DIR"] = ctx.home_dir
-            mcp_file = Path(ctx.home_dir) / _MCP_FILE
-            if mcp_file.is_file():
-                argv += ["--mcp-config", str(mcp_file), "--strict-mcp-config"]
+            # 辅助运行跳过 prepare_mcp_home，不会注入身份环境变量：绝不能读取上一轮
+            # 留下的占位符配置（否则 ${VAR} 为空导致鉴权失败）。
+            if not ctx.auxiliary:
+                mcp_file = Path(ctx.home_dir) / _MCP_FILE
+                if mcp_file.is_file():
+                    argv += ["--mcp-config", str(mcp_file), "--strict-mcp-config"]
             self._sync_models_json(Path(ctx.home_dir), ctx)
         return Invocation(argv=argv, env=env, cwd=ctx.workspace_dir, stdin=ctx.prompt)
 

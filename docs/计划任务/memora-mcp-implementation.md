@@ -689,8 +689,11 @@ git status --short
   （T16 验收中修掉一处迁移偏差：老库补列后缺 `ix_agent_mcp_servers_identity_id`，已登记进 `db._REQUIRED_INDEXES` 并在 `test_mcp_identity_migration.py` 加断言；空库与升级旧库索引数均为 83。）
 - [x] 身份越权、并发串用、失效后继续取密、敏感信息泄露、不可清理的残留、静默丢绑定、跨表半提交均为零。任一出现即停止放行，回到对应任务。
 - [x] 至少有一条真实原生链路完成整套 Memora 验证，才能报告该组合可用。进程内与至少一个 CLI 都通过时才报告跨内核支持。未知版本、未验证系统、未测试的设备路径不得因为其他组合通过而自动开放。
-  （进程内 HTTP 组合已在隔离真实 Memora 实例上跑完 10 步调用表；CLI 组合在代码层因适配器
-  `mcp_compatibility` 默认返回 `unknown` 被硬阻断；远程设备沿用 T14 的执行方本机内核能力校验
+  （进程内 HTTP 组合已在隔离真实 Memora 实例上跑完 10 步调用表。后续按
+  [cli-mcp-identity-plan.md](cli-mcp-identity-plan.md) 为 `claude-code` / `codex` /
+  `deepseek-harness` / `codebuddy-cli` 补齐 HTTP + 独立身份（全平台「子进程环境变量交付 + 磁盘零明文」），
+  代码层已声明 `supported`、单测通过（`backend/tests/test_mcp_cli_identity.py` 41 项），但**真机端到端冒烟尚未执行**，
+  不报告 CLI 组合真机可用；远程设备沿用 T14 的执行方本机内核能力校验
   （`McpScenario.REMOTE` 未额外拦截、未归入 `unknown`），但缺少已配对双机、未做跨机真实可达性
   实测，对外暂不放行、不宣称支持；不报告跨内核支持。）
 - [x] 只把测试替身作为准备边界的证据。本次没有引入 Gateway，没有做自动开户、旧笔记迁移、完整 SaaS 隔离或独立 SDK 发布。
@@ -700,7 +703,7 @@ git status --short
 | 组合 | 服务和身份创建 | MCP 协商及工具 | 私有与共享权限 | 换钥、并发、撤销 | 清理与回退 | 结论、证据位置与阻塞原因 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 进程内 HTTP（Coda `78cc5b8` + T16 索引修复（提交 `0f58acd`） / macOS arm64 / Memora `f18ea0c`（v0.0.3，MCP 服务版本 1.30.0）/ Python 3.11.14 / Node 24.22.3，本地回环 `127.0.0.1:28787/mcp/agent` + 进程内内核（`openai-harness` 及其派生的自建 OpenAI 兼容内核）） | 通过（U 只配置一次地址；A/B 身份核验出不同私有项目 PA/PB；A 两枚凭据 A1/A2，B 一枚 B1；B1 加给 A 被拒 409） | 通过（initialize 协商 `2024-11-05`；无状态服务无 session id；后续 `MCP-Protocol-Version` 携带；`tools/list` 9 个工具；无认证 401；Accept 仅 `text/plain` 406） | 通过（PA/PB 同路径各写各的 R17/W29 且互不可见；G 对 A 写、B 读，B 写 G 返回工具错误且 G 无新文件；跨项目 404 不返回正文） | 通过（激活 A2 后新轮使用 A2（Memora `last_used_at` 晚于 A1 撤销）；P/Q 并发互不串用；撤销 A1 后 P 仍可读；手动切回 A1 被拒 422；退役 A2 后新轮在取密前 409、模型桩零请求；重签发 A3 恢复仍为 PA） | 通过（运行后实例数据目录 81 个文件无明文令牌；切回 Basic 后 Memora 绑定清空、工具清单无 Memora 残留、原 Basic 项目配置与笔记正文保持；端点误改陷阱主机 0 请求；回退副本演练旧版本可读） | **通过**。证据：本轮 T16 交接记录（隔离实例 Coda `18012` / Memora `28787` / 模型桩 `18900`；10 步调用表断言 21+23 项，脚本复核通过；另有端点误改 16 项断言、`bash scripts/test.sh -rs` 1862 passed / 8 skipped） |
-| CLI HTTP，按实际版本增行 | 未执行 | 未执行 | 未执行 | 未执行 | 未执行 | **未执行**：宿主机虽有桌面版安装目录内的 `claude` 2.1.353 / `codex` 0.179.0 / `qwen` 0.30.8，但不在专用测试环境、无对应模型凭据；按 §0.1.5 不操作宿主登录态与真实账号，未做「注入候选能力声明的真实二进制集成测试」。该组合在代码层保持 `unknown`（被 `check_selections` 硬阻断），未开放。 |
+| CLI HTTP，按实际版本增行 | 单测通过；真机未执行 | 单测通过；真机未执行 | 单测通过；真机未执行 | 单测通过；真机未执行 | 单测通过；真机未执行 | **单测通过，真机待实测**：`claude-code` / `codex` / `deepseek-harness` / `codebuddy-cli` 已按 [cli-mcp-identity-plan.md](cli-mcp-identity-plan.md) 声明 HTTP + 独立身份 `supported`（全平台子进程环境变量交付、磁盘零明文；`McpMount.secret_free_files`），`backend/tests/test_mcp_cli_identity.py` 覆盖能力矩阵 / 环境变量计划 / 四内核物化（含 `os.name="nt"` 模拟）/ `build_invocation` 注入与防劫持 / 辅助运行 / 权限边界 / 明文扫描兜底 / 任务卡二次重渲染 / 共享服务回归 / API 绑定端到端 / 严格写盘阻断 / DSH 必需项防御 / 非 Bearer 头渲染 / 真实生产选择路径共 55 项，MCP 相关子集回归通过。**真机端到端冒烟（真实 CLI 版本展开环境变量并调通 Memora 工具、全盘零明文核查）未执行**：宿主机虽有桌面版安装目录内的 `claude` 2.1.353 / `codex` 0.179.0 / `qwen` 0.30.8，但不在专用测试环境、无对应模型凭据，且未安装 DeepSeek Harness / CodeBuddy；按 §0.1.5 不操作宿主登录态与真实账号，按 `cli-mcp-identity-plan.md` §5.3 / §5.3.1 逐内核实测（可用 `scripts/verify_cli_mcp_identity.py` 自动生成汇总表）后才可报告该组合真机可用。 |
 | 远程设备，按实际版本增行 | 未执行 | 未执行 | 未执行 | 未执行 | 未执行 | **未执行（对外暂不放行，不宣称支持）**：没有已配对测试设备，跨设备真实可达性未验证。代码层沿用 T14 的执行方本机内核能力校验（`McpScenario.REMOTE` 未额外拦截，也没有把远程设备归入 `unknown`）；T14 覆盖的协作节点并发、召唤、IM、设备点名与旧设备续聊由模拟测试验证（`test_mcp_execution_paths.py` 等，MCP 相关子集 314 passed）。因未实测，对外暂不放行、不宣称支持。 |
 | 未支持内核的拒绝路径（Coda `78cc5b8` + T16 索引修复（提交 `0f58acd`） / macOS arm64） | 不适用 | 应在取密前拒绝 | 不适用 | 不适用 | 通过（清理与回退同进程内组合） | **通过**：以 `doubao-cli`、`custom-cli` 尝试绑定 Memora 独立身份均返回 422「不支持 MCP…」，Memora 服务端请求计数未变化（取密与核验前拒绝）；进程内内核（`openai-harness` 及其派生的自建 OpenAI 兼容内核）的 `mcp_compatibility` 只对 HTTP + Bearer + tools 返回 `supported`。 |
 
@@ -710,6 +713,6 @@ git status --short
 3. **隔离实例**：空库实例与由 `7f21539` 旧代码生成、停服后整目录复制的旧库副本分别启动两次：表 34 张（新增 `mcp_identities` / `mcp_identity_credentials`）、索引 83 条（新增 8 条含 3 条条件唯一索引与 `ix_agent_mcp_servers_identity_id`）、外键齐全、内置 MCP 每用户 3→4（新增 `memora`，默认停用、`endpoint_revision=1`）、旧网关/MCP 密文原样且可经接口回读掩码、旧分配顺序不变、Basic 选择（`memory_enabled/memory_mode` 与默认 `memory_provider=basic_memory`）保留、重复启动无重复播种。旧接口（新增/编辑/停用共享服务、rescan、旧 `mcp_ids` 分配）回归可用。启动日志中的 `Basic Memory 尚未安装` 告警是宿主未装 `bm` 的预期降级。
 4. **真机 Memora 联调**（`16.2`）：隔离 Memora 测试实例（临时数据目录 + 复制引擎 runtime）上创建独立测试账号、研究助手/写作助手两个 Agent（私有项目 PA/PB）、凭据 A1/A2/B1 与共享项目 G（A 写、B 读）。按 §16.2.4 十步表逐项验证（P/Q 各用独立新对话、每轮新路径 `verify/<tag>/same.md`、P/Q 同轮同路径）：身份核验与 REST 私有 ID 一致、MCP 协商与工具清单、私有/共享权限、跨项目 404、sha256 冲突、A2 激活后生效切钥（Memora 侧 A2 `last_used_at` 更新且晚于 A1 撤销时间）、A1 撤销后 P 仍可读、手动切回 A1 被拒、退役 A2 后新轮在模型请求前阻断且不自动换钥、重签发 A3 恢复、解绑切回 Basic 后工具无残留且 Basic 原项目/笔记保持原状（Basic Memory 自动补 frontmatter，正文与标记不变）。
 5. **恢复演练**（`16.3`）：新凭据错误（B1 加给 A 409 主体不符；撤销后切回旧钥 422；Coda 本地退役不影响上游令牌仍有效）；端点误改（陷阱主机 `127.0.0.1:28788` 全程 0 请求，端点版本 1→2→3，旧身份 `endpoint_changed`，解绑→清理旧身份→确认地址重新录入并重验后恢复 PB）；单智能体切回旧库（见第 4 点末尾）；整体版本回退（仅在副本用升级前一致性备份 + 匹配 `secret.key` 启动旧代码 `7f21539`：旧智能体、知识库选择、旧 MCP 顺序、网关掩码、对话读写均可用；另验证旧代码直接接管升级后数据库会看不到身份/凭据管理并漏识别 `memora` 内置项，故禁止直接接管）。
-6. **未执行项**：真实 CLI 组合（代码层 `unknown` 硬阻断）、远程配对设备跨机验证（未实测，对外暂不放行；代码层沿用执行方本机内核能力校验，未额外拦截）、桌面 Electron 壳的一体化启动（仅验证 Web 入口 `/`、`/m/` 与 PWA 静态产物可访问，以及重启后配置持久化）；真实浏览器交互点击未做（环境无浏览器自动化设施），T10/T11/T13 通过接口流程与既有 pytest 覆盖。
+6. **未执行项**：真实 CLI 组合真机端到端冒烟（四个内核的代码与单测已按 `cli-mcp-identity-plan.md` 补齐，配置物化与能力声明有单测，但真实二进制展开环境变量并调通 Memora 工具、全盘零明文核查未做）、远程配对设备跨机验证（未实测，对外暂不放行；代码层沿用执行方本机内核能力校验，未额外拦截）、桌面 Electron 壳的一体化启动（仅验证 Web 入口 `/`、`/m/` 与 PWA 静态产物可访问，以及重启后配置持久化）；真实浏览器交互点击未做（环境无浏览器自动化设施），T10/T11/T13 通过接口流程与既有 pytest 覆盖。
 
 **最终交接**写明已完成的任务号、可用组合、用户从哪里配置、哪些行为沿用旧版、失败时如何恢复，以及尚未验证的限制。不得只给一句“所有测试通过”。

@@ -257,14 +257,21 @@ Codex `-c` 覆盖），为空 = 不干预。
 - **唯一能力判据**：`AgentDefinition.mcp_compatibility(transport, auth_mode)`，默认 `unknown`，
   只有实测组合才声明 `supported`（进程内内核 `openai-harness` 及其派生的自建 OpenAI 兼容
   内核目前只验证 HTTP + Bearer + tools；`openai-harness` 本身 `selectable=False`，用户新建
-  智能体时选到的是自建 OpenAI 兼容内核）。
+  智能体时选到的是自建 OpenAI 兼容内核；四个 CLI 内核 `claude-code` / `codex` /
+  `deepseek-harness` / `codebuddy-cli` 声明 HTTP + 独立身份 `supported`，统一走
+  「子进程环境变量交付 + 磁盘零明文」——配置文件只写 `${CODA_MCP_BEARER_n}` /
+  ``!!js '`Bearer ${process.env.CODA_MCP_BEARER_n}`'`` / `bearer_token_env_var`，
+  令牌明文只进 `Invocation.env`，并声明 `McpMount.secret_free_files=True`；框架仍逐字节扫描
+  落盘文件，发现明文立即 409）。
   分配、换内核、运行、接口读模型都问它，禁止各处维护内核清单。
 - **与知识库一致**：Memora 内置项的 `memory_provider=memora`，智能体 `memory_enabled/provider`
   与 MCP 绑定是同一份分配事实；`PATCH /api/agents/{id}` 与 `PUT /api/agents/{id}/mcp-servers`
   两条写入口共用一个事务，带 `expected_revision` 乐观锁与 `confirm_memory_switch` 确认；
   旧的 `mcp_ids` 请求不得新建、换绑或隐式删除身份。
 - **密钥**：凭据密文、env / headers 都只经 `app/security.py`；接口只回掩码；事件、日志、
-  提示词与测试输出不得出现令牌或 `Authorization` 原值。
+  提示词与测试输出不得出现令牌或 `Authorization` 原值。CLI 独立身份的令牌明文只经
+  `Invocation.env`（`agents/mcp.py:plan_required_http_env` 生成的确定性变量名）交付，
+  落盘配置只留占位符；`secret_free_files` 只是适配器声明，不是放开扫描的开关。
 
 ---
 

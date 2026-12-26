@@ -634,7 +634,9 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
   身份：每轮只解析一枚 `active` 凭据（不轮询、不因失败借用其它凭据），没有可用凭据时在取密前
   以配置错误阻断；能否使用该组合只看适配器的 `mcp_compatibility(transport, auth_mode)`
   （默认 `unknown`，进程内内核 `openai-harness` 及其派生的自建 OpenAI 兼容内核只对
-  HTTP + Bearer + tools 声明 `supported`）。身份与凭据
+  HTTP + Bearer + tools 声明 `supported`；四个 CLI 内核 `claude-code` / `codex` /
+  `deepseek-harness` / `codebuddy-cli` 对 HTTP + 独立身份声明 `supported`，见下文
+  「独立身份的磁盘零明文交付」）。身份与凭据
   值只经 `app/security.py` 加密，接口只回掩码。
   `builtin_key` 为空的则是用户在「MCP」页新建的，可编辑 / 停用 / 删除。
   `type_id` 非空（`source_kind=user`）是从某个内核自己的配置里只读扫出来的，**只能分配给同内核**
@@ -658,6 +660,20 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
   技能与 MCP **共用同一个「家」**（`AgentContext.home_dir`）：同一个隔离目录里既有分配到的技能，
   也有分配到的 MCP 声明，每次运行重建，取消分配即立刻消失。（只把配置写进工作目录的内核
   没有这个家，框架不会凭空给它建一个空目录。）
+- **独立身份的磁盘零明文交付（`McpMount.secret_free_files`）**：CLI 内核挂载必需的 HTTP 独立身份
+  连接时，不再把令牌写进含密文件（`sensitive_files`），而是只在配置文件里写环境变量占位符，
+  令牌明文由 `build_invocation` 注入子进程 `Invocation.env`：
+  `agents/mcp.py:plan_required_http_env` 是纯函数，只按「`required=True` 且 `transport == "http"`」
+  的服务器顺序生成确定性映射 `CODA_MCP_BEARER_<idx>`（值为**裸令牌**，不含 `Bearer ` 前缀）与
+  `CODA_MCP_HEADER_<idx>_<hidx>`（非 Bearer 请求头 / 非 Bearer 形式的 Authorization，完整值），
+  不受任务进度卡 / Basic Memory / 共享服务增删影响；适配器在 `effective_env` 之后覆盖注入，
+  防止用户 `options["env"]` 劫持同名变量。适配器用 `McpMount.secret_free_files=True` 声明
+  「本轮落盘文件不含明文密钥」，框架因此不要求 `sensitive_files`，缺少 POSIX 权限位的 Windows
+  也能开放 CLI 独立身份；**零信任兜底不降级**——仍对全部落盘文件做逐字节明文密钥扫描，
+  一旦发现泄露立刻 409 阻断写入，且仍禁止 CLI 独立身份写入 `workspace_files`。
+  已开放的四个内核：`claude-code` / `codebuddy-cli` 用 `Bearer ${CODA_MCP_BEARER_n}`、
+  `deepseek-harness` 用 ``!!js '`Bearer ${process.env.CODA_MCP_BEARER_n}`'``、
+  `codex` 用 `bearer_token_env_var = "CODA_MCP_BEARER_n"`；其余 CLI 内核保持 `unknown`。
 - **进程内内核（`openai-harness` 及其派生的自建 OpenAI 兼容内核）**：每次运行在
   `definition.stream()` 里建一个 `McpPool`，
   在第一次模型请求前并行连接所有服务器并汇总工具（`mcp__<slug>__<tool>`），运行结束 / 取消时

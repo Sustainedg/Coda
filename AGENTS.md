@@ -309,6 +309,11 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
   技能与 MCP 共用同一个隔离目录。`sensitive_files` 列出**含密**产物（`files` 里的相对路径）：
   框架用更严的口径写它们（目录 0700、文件 0600、同目录私有临时文件 + 原子替换），
   并登记进本轮清理记录；没声明的 `files` 仍按旧口径写（写完改权限、失败只告警）。
+  `secret_free_files=True` 是适配器的相反声明：必需独立身份的令牌改走**子进程环境变量**
+  （`agents/mcp.py:plan_required_http_env` 生成确定性的 `CODA_MCP_BEARER_<idx>` /
+  `CODA_MCP_HEADER_<idx>_<hidx>`，只按「必需 + HTTP」服务器编号，适配器在 `effective_env`
+  之后覆盖注入），落盘 `files` 只写占位符、不含明文，因此全平台（含 Windows）可开放 CLI
+  独立身份；框架**仍**对全部落盘文件逐字节扫描明文密钥，发现泄露立刻 409（声明不是放开扫描）。
 - 适配器钩子：`discover_mcp_servers()`（只读扫描本机已有的 MCP 配置，尽力而为、不得抛错）与
   `mcp_mount(ctx)`（返回 `None` 表示该内核不支持 MCP）。解析 / 渲染的共享工具（JSON / TOML 两种
   形状、`safe_slug`）在 `agents/mcp.py`；**「哪个内核把配置放哪、长什么形状」是适配器的知识**，

@@ -18,6 +18,7 @@ from ..base import (
     ConfigField,
     FieldType,
     Invocation,
+    McpCompatibility,
     Runtime,
     RuntimeAccount,
     RuntimeProvisioner,
@@ -36,7 +37,14 @@ from ..events import (
     tool_result,
     usage,
 )
-from ..mcp import McpMount, McpServerSpec, parse_toml_servers, render_toml_servers, strip_toml_table
+from ..mcp import (
+    McpMount,
+    McpServerSpec,
+    parse_toml_servers,
+    plan_required_http_env,
+    render_toml_servers,
+    strip_toml_table,
+)
 from ..registry import register_agent
 from ..skills import (
     MARKET_SOURCE,
@@ -387,16 +395,35 @@ class CodexAgent(AgentDefinition):
 
         技能物化会把本机 config.toml 原样带进隔离目录（登录态与自定义供应商都靠它），
         这里再写一遍：剥掉本机自带的 ``[mcp_servers.*]``，追加分配到的那些。
+        必需 HTTP 服务器的身份令牌只写出 ``bearer_token_env_var = "CODA_MCP_BEARER_n"``
+        （环境变量名本身，不是令牌）：令牌由 build_invocation 注入子进程环境变量。
         """
         try:
             base = (codex_home() / "config.toml").read_text(encoding="utf-8")
         except OSError:
             base = ""
         content = strip_toml_table(base, table=_MCP_TABLE)
-        sections = render_toml_servers(ctx.mcp_servers, table=_MCP_TABLE)
+        plan = plan_required_http_env(ctx.mcp_servers)
+        sections = render_toml_servers(ctx.mcp_servers, table=_MCP_TABLE, env_plan=plan)
         if sections:
             content = f"{content}\n{sections}" if content else sections
-        return McpMount(home_name="codex-home", files={"config.toml": content})
+        return McpMount(
+            home_name="codex-home",
+            files={"config.toml": content},
+            secret_free_files=any(spec.required for spec in ctx.mcp_servers),
+        )
+
+    def mcp_compatibility(self, transport: str, auth_mode: str) -> McpCompatibility:
+        """Codex CLI 支持 HTTP + Bearer 独立身份（bearer_token_env_var，磁盘零明文）。"""
+        base = super().mcp_compatibility(transport, auth_mode)
+        if base.status == "unsupported" or auth_mode in ("shared", "none"):
+            return base
+        if transport == "http":
+            return McpCompatibility("supported")
+        return McpCompatibility(
+            "unknown",
+            f"Codex CLI 还没有验证过「{transport} + 独立身份」的组合",
+        )
 
     def build_invocation(self, ctx: AgentContext) -> Invocation:
         if self._transport(ctx) == _TRANSPORT_EXEC:
@@ -453,6 +480,9 @@ class CodexAgent(AgentDefinition):
             prompt = f"{ctx.system_prompt}\n\n---\n\n{prompt}"
 
         env = self.effective_env(ctx)
+        # 独立身份凭据只经环境变量交付（覆盖同名用户变量，防止被 options["env"] 劫持）。
+        if not ctx.auxiliary:
+            env.update(plan_required_http_env(ctx.mcp_servers or []).env_values)
         env.setdefault("CODEX_DISABLE_TELEMETRY", "1")
         if ctx.home_dir:
             # 严格仅分配：Codex 只从隔离 CODEX_HOME 的 skills/ 读取技能。
@@ -471,6 +501,9 @@ class CodexAgent(AgentDefinition):
         argv += [str(a) for a in as_list(ctx.option("extra_args") or [])]
 
         env = self.effective_env(ctx)
+        # 独立身份凭据只经环境变量交付（覆盖同名用户变量，防止被 options["env"] 劫持）。
+        if not ctx.auxiliary:
+            env.update(plan_required_http_env(ctx.mcp_servers or []).env_values)
         env.setdefault("CODEX_DISABLE_TELEMETRY", "1")
         if ctx.home_dir:
             env["CODEX_HOME"] = ctx.home_dir

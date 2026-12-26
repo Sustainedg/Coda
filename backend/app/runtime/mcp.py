@@ -2604,7 +2604,11 @@ async def prepare_mcp_home(
     # （例如 Gemini CLI）不需要这个目录，凭空建一个空目录会被 note_fresh_home
     # 误判成「新家」而清掉会话。
     required_cli = definition.runtime == Runtime.CLI and any(s.required for s in ctx.mcp_servers)
-    if required_cli and (not mount.files or not mount.sensitive_files or mount.workspace_files):
+    if required_cli and (
+        not mount.files
+        or (not mount.sensitive_files and not mount.secret_free_files)
+        or mount.workspace_files
+    ):
         raise McpError("独立身份必须使用内核专用的受管配置，拒绝写入工作目录", status_code=409)
     # 空分配也要回收崩溃遗留，不能让本轮因清理而失去原有会话。
     if not mount.files and not ctx.home_dir:
@@ -2645,7 +2649,11 @@ async def prepare_mcp_home(
         secret_files = {
             rel: content for rel, content in mount.files.items() if rel in sensitive
         }
-        if required_cli and (not sensitive or mount.workspace_files):
+        if required_cli and (
+            not mount.files
+            or (not sensitive and not mount.secret_free_files)
+            or mount.workspace_files
+        ):
             raise McpError("重渲染后缺少安全的身份配置落点，拒绝启动", status_code=409)
         if plain_files and any(
             value in content
@@ -2662,7 +2670,12 @@ async def prepare_mcp_home(
         async with mcp_secrets.home_guard(home, record=cleanup if sensitive else None):
             # 上一轮遗留的含密产物先清掉：清不掉就不许复用这个目录。
             warnings += mcp_secrets.clear_leftovers(home)
-            warnings += _write_files(home, plain_files, label="内核配置")
+            warnings += _write_files(
+                home,
+                plain_files,
+                label="内核配置",
+                strict=bool(required_cli and mount.secret_free_files),
+            )
             if secret_files:
                 assert cleanup is not None
                 warnings += mcp_secrets.write_managed_files(
@@ -2685,20 +2698,48 @@ async def prepare_mcp_home(
     return [*mount.notes, *warnings]
 
 
-def _write_files(base: Path, files: Mapping[str, str], *, label: str) -> list[str]:
-    """把「相对路径 → 内容」写进某个目录（内容可能含密钥，一律收紧权限）。"""
+def _write_files(
+    base: Path,
+    files: Mapping[str, str],
+    *,
+    label: str,
+    strict: bool = False,
+) -> list[str]:
+    """把「相对路径 → 内容」写进某个目录（内容可能含密钥，一律收紧权限）。
+
+    ``strict=True`` 用于「落盘文件承载必需独立身份配置」的场景：路径不安全、任一级
+    包含软链接或写入失败时**直接抛错**（409 / 500），绝不静默降级成告警后带着缺失或
+    旧配置启动。普通配置保持默认 ``strict=False``：写完改权限、失败只告警。
+    """
     warnings: list[str] = []
     for relative, content in (files or {}).items():
         target_rel = safe_relative(relative)
         if target_rel is None:
+            if strict:
+                raise McpError(f"{label}的写入路径不安全，拒绝启动", status_code=409)
             warnings.append(f"{label}的写入路径不安全，已跳过：{relative}")
             continue
         target = base / target_rel
+        if strict:
+            # 检查 base 到目标路径各级及目标文件本身是否存在软链接。
+            current = base
+            if current.is_symlink():
+                raise McpError(f"{label}的写入路径包含软链接，拒绝启动", status_code=409)
+            for part in target_rel.parts:
+                current = current / part
+                if current.is_symlink():
+                    raise McpError(
+                        f"{label}的写入路径包含软链接，拒绝启动", status_code=409
+                    )
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
             os.chmod(target, 0o600)
         except OSError as exc:
+            if strict:
+                raise McpError(
+                    f"写入{label}失败，请检查隔离目录权限与磁盘空间", status_code=500
+                ) from None
             warnings.append(f"写入{label} {relative} 失败：{exc}")
     return warnings
 

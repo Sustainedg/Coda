@@ -16,6 +16,7 @@ from ..base import (
     ConfigField,
     FieldType,
     Invocation,
+    McpCompatibility,
     Runtime,
     RuntimeProvisioner,
 )
@@ -38,6 +39,7 @@ from ..mcp import (
     McpMount,
     McpServerSpec,
     parse_json_servers,
+    plan_required_http_env,
     to_json_config,
 )
 from ..registry import register_agent
@@ -551,10 +553,26 @@ class ClaudeCodeAgent(AgentDefinition):
                 notes.append(
                     f"工作目录自带的 {project} 不会生效（本次运行只认平台分配到的 MCP 服务器）"
                 )
+        # 必需 HTTP 服务器的身份令牌只以 ``${CODA_MCP_BEARER_n}`` 占位符出现在配置文件里，
+        # 明文由 build_invocation 注入子进程环境变量：磁盘上不留一个令牌字符。
+        plan = plan_required_http_env(ctx.mcp_servers)
         return McpMount(
             home_name="claude-home",
-            files={_MCP_FILE: to_json_config(ctx.mcp_servers)},
+            files={_MCP_FILE: to_json_config(ctx.mcp_servers, env_plan=plan)},
             notes=notes,
+            secret_free_files=any(spec.required for spec in ctx.mcp_servers),
+        )
+
+    def mcp_compatibility(self, transport: str, auth_mode: str) -> McpCompatibility:
+        """Claude Code CLI 支持 HTTP + Bearer 独立身份（环境变量展开，磁盘零明文）。"""
+        base = super().mcp_compatibility(transport, auth_mode)
+        if base.status == "unsupported" or auth_mode in ("shared", "none"):
+            return base
+        if transport == "http":
+            return McpCompatibility("supported")
+        return McpCompatibility(
+            "unknown",
+            f"Claude Code 还没有验证过「{transport} + 独立身份」的组合",
         )
 
     # -- 构造启动命令 --------------------------------------------------------
@@ -613,6 +631,9 @@ class ClaudeCodeAgent(AgentDefinition):
 
         env = self.effective_env(ctx)
         self._apply_auth_style(env, ctx)
+        # 独立身份凭据只经环境变量交付（覆盖同名用户变量，防止被 options["env"] 劫持）。
+        if not ctx.auxiliary:
+            env.update(plan_required_http_env(ctx.mcp_servers or []).env_values)
         # 原生压缩：把平台上限 / 阈值翻成 Claude Code 的环境变量，让内核按同一口径自己压。
         # 用户显式设了 --autocompact 时不覆盖（那是更明确的意图）。
         if options.get("autocompact") in (None, ""):
@@ -630,9 +651,12 @@ class ClaudeCodeAgent(AgentDefinition):
             env["CLAUDE_CONFIG_DIR"] = ctx.home_dir
             env.setdefault("CLAUDE_CODE_DISABLE_BUNDLED_SKILLS", "1")
             # 严格仅分配：MCP 也只认平台写下的那份配置（见 mcp_mount）。
-            mcp_file = Path(ctx.home_dir) / _MCP_FILE
-            if mcp_file.is_file():
-                argv += ["--mcp-config", str(mcp_file), "--strict-mcp-config"]
+            # 辅助运行（自动起标题等）跳过 prepare_mcp_home，不会注入身份环境变量，
+            # 绝不能去读上一轮留下的占位符配置（否则 ${VAR} 展开失败或为空）。
+            if not ctx.auxiliary:
+                mcp_file = Path(ctx.home_dir) / _MCP_FILE
+                if mcp_file.is_file():
+                    argv += ["--mcp-config", str(mcp_file), "--strict-mcp-config"]
         return Invocation(
             argv=argv,
             env=env,

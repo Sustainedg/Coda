@@ -328,8 +328,17 @@ async def test_catalog_reports_identity_support(auth_client: httpx.AsyncClient):
     assert supported.status_code == 200
     assert supported.json()["identity_support"] == "supported"
 
+    # 四个已开放的 CLI 内核从目录接口角度同样报告 supported。
+    for type_id in ("claude-code", "codex", "deepseek-harness", "codebuddy-cli"):
+        cli = await auth_client.get(
+            "/api/mcp-servers", params={"type_id": type_id},
+            headers=auth_headers(world.token),
+        )
+        assert cli.status_code == 200, type_id
+        assert cli.json()["identity_support"] == "supported", type_id
+
     unknown = await auth_client.get(
-        "/api/mcp-servers", params={"type_id": "claude-code"},
+        "/api/mcp-servers", params={"type_id": "qwen-cli"},
         headers=auth_headers(world.token),
     )
     assert unknown.json()["identity_support"] == "unknown"

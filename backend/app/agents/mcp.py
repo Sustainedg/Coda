@@ -102,6 +102,74 @@ class McpMount:
     #: 框架据此用更严的权限与原子替换写这些文件（含密产物）。
     #: 进程内清单不在这里列（它本来就不含密钥）。
     sensitive_files: tuple[str, ...] = ()
+    #: 适配器声明：本轮存在必需的独立身份连接，但**所有**身份凭据都通过
+    #: 子进程环境变量交付（``build_invocation`` 注入 ``Invocation.env``），
+    #: 落盘的 ``files`` 本身不含任何明文密钥 —— 框架因此不要求 ``sensitive_files``，
+    #: 也就能在缺少 POSIX 权限位的 Windows 上开放 CLI 独立身份。
+    #: 声明为 ``True`` 后框架仍会对全部落盘文件做逐字节明文密钥扫描，
+    #: 一旦发现泄露立刻 409 阻断写入（零信任兜底不降级）。
+    secret_free_files: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RequiredHttpEnvPlan:
+    """必需 HTTP MCP 服务器的环境变量交付计划（磁盘零明文）。
+
+    * ``bearer_vars``：``{slug: ENV_NAME}``，记录 ``Authorization: Bearer <token>``
+      对应的裸令牌环境变量名（环境变量值不含 ``Bearer `` 前缀）；
+    * ``header_vars``：``{slug: {HeaderName: ENV_NAME}}``，记录其它请求头（或非 Bearer
+      形式的 Authorization）对应的完整值环境变量名；
+    * ``env_values``：``{ENV_NAME: 明文值}``，仅注入子进程 ``Invocation.env``，绝不落盘。
+    """
+
+    bearer_vars: dict[str, str] = field(default_factory=dict)
+    header_vars: dict[str, dict[str, str]] = field(default_factory=dict)
+    env_values: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def active(self) -> bool:
+        """本轮是否存在需要环境变量交付的身份凭据。"""
+        return bool(self.bearer_vars or self.header_vars)
+
+
+def plan_required_http_env(specs: Iterable[McpServerSpec]) -> RequiredHttpEnvPlan:
+    """为必需的 HTTP MCP 服务器生成确定性的环境变量映射（纯函数、无状态）。
+
+    仅按 ``required=True`` 且 ``transport == "http"`` 的服务器顺序编号，
+    不受可选服务（任务进度卡、Basic Memory、共享服务）增删的影响；
+    ``mcp_mount`` 与 ``build_invocation`` 各自调用本函数可得到完全一致的变量名。
+    """
+    bearer_vars: dict[str, str] = {}
+    header_vars: dict[str, dict[str, str]] = {}
+    env_values: dict[str, str] = {}
+    required_index = 0
+    for spec in specs or ():
+        if not spec.required or spec.transport != "http":
+            continue
+        header_index = 0
+        for key, raw_value in (spec.headers or {}).items():
+            value = str(raw_value or "").strip()
+            if not value:
+                continue
+            if key.lower() == "authorization":
+                scheme, sep, rest = value.partition(" ")
+                if sep and scheme.lower() == "bearer" and rest.strip():
+                    var = f"CODA_MCP_BEARER_{required_index}"
+                    bearer_vars[spec.slug] = var
+                    # 内核拿环境变量自己拼 ``Bearer `` 前缀：这里必须存**裸令牌**，
+                    # 否则请求头会变成 ``Bearer Bearer <token>`` 导致 401。
+                    env_values[var] = rest.strip()
+                    continue
+            var = f"CODA_MCP_HEADER_{required_index}_{header_index}"
+            header_vars.setdefault(spec.slug, {})[key] = var
+            env_values[var] = value
+            header_index += 1
+        required_index += 1
+    return RequiredHttpEnvPlan(
+        bearer_vars=bearer_vars,
+        header_vars=header_vars,
+        env_values=env_values,
+    )
 
 
 # --- 解析（内核配置 → 统一描述）---------------------------------------------
@@ -213,12 +281,21 @@ def _as_list(raw: Any) -> list[Any]:
 # --- 格式化（统一描述 → 内核配置）-------------------------------------------
 
 
-def to_json_servers(specs: Iterable[McpServerSpec]) -> dict[str, dict[str, Any]]:
-    """内核通用的 ``mcpServers`` JSON 形状（Claude Code 与 Gemini CLI 都吃这一份）。"""
-    return {spec.slug: to_json_entry(spec) for spec in specs}
+def to_json_servers(
+    specs: Iterable[McpServerSpec], *, env_plan: RequiredHttpEnvPlan | None = None
+) -> dict[str, dict[str, Any]]:
+    """内核通用的 ``mcpServers`` JSON 形状（Claude Code 与 Gemini CLI 都吃这一份）。
+
+    ``env_plan`` 非空时，必需 HTTP 服务器的 Bearer / 其余请求头渲染成
+    ``${ENV_NAME}`` 占位符（磁盘零明文）；不传时保持原样（含明文）。
+    """
+    return {spec.slug: to_json_entry(spec, env_plan=env_plan) for spec in specs}
 
 
-def to_json_entry(spec: McpServerSpec) -> dict[str, Any]:
+def to_json_entry(
+    spec: McpServerSpec, *, env_plan: RequiredHttpEnvPlan | None = None
+) -> dict[str, Any]:
+    """把一条服务器写成内核 JSON 配置里的一项（可选地按环境变量计划脱密）。"""
     if spec.transport == "stdio":
         entry: dict[str, Any] = {"command": spec.command or "", "args": list(spec.args)}
         if spec.env:
@@ -226,17 +303,38 @@ def to_json_entry(spec: McpServerSpec) -> dict[str, Any]:
         return entry
     entry = {"type": "sse" if spec.transport == "sse" else "http", "url": spec.url or ""}
     if spec.headers:
-        entry["headers"] = dict(spec.headers)
+        bearer_var = env_plan.bearer_vars.get(spec.slug) if env_plan else None
+        header_map = (env_plan.header_vars.get(spec.slug) or {}) if env_plan else {}
+        rendered: dict[str, str] = {}
+        for key, value in spec.headers.items():
+            if bearer_var and key.lower() == "authorization":
+                rendered[key] = f"Bearer ${{{bearer_var}}}"
+            elif key in header_map:
+                rendered[key] = f"${{{header_map[key]}}}"
+            else:
+                rendered[key] = value
+        entry["headers"] = rendered
     return entry
 
 
-def to_json_config(specs: Iterable[McpServerSpec], *, key: str = "mcpServers") -> str:
+def to_json_config(
+    specs: Iterable[McpServerSpec],
+    *,
+    key: str = "mcpServers",
+    env_plan: RequiredHttpEnvPlan | None = None,
+) -> str:
     """一整个内核配置文件的 JSON 文本（``{"mcpServers": {...}}``）。"""
-    return json.dumps({key: to_json_servers(specs)}, ensure_ascii=False, indent=2) + "\n"
+    return (
+        json.dumps({key: to_json_servers(specs, env_plan=env_plan)}, ensure_ascii=False, indent=2)
+        + "\n"
+    )
 
 
 def render_toml_servers(
-    specs: Iterable[McpServerSpec], *, table: str = "mcp_servers"
+    specs: Iterable[McpServerSpec],
+    *,
+    table: str = "mcp_servers",
+    env_plan: RequiredHttpEnvPlan | None = None,
 ) -> str:
     """把服务器渲染成 TOML 片段（Codex 的 ``[mcp_servers.<name>]``）。
 
@@ -255,10 +353,27 @@ def render_toml_servers(
                 lines += [f"{_toml_string(k)} = {_toml_string(v)}" for k, v in spec.env.items()]
         else:
             lines.append(f"url = {_toml_string(spec.url or '')}")
-            if spec.headers:
+            bearer_var = env_plan.bearer_vars.get(spec.slug) if env_plan else None
+            header_map = dict((env_plan.header_vars.get(spec.slug) or {}) if env_plan else {})
+            if bearer_var:
+                # Codex 的 ``bearer_token_env_var``：值是**环境变量名**，内核自己
+                # 从子进程 env 读取裸令牌并拼 ``Bearer `` 前缀。
+                lines.append(f"bearer_token_env_var = {_toml_string(bearer_var)}")
+            static_headers = {
+                k: v
+                for k, v in (spec.headers or {}).items()
+                if not (bearer_var and k.lower() == "authorization") and k not in header_map
+            }
+            if static_headers:
                 lines.append(f"[{head}.http_headers]")
                 lines += [
-                    f"{_toml_string(k)} = {_toml_string(v)}" for k, v in spec.headers.items()
+                    f"{_toml_string(k)} = {_toml_string(v)}" for k, v in static_headers.items()
+                ]
+            if header_map:
+                # 非 Bearer 形式的头走 ``env_http_headers``：值同样是环境变量名。
+                lines.append(f"[{head}.env_http_headers]")
+                lines += [
+                    f"{_toml_string(k)} = {_toml_string(v)}" for k, v in header_map.items()
                 ]
         chunks.append("\n".join(lines))
     return "\n\n".join(chunks) + ("\n" if chunks else "")

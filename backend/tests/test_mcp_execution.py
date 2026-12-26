@@ -104,9 +104,14 @@ def test_compatibility_is_declared_by_the_kernel():
     assert harness.mcp_compatibility("stdio", "identity").ok is False
     doubao = get_agent("doubao-cli")
     assert doubao.mcp_compatibility("http", "identity").status == "unsupported"
-    claude = get_agent("claude-code")
-    # CLI 内核的独立身份组合还没有实测 → unknown（阻止绑定与运行）。
-    assert claude.mcp_compatibility("http", "identity").status == "unknown"
+    # 四个已开放的 CLI 内核：HTTP + 独立身份声明 supported（环境变量交付、磁盘零明文）。
+    for type_id in ("claude-code", "codex", "deepseek-harness", "codebuddy-cli"):
+        definition = get_agent(type_id)
+        assert definition.mcp_compatibility("http", "identity").status == "supported", type_id
+        assert definition.mcp_compatibility("sse", "identity").status == "unknown", type_id
+    qwen = get_agent("qwen-cli")
+    # 其余 CLI 内核的独立身份组合还没有实测 → unknown（阻止绑定与运行）。
+    assert qwen.mcp_compatibility("http", "identity").status == "unknown"
 
 
 async def test_unsupported_kernel_is_rejected_before_decrypt(
@@ -143,7 +148,7 @@ async def test_unknown_combination_is_rejected(auth_client: httpx.AsyncClient, m
     async with SessionLocal() as session:
         row = await session.get(AgentProfile, profile.id)
         assert row is not None
-        row.type_id = "claude-code"
+        row.type_id = "qwen-cli"
         session.add(row)
         await session.commit()
     decrypts: list[int] = []
@@ -154,7 +159,7 @@ async def test_unknown_combination_is_rejected(auth_client: httpx.AsyncClient, m
 
     monkeypatch.setattr("app.runtime.mcp.decrypt", _count)
     scope, selections = await _selections(owner_id, profile)
-    definition = get_agent("claude-code")
+    definition = get_agent("qwen-cli")
     with pytest.raises(McpError):
         mcp_execution.check_selections(definition, selections)
     assert decrypts == []

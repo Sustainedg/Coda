@@ -779,7 +779,7 @@ async def test_create_reject_duplicate_soft_delete_and_kernel_change(
     # 换到不支持独立身份连接的内核：409 且不静默切换身份。
     before_change = await _snapshot(agent["id"])
     changed = await _patch_agent(
-        auth_client, token, agent["id"], {"type_id": "claude-code"}
+        auth_client, token, agent["id"], {"type_id": "qwen-cli"}
     )
     assert changed.status_code == 409
     assert await _snapshot(agent["id"]) == before_change

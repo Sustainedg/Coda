@@ -31,6 +31,7 @@ from ..base import (
     ConfigField,
     FieldType,
     Invocation,
+    McpCompatibility,
     Runtime,
     RuntimeProvisioner,
 )
@@ -46,7 +47,7 @@ from ..events import (
     tool_result,
     usage_raw,
 )
-from ..mcp import McpMount, McpServerSpec
+from ..mcp import McpMount, McpServerSpec, plan_required_http_env
 from ..registry import register_agent
 from ..skills import SkillMount, SkillRoot, SkillSpec, scan_skill_roots
 from ..metering import PROTOCOL_DEEPSEEK
@@ -337,11 +338,20 @@ class DeepSeekHarnessAgent(AgentDefinition):
         dsh 的 headless profile 不挂 MCP 管理器，但挂一条 ``dsh-mcp-client``
         只需要在 profile 覆盖层里插入一行。覆盖层每次运行重建；没有服务器时
         写成空列表，避免上一轮的文件残留让取消分配失效。
+
+        必需 HTTP 服务器的身份令牌用 YAML 的 ``!!js`` 标签从 ``process.env`` 读取
+        （``!!js '`Bearer ${process.env.CODA_MCP_BEARER_0}`'``），落盘文件零明文；
+        令牌只经子进程环境变量交付，因此不受 POSIX 权限位限制（Windows 同样可用）。
         """
         rows: list[str] = []
         notes: list[str] = []
         used: set[str] = set()
+        plan = plan_required_http_env(ctx.mcp_servers)
         for index, server in enumerate(ctx.mcp_servers):
+            if server.required and (server.transport != "http" or not server.url):
+                # 必需项不能静默跳过（那会让本轮悄悄少一个必用服务）；
+                # 抛错由 prepare_mcp_home 的 render_mount() 捕获并转成 409。
+                raise ValueError(f"必需的 MCP 服务「{server.name}」配置不完整")
             if server.transport == "sse":
                 notes.append(f"DeepSeek Harness 不支持 SSE 传输，已跳过 MCP「{server.name}」")
                 continue
@@ -364,11 +374,21 @@ class DeepSeekHarnessAgent(AgentDefinition):
                     f"        url: {_scalar(server.url or '')}",
                 ]
                 if server.headers:
+                    bearer_var = plan.bearer_vars.get(server.slug)
+                    header_map = plan.header_vars.get(server.slug) or {}
                     rows.append("        headers:")
-                    rows += [
-                        f"          {_scalar(key)}: {_scalar(value)}"
-                        for key, value in server.headers.items()
-                    ]
+                    for key, value in server.headers.items():
+                        if bearer_var and key.lower() == "authorization":
+                            rows.append(
+                                f"          {_scalar(key)}: !!js "
+                                f"'`Bearer ${{process.env.{bearer_var}}}`'"
+                            )
+                        elif key in header_map:
+                            rows.append(
+                                f"          {_scalar(key)}: !!js process.env.{header_map[key]}"
+                            )
+                        else:
+                            rows.append(f"          {_scalar(key)}: {_scalar(value)}")
             else:
                 rows += [
                     "        transport: stdio",
@@ -388,6 +408,19 @@ class DeepSeekHarnessAgent(AgentDefinition):
             home_name="dsh-home",
             files={_MCP_FILE: content},
             notes=notes,
+            secret_free_files=any(spec.required for spec in ctx.mcp_servers),
+        )
+
+    def mcp_compatibility(self, transport: str, auth_mode: str) -> McpCompatibility:
+        """DeepSeek Harness 支持 HTTP + Bearer 独立身份（!!js 引用环境变量，磁盘零明文）。"""
+        base = super().mcp_compatibility(transport, auth_mode)
+        if base.status == "unsupported" or auth_mode in ("shared", "none"):
+            return base
+        if transport == "http":
+            return McpCompatibility("supported")
+        return McpCompatibility(
+            "unknown",
+            f"DeepSeek Harness 还没有验证过「{transport} + 独立身份」的组合",
         )
 
     # -- 构造启动命令 --------------------------------------------------------
@@ -447,9 +480,12 @@ class DeepSeekHarnessAgent(AgentDefinition):
             overlay = home / _OVERLAY_FILE
             overlay.write_text(self._overlay(ctx, home), encoding="utf-8")
             # launcher 的 --patch 必须排在第一个「它不认识的参数」之前。
-            mcp_patch = home / _MCP_FILE
-            if mcp_patch.is_file():
-                argv += ["--patch", str(mcp_patch)]
+            # 辅助运行跳过 prepare_mcp_home，不会注入身份环境变量：绝不能读上一轮
+            # 留下的占位符配置（process.env 为空时 dsh 会配置校验失败）。
+            if not ctx.auxiliary:
+                mcp_patch = home / _MCP_FILE
+                if mcp_patch.is_file():
+                    argv += ["--patch", str(mcp_patch)]
             argv += ["--patch", str(overlay)]
 
         argv.append("--json")
@@ -467,6 +503,9 @@ class DeepSeekHarnessAgent(AgentDefinition):
         argv.append("-")
 
         env = self.effective_env(ctx)
+        # 独立身份凭据只经环境变量交付（覆盖同名用户变量，防止被 options["env"] 劫持）。
+        if not ctx.auxiliary:
+            env.update(plan_required_http_env(ctx.mcp_servers or []).env_values)
         if home is not None:
             env["DSH_HOME"] = str(home)
             # 隔离共享 agents 根，避免读到本机 ~/.agents 下的技能与指令。

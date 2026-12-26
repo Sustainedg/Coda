@@ -620,8 +620,9 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
   让绑定指向身份而不直接存 Token（独占服务 `exclusive=1` 时 `uq_agent_mcp_exclusive_identity`
   保证一个身份只被一个智能体占用）。接口在 `/api/mcp-servers/{id}/identities` 下
   （列出 / 新建 / 改名停用 / 删除、凭据补录 / 激活 / 退役、显式重验）。换址走
-  `change_endpoint`：需要 `expected_endpoint_revision` 与显式确认，端点版本递增后旧凭据标记
-  `endpoint_changed` 失效，必须解绑并清理旧身份后在新地址重新录入。运行侧只认实际执行者已绑定的
+  `change_endpoint`：需要 `expected_endpoint_revision` 与显式确认，端点版本递增后旧凭据的
+  `verified_revision` 落后于端点版本（身份状态变成 `endpoint_changed` 失效），必须解绑并清理旧身份后
+  在新地址重新录入。运行侧只认实际执行者已绑定的
   身份：每轮只解析一枚 `active` 凭据（不轮询、不因失败借用其它凭据），没有可用凭据时在取密前
   以配置错误阻断；能否使用该组合只看适配器的 `mcp_compatibility(transport, auth_mode)`
   （默认 `unknown`，`openai-harness` 对 HTTP + Bearer + tools 声明 `supported`）。身份与凭据

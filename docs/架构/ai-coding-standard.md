@@ -237,6 +237,31 @@ Codex `-c` 覆盖），为空 = 不干预。
 取消、超时、凭据擦除因此都只有一份实现。服务端反向请求（审批 / 提问）没有人工确认入口时必须
 显式应答（拒绝并告知用户），否则该轮会一直等一个不会到来的答复。
 
+### 4.6 MCP 独立身份（`auth_mode=identity`）契约
+
+- **四层分离**：服务（地址）/ 身份（经过核验的外部主体）/ 凭据（令牌，一枚 active）/ 绑定
+  （`agent_mcp_servers.identity_id` 指向身份）。禁止把 Token 写进服务行、绑定行或智能体配置；
+  服务行对 `identity` 认证只接受 HTTP + Bearer，带 env / headers / command / args 或 URL 秘密一律 422。
+- **声明与核验**：内置项在 `app/builtin_mcp.py` 用 `verification_kind` 声明核验口径
+  （平台内置的 Memora 是 `memora_projects`：只发一次 `GET {origin}/api/agent/v1/projects`，
+  必须恰好一个 `agent_private` 项目作主体标识；失败不回显上游正文与响应头）。
+  核验实现是运行层叶子模块（`runtime/memora_verifier.py`），由 `runtime/mcp_identities.py`
+  的静态工厂表分发；数据库只存稳定标识，不按字符串动态导入。
+- **执行边界**：身份与执行准备的入口是 `runtime/mcp_identities.py` 与 `runtime/mcp_execution.py`，
+  `runtime/mcp.py` 只做门面、不得被它们回导；适配器只消费叶子契约 `agents/mcp.py`。
+  每轮只解析实际执行者绑定的一个身份的一枚 `active` 凭据（不轮询、失败不借用），
+  没有可用凭据 / 地址已变更 / 身份停用等在**取密前**以配置错误阻断；换址必须带
+  `expected_endpoint_revision` 与确认，端点版本递增后旧凭据 `endpoint_changed` 失效。
+- **唯一能力判据**：`AgentDefinition.mcp_compatibility(transport, auth_mode)`，默认 `unknown`，
+  只有实测组合才声明 `supported`（`openai-harness` 目前只验证 HTTP + Bearer + tools）。
+  分配、换内核、运行、接口读模型都问它，禁止各处维护内核清单。
+- **与知识库一致**：Memora 内置项的 `memory_provider=memora`，智能体 `memory_enabled/provider`
+  与 MCP 绑定是同一份分配事实；`PATCH /api/agents/{id}` 与 `PUT /api/agents/{id}/mcp-servers`
+  两条写入口共用一个事务，带 `expected_revision` 乐观锁与 `confirm_memory_switch` 确认；
+  旧的 `mcp_ids` 请求不得新建、换绑或隐式删除身份。
+- **密钥**：凭据密文、env / headers 都只经 `app/security.py`；接口只回掩码；事件、日志、
+  提示词与测试输出不得出现令牌或 `Authorization` 原值。
+
 ---
 
 ## 5. 数据模型与存储演进
@@ -244,6 +269,9 @@ Codex `-c` 覆盖），为空 = 不干预。
 - 关系链：`Gateway → AgentProfile → Conversation → Message`；技能经 `AgentSkill`、凭据经
   `AgentCredential`、MCP 服务器经 `AgentMcpServer` 挂到智能体上（三者都是「编目 / 全局一份 +
   智能体引用」：技能与各内核配置里的 MCP 来自扫描，平台通用 MCP 与凭据来自界面新建）。
+  MCP 独立身份再加两张表：`McpIdentity`（身份，按 `owner_id` 归属）与 `McpIdentityCredential`
+  （凭据，含密文与 `verified_revision`）；新表与新增索引由 `create_all` 建出，
+  条件唯一索引与老库补建索引登记在 `app/db.py` 的 `_REQUIRED_INDEXES`。
 - **多用户归属**：`users` 表存账号（口令只存 PBKDF2 哈希，`token_version` 用于吊销旧 JWT）；
   网关、智能体、凭据、对话、
   MCP 服务器、协作组与协作运行都有可空 `owner_id`。非管理员列表只回自己的行（网关额外包含

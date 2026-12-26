@@ -287,6 +287,10 @@ async def test_old_schema_gets_new_tables_and_indexes(old_engine):
         assert "uq_agent_mcp_exclusive_identity" in await _index_names(
             conn, "agent_mcp_servers"
         )
+        # 普通查询索引也要补出来，空库与升级后的旧库结构必须一致。
+        assert "ix_agent_mcp_servers_identity_id" in await _index_names(
+            conn, "agent_mcp_servers"
+        )
 
 
 # --- 3. 重复初始化与中途失败 --------------------------------------------------

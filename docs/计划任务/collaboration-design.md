@@ -1481,3 +1481,24 @@ ticket.updated 6 / run.status 1`，且 6 步时间线与 2 张工单的字段与
 | `backend/app/collab/engine.py` | `_RepairPlan` / `_repair_plan()` / `_repair_round()` / `_parse_validate()` / `_bad_routing_target()`；预算门槛检查；修复轮用量并入本步 |
 | `backend/tests/test_collab_tickets.py` | 表驱动归一化用例：括号形式（重名/双侧/内侧空白）、清洗（全半角/首尾空白）、纯 key 与唯一显示名、重名与编造不猜、子工单 assignee 同路径、修复分类器（可修/不可修）、纯 key 清单渲染 |
 | `backend/tests/test_collab_engine.py` | 端到端：拼写类错误就地修复后整链跑完（修复 prompt 只含枚举）；编造角色直接 BLOCKED 不发起修复轮 |
+
+### M21 MCP 独立身份（Memora）在协作 / IM / 设备 / 召唤入口
+
+**关注点**：独立身份绑定带着用户授权，任何一个「实际执行者」入口都不能绕过归属与绑定校验，
+也不能让节点级覆盖另选身份或复用别人的隔离目录。
+
+| 关注点 | 做法 |
+| --- | --- |
+| 按实际执行者解析 | 对话、协作节点、IM、远端设备与召唤都从**真正执行本轮**的智能体配置读取身份绑定（`agent_mcp_servers.identity_id`），每轮只解析一枚 `active` 凭据；没有可用凭据 / 地址已变更 / 未绑定都在取密前以配置错误阻断。 |
+| 节点级覆盖边界 | `NodeSpec.skill_ids` / `mcp_ids` 只覆盖服务清单（空列表 = 该节点不给），不提供身份覆盖；覆盖结果仍受同内核、可用、归属校验，身份仍来自执行者绑定（未分配的独立身份一律拒绝）。 |
+| 图引用校验 | 图的节点 / 团队引用外部身份时，按运行归属校验（管理员也不跨用户豁免）；运行归属与身份归属不一致时拒绝，而不是降级成匿名共享服务。 |
+| 并发与隔离 | 并行节点即使同一智能体也各自拿到独立的隔离家目录（`agent-homes/<对话或步骤>/`），凭据只写进本轮私有目录，步骤结束 / 失败 / 取消都清理；一个身份的独占绑定只允许一个智能体占用。 |
+| 切钥与解绑 | 运行进行中切换身份 / 换址不会影响在途步骤使用的旧密钥，但下一轮按数据库重新解析；已保存的运行在身份被解绑后重跑会被显式拒绝（`StepError`），不会静默丢掉 MCP。 |
+| IM / 设备 / 召唤 | IM 只复用自己名下对话；设备点名 / 续聊沿用旧执行者配置且拒绝跨归属；召唤显式清空 `session_id`，用被召唤者自己的配置独立作答（不继承主场智能体的 MCP / 身份）。 |
+
+| 文件 | 内容 |
+| --- | --- |
+| `backend/app/collab/execution.py` | `_build_context` 透传 `override_ids` 并走同一套身份准备 / 清理；身份错误转 `StepError` |
+| `backend/app/collab/api.py` · `schemas.py` | 图引用与节点覆盖校验（拒绝外部身份、未绑定身份、重复 key 绕过） |
+| `backend/app/im/bridge.py` · `devices/dispatch.py` · `runtime/service.py` | 各入口实际执行者的身份解析与既有隔离复用 |
+| `backend/tests/test_mcp_execution_paths.py` | 协作两节点并发 / 身份切换 / 解绑后拒绝 / 清理、IM 复用与越权、设备点名与续聊、召唤清 session |

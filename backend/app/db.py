@@ -105,6 +105,9 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("mcp_identity_credentials", "uq_mcp_active_credential"),
     ("mcp_identities", "uq_mcp_verified_subject"),
     ("agent_mcp_servers", "uq_agent_mcp_exclusive_identity"),
+    # 绑定表 identity_id 上的普通查询索引：新库由 create_all 随模型建出来，
+    # 老库补列时不建索引 —— 不登记就会让空库与升级后的旧库结构不一致。
+    ("agent_mcp_servers", "ix_agent_mcp_servers_identity_id"),
 )
 
 

@@ -612,6 +612,20 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
   Memora 是唯一的 HTTP 内置项：没有随包脚本，地址由用户按自己的部署填写
   （`endpoint_editable`，首版只支持根路径的 `/mcp/agent`），填好地址前保持「待配置」
   （`available=False`）；凭据按「身份」各自录入，平台只用一次只读的项目列表请求核验它属于哪个主体。
+  **独立身份（`auth_mode=identity`）**只开放 HTTP + Bearer：服务行不接受 env / headers / command /
+  args 或 URL 里的秘密（返回 422）。服务、身份、凭据、绑定四层分离：`mcp_identities` 存经过核验的
+  外部主体（同用户 + 同服务实例 + 同主体的唯一索引 `uq_mcp_verified_subject`）；
+  `mcp_identity_credentials` 存同一身份的多枚凭据（同一身份同时只有一枚 `active`，
+  条件唯一索引 `uq_mcp_active_credential`），其余为待用或已退役；`agent_mcp_servers.identity_id`
+  让绑定指向身份而不直接存 Token（独占服务 `exclusive=1` 时 `uq_agent_mcp_exclusive_identity`
+  保证一个身份只被一个智能体占用）。接口在 `/api/mcp-servers/{id}/identities` 下
+  （列出 / 新建 / 改名停用 / 删除、凭据补录 / 激活 / 退役、显式重验）。换址走
+  `change_endpoint`：需要 `expected_endpoint_revision` 与显式确认，端点版本递增后旧凭据标记
+  `endpoint_changed` 失效，必须解绑并清理旧身份后在新地址重新录入。运行侧只认实际执行者已绑定的
+  身份：每轮只解析一枚 `active` 凭据（不轮询、不因失败借用其它凭据），没有可用凭据时在取密前
+  以配置错误阻断；能否使用该组合只看适配器的 `mcp_compatibility(transport, auth_mode)`
+  （默认 `unknown`，`openai-harness` 对 HTTP + Bearer + tools 声明 `supported`）。身份与凭据
+  值只经 `app/security.py` 加密，接口只回掩码。
   `builtin_key` 为空的则是用户在「MCP」页新建的，可编辑 / 停用 / 删除。
   `type_id` 非空（`source_kind=user`）是从某个内核自己的配置里只读扫出来的，**只能分配给同内核**
   的智能体，平台不接管它的内容（改 / 删返回 403）。
@@ -715,7 +729,7 @@ Memora 则来自普通 MCP 分配（内置项 `memory_provider=memora`，身份�
 `project_id` 调 `search_notes` / `read_note` / `create_note`，更新用 `expected_sha256`），
 辅助任务与节点排除不追加；估算点只读已授权元数据，不可用时省略提示并注明近似。
 
-详见 [`功能文档/记忆系统.md`](../功能文档/记忆系统.md) §3.4–§3.7。
+详见 [`功能文档/记忆系统.md`](../功能文档/记忆系统.md) §3.4–§3.7（Basic Memory）与 §7（Memora 外部知识库）。
 
 **平台内置的通用服务器**：`scripts/mcp/image_mcp_server.py` 是随平台分发的一个「图片生成」MCP
 服务器（stdio、纯标准库）——把 OpenAI 兼容网关的生图接口包成一个 `generate_image` 工具：

@@ -168,6 +168,9 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         # 这条消息 usage 快照的协议：前端按同一协议归一化，避免 DeepSeek 等
         # “分离式”被当成 OpenAI 包含式。老行留空 = 前端按字段兜底。
         "usage_protocol": "VARCHAR(32)",
+        # 产生这条助手回复的运行 id（外部 MCP 等场景结束后按 run_id 反查明细）。
+        # 用户消息与升级前的历史助手消息为空。
+        "run_id": "VARCHAR(64)",
     },
     # 外部 API Key 计量是后加的：老账本行留空 = 内部流量（平台托管 / 原生）。
     # 新库由 create_all 按最新结构建表，这里只在旧表上补列。
@@ -791,6 +794,8 @@ class Message(SQLModel, table=True):
         # 存着思考过程与工具调用轨迹，单条能到几 MB。有了这个复合索引，那两步都能
         # 走索引，不碰正文。
         Index("ix_messages_conv_created", "conversation_id", "created_at"),
+        # 运行结束后按 run_id 反查助手消息（外部 MCP 观测投影的落库态入口）。
+        Index("ix_messages_run_id", "run_id"),
     )
 
     id: str = Field(default_factory=new_id, primary_key=True)
@@ -808,6 +813,9 @@ class Message(SQLModel, table=True):
     #: 这条回复实际由哪个智能体产出。为空 = 对话归属的智能体（主场）；
     #: 非空 = 用户在对话里 @ 召唤的智能体（只回答这一轮，不改变对话归属）。
     agent_profile_id: str | None = Field(default=None, sa_column=Column(String(64)))
+    #: 产生这条助手回复的运行 id（由 runtime/service.py 在准备阶段写入，供结束后反查明细）。
+    #: 用户消息与升级前的历史助手消息为空。
+    run_id: str | None = Field(default=None, sa_column=Column(String(64)))
     #: 本轮**最后一次模型请求**的输入 token 数（上下文窗口真实占用）。
     #: 由适配器通过 ``context.usage`` 事件上报；为空 = 没有快照，按内容估算。
     context_tokens: int | None = Field(default=None, sa_column=Column(Integer))

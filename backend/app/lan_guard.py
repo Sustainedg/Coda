@@ -68,6 +68,8 @@ def is_loopback(host: str | None) -> bool:
 
 def allows_lan_path(path: str) -> bool:
     """局域网来源能不能碰这个路径。"""
+    if get_settings().desktop_lan_mcp_enabled and path.rstrip("/") == "/api/mcp":
+        return True
     if path in ALLOWED_PATHS:
         return True
     return any(pattern.match(path) for pattern in ALLOWED_PATTERNS)

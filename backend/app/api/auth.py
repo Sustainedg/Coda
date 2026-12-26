@@ -30,6 +30,7 @@ from .. import avatars
 from ..schemas import AvatarUpload
 from ..auth import hash_password, issue_token, verify_password
 from ..auth import issue_pat as auth_issue_pat
+from ..mcp_server.tables import revoke_tokens_for_owner
 from ..auth_deps import (
     _SYSTEM_USER,
     current_user,
@@ -252,6 +253,8 @@ async def change_password(
         row.token_version = (row.token_version or 0) + 1
         row.pat_hash = None
         row.pat_issued_at = None
+        # 改口令意味着旧凭据可能已泄露：对外 MCP 令牌一并吊销。
+        await revoke_tokens_for_owner(session, row.id)
         row.updated_at = datetime.now(timezone.utc)
         session.add(row)
         await session.commit()
@@ -536,6 +539,8 @@ async def admin_reset_password(
         row.pat_issued_at = None
         row.builtin_mcp_pat_hash = None
         row.builtin_mcp_pat_issued_at = None
+        # 管理员重置口令同样吊销该用户的全部对外 MCP 令牌。
+        await revoke_tokens_for_owner(session, row.id)
         row.updated_at = datetime.now(timezone.utc)
         session.add(row)
         await session.commit()

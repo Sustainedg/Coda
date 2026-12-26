@@ -3,6 +3,9 @@ import type {
   ActiveCollabRun,
   ApiKeyCreateResult,
   ApiKeyRow,
+  McpAccessTokenRow,
+  McpTokenCreateResult,
+  McpTokenListResult,
   AgentEvent, AgentProfile, AgentRuntime, AgentType, AttachmentRef, Availability, CollabChatMessage,
   CollabRun,
   CollabRunDetail, CollabTeam, CollabTeamUpdate, CollabTeamValidateIn, CollabValidation, CollabBudgetPatch, Conversation,
@@ -242,6 +245,35 @@ export const api = {
     }),
   revokeApiKey: (id: string) =>
     request<{ ok: boolean }>(`/api/api-keys/${id}`, { method: 'DELETE' }),
+
+  // --- 对外 MCP Server ---
+  /** 列出当前用户的对外 MCP 令牌（只有掩码）。 */
+  listMcpTokens: () => request<McpTokenListResult>('/api/mcp-tokens'),
+  createMcpToken: (body: {
+    name?: string
+    scopes: string[]
+    allowed_agent_ids?: string[] | null
+    allowed_team_ids?: string[] | null
+    max_concurrent_runs?: number
+    expires_in_days?: number | null
+  }) =>
+    request<McpTokenCreateResult>('/api/mcp-tokens', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateMcpToken: (id: string, body: Record<string, unknown>) =>
+    request<McpAccessTokenRow>(`/api/mcp-tokens/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  revokeMcpToken: (id: string) =>
+    request<McpAccessTokenRow>(`/api/mcp-tokens/${encodeURIComponent(id)}/revoke`, {
+      method: 'POST',
+    }),
+  deleteMcpToken: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/api/mcp-tokens/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   /** 手工单价（美元 / 每百万 token）。 */
   listPricing: () => request<{ pricing: UsagePricingRow[] }>('/api/usage/pricing'),

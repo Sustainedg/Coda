@@ -40,6 +40,9 @@ class ActiveRun:
     #: 已产生的事件。新订阅者（刷新页面 / 另一台设备）先从这份缓冲重放，
     #: 再接着收实时事件，因此晚到也能看到完整的一轮输出。
     events: list[dict[str, Any]] = field(default_factory=list)
+    #: 与 ``events`` 一一对应的到达时刻（epoch 秒，仅进程内观测投影使用）。
+    #: 不进入事件字典本身，避免改变既有 SSE / 前端事件协议。
+    event_times: list[float] = field(default_factory=list, repr=False)
     #: 各订阅者只持有游标，共享一份历史和下一次更新通知。
     changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     ended: bool = False
@@ -77,6 +80,7 @@ class ActiveRun:
         if self.ended:
             return
         self.events.append(event)
+        self.event_times.append(time.time())
         if not self.changed.is_set():
             self.changed.set()
 
@@ -124,6 +128,7 @@ class RunRegistry:
         agent_name: str,
         owner_id: str | None = None,
         *,
+        run_id: str | None = None,
         agent_profile_id: str | None = None,
         agent_avatar: str | None = None,
         agent_avatar_preset: str | None = None,
@@ -131,7 +136,7 @@ class RunRegistry:
         if self.active_for(conversation_id) is not None:
             raise RuntimeError("这条对话已有活动运行，不能重复登记")
         run = ActiveRun(
-            id=uuid.uuid4().hex[:12],
+            id=run_id or uuid.uuid4().hex,
             conversation_id=conversation_id,
             agent_name=agent_name,
             owner_id=owner_id,

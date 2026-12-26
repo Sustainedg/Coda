@@ -105,7 +105,13 @@ export const MessageView = memo(function MessageView({ message, avatar, avatarPr
   // 任务进度卡是平台内部能力：工具调用会与卡片重复展示，这里只过滤展示层，
   // 不改事件、不改落库；工具报错也不额外弹泡（模型自己会看到 isError）。
   // 纯空白正文同样只做展示层剔除（见 dropBlankTextParts）。
-  const visibleTimeline = dropBlankTextParts(filterInternalTaskCardParts(timeline))
+  // 「log / error」是外部 MCP 观测落库的补充块：网页气泡不展示（错误由 message.error 单独显示），
+  // 避免被 ToolCard 的默认分支当成工具结果渲染。
+  const visibleTimeline = dropBlankTextParts(
+    filterInternalTaskCardParts(timeline).filter(
+      (part) => part.kind !== 'log' && part.kind !== 'error',
+    ),
+  )
 
   const lastIndex = visibleTimeline.length - 1
   // 还在跑、但最后一段不是正文（正在思考 / 调工具）：气泡里没有可挂光标的文字，

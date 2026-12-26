@@ -291,6 +291,8 @@ class TeamUpdate(BaseModel):
 
 class TeamRead(BaseModel):
     id: str
+    #: 所属用户 id（鉴权关闭时为空）；管理员在令牌白名单里只应选择令牌归属用户的资产。
+    owner_id: str | None = None
     name: str
     description: str | None = None
     entry_key: str | None = None

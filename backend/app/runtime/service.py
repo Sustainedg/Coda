@@ -844,12 +844,16 @@ async def _prepare_reserved(
             # 一旦本轮建立新的内核会话，下一轮自动恢复原生续接。
             ctx.prompt = prior_context_prompt(history, ctx.prompt)
 
+        # 运行 id 在落库助手消息之前生成：同一条消息要带着 run_id 入库，
+        # 外部 MCP 在运行结束后才能凭 run_id 反查到消息与完整过程。
+        run_id = uuid.uuid4().hex
         assistant_message = Message(
             conversation_id=conversation.id,
             role="assistant",
             content="",
             status="streaming",
             agent_profile_id=summon_profile_id,
+            run_id=run_id,
         )
         session.add(assistant_message)
 
@@ -868,6 +872,7 @@ async def _prepare_reserved(
             conversation.id,
             profile.name,
             conversation.owner_id,
+            run_id=run_id,
             agent_profile_id=profile.id,
             agent_avatar=profile.avatar,
             agent_avatar_preset=profile.avatar_preset,
@@ -1000,12 +1005,14 @@ async def prepare_remote_run(
 
     user_message = Message(conversation_id=conversation.id, role="user", content=content)
     session.add(user_message)
+    run_id = uuid.uuid4().hex
     assistant_message = Message(
         conversation_id=conversation.id,
         role="assistant",
         content="",
         status="streaming",
         agent_profile_id=profile.id,
+        run_id=run_id,
     )
     session.add(assistant_message)
 
@@ -1022,6 +1029,7 @@ async def prepare_remote_run(
         conversation.id,
         profile.name,
         conversation.owner_id,
+        run_id=run_id,
         agent_profile_id=profile.id,
         agent_avatar=profile.avatar,
         agent_avatar_preset=profile.avatar_preset,
@@ -1277,6 +1285,11 @@ def _remote_stream(prepared: PreparedRun) -> AsyncIterator[AgentEvent]:
 
 async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIterator[AgentEvent]:
     """执行运行、产出事件，并把最终状态写入数据库。"""
+    #: 单轮日志落库上限：普通 info 日志最多 200 条；超限后仍尽量保留至多 50 条
+    #: warn/error 日志兜底，并在尾部记一条截断说明。单条日志文本最多 2000 字。
+    MAX_PERSISTED_LOG_PARTS = 200
+    MAX_PERSISTED_WARN_ERROR_LOGS = 50
+    MAX_LOG_PART_CHARS = 2000
     text_parts: list[str] = []
     parts: list[dict[str, Any]] = []
     usage_totals: dict[str, Any] = {}
@@ -1322,13 +1335,65 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
     )
     #: 上一次已写入账本的窗口值：同值重复上报不重复写库（app-server 可能高频上报）。
     live_context_written: int | None = None
+    #: 工具调用开始时刻（call_id → monotonic），用于给 tool_result 补 duration_ms。
+    tool_started_at: dict[str, float] = {}
+    log_parts_count = 0
+    warn_error_logs_count = 0
+    log_truncated_notice_added = False
+
+    def _now_iso() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    def _append_log_part(text: str, level: str = "info") -> None:
+        nonlocal log_parts_count, warn_error_logs_count, log_truncated_notice_added
+        level = str(level or "info").lower()
+        # 内核启动命令行（command）与调试级（debug）日志属于执行层内部诊断，
+        # 不进用户消息的持久化过程（避免把完整命令行与路径写进对话历史）。
+        if level in ("command", "debug"):
+            return
+        cleaned = (scrub(text or "", prepared.run.secrets) or "")[:MAX_LOG_PART_CHARS]
+        is_important = level in ("warn", "warning", "error")
+        if log_parts_count < MAX_PERSISTED_LOG_PARTS:
+            parts.append({"kind": "log", "level": level, "text": cleaned, "ts": _now_iso()})
+            log_parts_count += 1
+            return
+        if is_important and warn_error_logs_count < MAX_PERSISTED_WARN_ERROR_LOGS:
+            parts.append({"kind": "log", "level": level, "text": cleaned, "ts": _now_iso()})
+            warn_error_logs_count += 1
+            return
+        if not log_truncated_notice_added:
+            log_truncated_notice_added = True
+            parts.append(
+                {
+                    "kind": "log",
+                    "level": "warn",
+                    "text": "本轮日志过多，后续日志已省略；请用 coda_read_run_log 或轨迹视图排查。",
+                    "ts": _now_iso(),
+                }
+            )
+
+    def _append_error_part(text: str) -> None:
+        parts.append(
+            {
+                "kind": "error",
+                "text": (scrub(text or "", prepared.run.secrets) or "智能体运行失败")[
+                    :MAX_LOG_PART_CHARS
+                ],
+                "ts": _now_iso(),
+            }
+        )
 
     for warning in prepared.skill_warnings:
-        yield log(f"技能：{warning}", "warn")
+        text = f"技能：{warning}"
+        _append_log_part(text, "warn")
+        yield log(text, "warn")
     for warning in prepared.mcp_warnings:
-        yield log(f"MCP：{warning}", "warn")
+        text = f"MCP：{warning}"
+        _append_log_part(text, "warn")
+        yield log(text, "warn")
     for notice in prepared.context_notices:
         # 上下文自动压缩的说明：成功 / 失败都要让用户看得到（按钮与详情面板也会展示）。
+        _append_log_part(notice, "info")
         yield log(notice, "info")
 
     #: 显式持有事件流：消费端被取消时，下面的 finally 要主动 aclose，
@@ -1348,17 +1413,41 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
             elif event.type is EventType.THINKING_DELTA and event.text:
                 _merge_part(parts, "thinking", event.text)
             elif event.type is EventType.TOOL_CALL:
-                parts.append(
-                    {"kind": "tool_call", "id": event.call_id, "name": event.name, **(event.payload or {})}
-                )
-            elif event.type is EventType.TOOL_RESULT:
+                now_iso = _now_iso()
+                if event.call_id:
+                    tool_started_at[event.call_id] = time.monotonic()
                 parts.append(
                     {
-                        "kind": "tool_result",
+                        "kind": "tool_call",
                         "id": event.call_id,
-                        "output": event.payload.get("output"),
-                        "is_error": event.payload.get("is_error", False),
+                        "name": event.name,
+                        **(event.payload or {}),
+                        "ts": now_iso,
                     }
+                )
+            elif event.type is EventType.TOOL_RESULT:
+                now_iso = _now_iso()
+                duration_ms: int | None = None
+                if event.call_id:
+                    started = tool_started_at.pop(event.call_id, None)
+                    if started is not None:
+                        duration_ms = int((time.monotonic() - started) * 1000)
+                result_part: dict[str, Any] = {
+                    "kind": "tool_result",
+                    "id": event.call_id,
+                    "output": event.payload.get("output"),
+                    "is_error": event.payload.get("is_error", False),
+                    "ts": now_iso,
+                }
+                if duration_ms is not None:
+                    result_part["duration_ms"] = duration_ms
+                parts.append(
+                    result_part
+                )
+            elif event.type is EventType.LOG:
+                _append_log_part(
+                    event.text or (event.payload or {}).get("message") or "",
+                    (event.payload or {}).get("level") or "info",
                 )
             elif event.type is EventType.USAGE:
                 usage_totals.update({k: v for k, v in (event.payload or {}).items() if v is not None})
@@ -1420,7 +1509,9 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                 ):
                     context_tokens = int(post)
                     context_snapshot_at = datetime.now(timezone.utc)
-                yield log(_kernel_compact_notice(event), "info")
+                compact_notice = _kernel_compact_notice(event)
+                _append_log_part(compact_notice, "info")
+                yield log(compact_notice, "info")
             elif event.type is EventType.SESSION:
                 # 只有主场运行才把内核回报的会话 id 写回对话；@ 召唤轮回报的
                 # session_id 属于召唤者自己的一次性会话，写回去会让主场内核下一轮
@@ -1433,6 +1524,7 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                 # 适配器把错误文案放在事件的 ``text`` 上（``events.error()``）；只有个别
                 # 适配器会额外塞进 payload，所以两处都看，别丢掉真正的原因。
                 error_text = event.text or event.payload.get("message") or "智能体返回了错误"
+                _append_error_part(error_text)
             elif event.type is EventType.RUN_FINISHED:
                 extra = dict(event.payload or {})
                 if extra.get("status") in ("error", "cancelled"):
@@ -1446,6 +1538,7 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         # 抛出的异常不经过 runner 的事件脱敏。SSE 和消息落库共用同一份安全文案。
         error_text = scrub(str(exc), prepared.run.secrets) or "智能体运行失败"
         status = "error"
+        _append_error_part(error_text)
         yield error(error_text)
         yield run_finished("error", detail=error_text)
     finally:
@@ -1534,6 +1627,8 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
             except Exception:  # noqa: BLE001 - 取图失败不能影响落库
                 logger.warning("取回生成图片失败，保留原链接", exc_info=True)
         message = prepared.assistant_message
+        # 保留准备阶段写入的 run_id（外部 MCP 结束后按它反查消息）。
+        message.run_id = prepared.run.id
         message.content = content
         message.parts = parts
         message.usage = raw_for_ledger

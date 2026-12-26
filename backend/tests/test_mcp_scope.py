@@ -101,6 +101,7 @@ def test_scope_scenarios_are_exhaustive():
         "im",
         "remote",
         "auxiliary",
+        "external_mcp",
     }
 
 

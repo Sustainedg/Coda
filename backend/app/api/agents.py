@@ -286,6 +286,7 @@ async def _to_read(
     identity_support, identity_reason = mcp_service.identity_support_for(profile.type_id)
     return AgentProfileRead(
         id=profile.id,
+        owner_id=profile.owner_id,
         name=profile.name,
         avatar=profile.avatar,
         avatar_preset=profile.avatar_preset,

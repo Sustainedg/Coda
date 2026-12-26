@@ -59,6 +59,29 @@ async def client():
         yield c
 
 
+@pytest_asyncio.fixture
+async def mcp_auth_client(monkeypatch):
+    """鉴权开启的客户端（对外 MCP 的令牌 / 归属 / 作用域用例使用）。"""
+    from app.settings import get_settings
+
+    monkeypatch.setattr(get_settings(), "auth_enabled", True)
+    await reset_database()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        yield c
+
+
+@pytest.fixture(autouse=True)
+def _reset_mcp_runtime_state():
+    """清空对外 MCP 的进程内会话 / 并发槽位，避免用例互相串扰。"""
+    yield
+    from app.mcp_server import auth as mcp_auth
+    from app.mcp_server import transport as mcp_transport
+
+    mcp_auth.reset_slots()
+    mcp_transport.reset_transport_state()
+
+
 @pytest.fixture(autouse=True)
 def _isolated_skill_libraries(tmp_path, monkeypatch):
     """每个用例一份独立的用户技能库目录。

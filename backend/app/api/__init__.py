@@ -2,6 +2,8 @@ from fastapi import APIRouter
 
 from ..collab.api import router as collab_router
 from ..im.api import router as im_router
+from ..mcp_server import api as mcp_server_api
+from ..mcp_server import transport as mcp_server_transport
 from . import (
     agents,
     agent_types,
@@ -52,5 +54,8 @@ api_router.include_router(update.router)
 api_router.include_router(backup.router)
 api_router.include_router(collab_router)
 api_router.include_router(im_router)
+# 对外 MCP Server：协议端点 /api/mcp 与管理端点 /api/mcp-tokens。
+api_router.include_router(mcp_server_transport.router)
+api_router.include_router(mcp_server_api.router)
 
 __all__ = ["api_router"]

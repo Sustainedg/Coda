@@ -56,6 +56,15 @@ def test_desktop_packages_builtin_mcp_scripts() -> None:
         assert (MCP_SCRIPTS / name).is_file(), f"内置 MCP 脚本不存在：{name}"
 
 
+def test_desktop_prepare_backend_checks_mcp_proxy_script() -> None:
+    """prepare-backend 的脚本存在性校验要覆盖对外 MCP 的 stdio 代理脚本。"""
+    text = (REPO / "desktop" / "scripts" / "prepare-backend.mjs").read_text(
+        encoding="utf-8"
+    )
+    assert "coda_mcp_proxy.py" in text
+    assert (MCP_SCRIPTS / "coda_mcp_proxy.py").is_file()
+
+
 def test_shell_reads_installer_utf16_settings() -> None:
     """安装器用 UTF-16LE + BOM 写配置（中文路径），壳必须同时兼容 UTF-8 与 UTF-16LE。"""
     text = PATHS.read_text(encoding="utf-8")

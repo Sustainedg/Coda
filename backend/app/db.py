@@ -73,12 +73,14 @@ async def init_db() -> None:
     from .collab import tables as collab_tables  # 协作域的表结构与后加列声明
     from .devices import tables as device_tables  # 设备域的表结构与后加列声明
     from .im import tables as im_tables  # IM 域的表结构与后加列声明
+    from .mcp_server import tables as mcp_server_tables  # 对外 MCP Server 的旁路表
 
     additive_columns = {
         **models.ADDITIVE_COLUMNS,
         **collab_tables.ADDITIVE_COLUMNS,
         **device_tables.ADDITIVE_COLUMNS,
         **im_tables.ADDITIVE_COLUMNS,
+        **mcp_server_tables.ADDITIVE_COLUMNS,
     }
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
@@ -96,6 +98,8 @@ async def init_db() -> None:
 _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     # 对话列表取「每条对话的最后一条消息」：没有它就得回表读整行（含几 MB 的 parts）。
     ("messages", "ix_messages_conv_created"),
+    # 外部 MCP 观测：运行结束后按 run_id 反查助手消息（老库补列后必须补索引）。
+    ("messages", "ix_messages_run_id"),
     # 双轨去重键：老库补列后用模型的索引定义建一次（create_all 只对新表建索引）。
     # 多个 NULL 的唯一索引在 SQLite 合法。
     ("usage_records", "uq_usage_records_upstream_request_id"),

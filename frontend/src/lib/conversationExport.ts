@@ -164,7 +164,10 @@ export function visibleText(message: ExportMessage): string {
  * 旧消息没有内联正文段时，按「思考 → 正文 → 工具」把 content 补在中间。
  */
 export function messageSegments(message: ExportMessage): ExportSegment[] {
-  const parts = message.parts ?? []
+  // log / error 是外部 MCP 观测落库的补充块，不属于对话正文 / 过程时间线。
+  const parts = (message.parts ?? []).filter(
+    (part) => part.kind !== 'log' && part.kind !== 'error',
+  )
   const hasInlineText = parts.some((part) => part.kind === 'text')
   const timeline: MessagePart[] = hasInlineText
     ? parts

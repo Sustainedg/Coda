@@ -69,6 +69,7 @@ def to_read(team: CollabTeam, known_agent_profile_ids: set[str] | None = None) -
         budget = BudgetSpec()
     return TeamRead(
         id=team.id,
+        owner_id=team.owner_id,
         name=team.name,
         description=team.description,
         entry_key=team.entry_key,

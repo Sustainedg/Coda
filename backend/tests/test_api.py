@@ -301,7 +301,11 @@ async def test_streaming_conversation_persists_a_full_turn(client: httpx.AsyncCl
     assert messages[1]["usage"]["output_tokens"] == 22
     # parts 保留真实时间线：正文 → 工具调用 → 工具结果 → 正文（AGENTS.md 前端渲染契约）。
     timeline = messages[1]["parts"]
-    assert [p["kind"] for p in timeline] == ["text", "tool_call", "tool_result", "text"]
+    # 外部 MCP 观测会把脱敏后的日志 / 错误也落进 parts；网页气泡会忽略它们，
+    # 这里只看正文与工具时间线的相对顺序。
+    assert [
+        p["kind"] for p in timeline if p["kind"] not in ("log", "error")
+    ] == ["text", "tool_call", "tool_result", "text"]
     assert timeline[0]["text"] == "Echo: hello world..."
     assert timeline[-1]["text"] == " done"
     assert timeline[1]["name"] == "run_shell" and timeline[2]["output"] == "a.txt"

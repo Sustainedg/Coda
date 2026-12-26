@@ -18,7 +18,12 @@ const mcpScripts = path.join(root, 'scripts', 'mcp');
 if (!fs.existsSync(mcpScripts)) {
   throw new Error(`缺少内置 MCP 脚本目录：${mcpScripts}`);
 }
-for (const name of ['image_mcp_server.py', 'coda_admin_mcp_server.py', 'task_card_mcp_server.py']) {
+for (const name of [
+  'image_mcp_server.py',
+  'coda_admin_mcp_server.py',
+  'task_card_mcp_server.py',
+  'coda_mcp_proxy.py',
+]) {
   if (!fs.existsSync(path.join(mcpScripts, name))) {
     throw new Error(`内置 MCP 脚本缺失：${path.join(mcpScripts, name)}`);
   }

@@ -58,6 +58,13 @@ class Settings(BaseSettings):
     #: 任务进度卡 MCP 通道开关（灰度）：默认关闭时完全不生成 context、不挂内部
     #: server，行为与只有围栏通道时一致。启用后可随时关掉回滚。
     task_card_mcp: bool = False
+    #: 对外 MCP Server 总开关：关闭时 ``/api/mcp`` 返回 404（管理接口仍可用）。
+    mcp_server_enabled: bool = True
+    #: 对外 MCP 防递归回环的最大跳数（请求头 ``X-Coda-Hop-Count``）。
+    mcp_server_max_hop_depth: int = 2
+    #: 桌面端「允许局域网连接」时是否额外放行 ``/api/mcp``；默认关闭。
+    #: 管理接口 ``/api/mcp-tokens`` 永远不随局域网放行。
+    desktop_lan_mcp_enabled: bool = False
     # ---- 多用户系统 -------------------------------------------------------
     #: 是否开启鉴权。默认开启（多用户形态）；空库首启可用 CODA_ADMIN_* 建管理员，
     #: 不配置时第一个注册的账号自动成为管理员。想要单用户开箱即用可显式设为 false。

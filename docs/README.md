@@ -36,6 +36,7 @@
 | [`collab-guide.html`](功能文档/collab-guide.html) | 协作机制图文版（浏览器直接打开） |
 | [`记忆系统.md`](功能文档/记忆系统.md) | Basic Memory 的设置面板、配置项、安装引导与分层边界 |
 | [`device-entry.md`](功能文档/device-entry.md) | 设备入口（执行端）：新建对话先选设备、绑定与转移、配对、远程执行与审计 |
+| [`external-mcp-server.md`](功能文档/external-mcp-server.md) | 对外 MCP Server：Streamable HTTP `/api/mcp`、独立 `cmcp_` 令牌、五视图可观测排障、只读 Resources、协作编排与前端令牌管理 |
 
 ---
 
@@ -102,7 +103,6 @@
 | [`weixin-ilink-im-plan.md`](计划任务/weixin-ilink-im-plan.md) | 微信个人号 iLink Bot 接入 IM 域：阶段 1（扫码登录 + 文本收发 + runtime_secret）与阶段 2（图片 / 文件 / 视频入站 AES-128-ECB）已落地，阶段 3（typing）待做 |
 | [`桌面启动加速与安装期预热方案.md`](计划任务/桌面启动加速与安装期预热方案.md) | 桌面端首次启动慢 / 60 秒超时弹窗：P0 可观测与失败收尾、P1 后端就绪前移、P2 安装期预热、P3 打包加固均已交付（待客户机实测） |
 | [`可维护性改进方案.md`](计划任务/可维护性改进方案.md) | 大文件 · 胖 API · 双端逻辑 · 契约自动化：P0 立规矩、P1 收逻辑、P2 拆热点，待开工 |
-
 ---
 
 ## 6. 阅读顺序建议

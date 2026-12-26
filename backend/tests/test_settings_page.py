@@ -263,3 +263,30 @@ def test_version_history_lives_in_the_about_tab_without_system_info():
     kernel = (FRONTEND / "src" / "components" / "KernelManager.tsx").read_text(encoding="utf-8")
     assert "正在运行" not in kernel, "「内核管理」里不该再有「正在运行」板块"
     assert "正在运行" not in about, "「正在运行」不该在「关于」里重复出现"
+
+
+@needs_frontend
+def test_external_mcp_tab_lives_in_settings_and_keeps_existing_tabs():
+    """「外部 MCP」是设置页的独立标签，不破坏既有标签与分支。"""
+    page = SETTINGS.read_text(encoding="utf-8")
+    assert "id: 'external-mcp', label: '外部 MCP'" in page
+    assert "tab === 'external-mcp' && <ExternalMcpPanel />" in page
+    assert "import { ExternalMcpPanel } from '../components/ExternalMcpPanel'" in page
+    external_at = page.index("id: 'external', label: '外部 API'")
+    mcp_at = page.index("id: 'external-mcp', label: '外部 MCP'")
+    assert mcp_at > external_at
+    for key in ("system", "chat", "gateways", "credentials", "backup", "kernels", "about"):
+        assert f"id: '{key}'" in page
+
+    panel = (FRONTEND / "src" / "components" / "ExternalMcpPanel.tsx").read_text(
+        encoding="utf-8"
+    )
+    for marker in (
+        "listMcpTokens",
+        "createMcpToken",
+        "updateMcpToken",
+        "revokeMcpToken",
+        "deleteMcpToken",
+        "stdio_proxy",
+    ):
+        assert marker in panel, f"ExternalMcpPanel 缺少 {marker}"

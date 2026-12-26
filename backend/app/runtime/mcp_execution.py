@@ -56,6 +56,7 @@ class McpScenario(str, Enum):
     IM = "im"
     REMOTE = "remote"
     AUXILIARY = "auxiliary"
+    EXTERNAL_MCP = "external_mcp"
 
 
 @dataclass(frozen=True, slots=True)

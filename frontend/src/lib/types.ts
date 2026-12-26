@@ -372,6 +372,8 @@ export interface AgentCredentialInput {
 
 export interface AgentProfile {
   id: string
+  /** 所属用户 id（鉴权关闭时为空）；管理员在外部 MCP 白名单里按令牌归属用户过滤 */
+  owner_id?: string | null
   name: string
   /** 老的 emoji 头像字段（已下线）：仅作兜底挑头像包的种子，界面不再展示 */
   avatar: string
@@ -1224,14 +1226,20 @@ export interface AttachmentRef {
 }
 
 export interface MessagePart {
-  /** text 为正文片段；与 thinking / 工具事件一起按真实发生顺序排列。 */
-  kind: 'thinking' | 'text' | 'tool_call' | 'tool_result'
+  /**
+   * text 为正文片段；与 thinking / 工具事件一起按真实发生顺序排列。
+   * log / error 是外部 MCP 观测落库的补充块（网页气泡只忽略展示，不影响过程流水）。
+   */
+  kind: 'thinking' | 'text' | 'tool_call' | 'tool_result' | 'log' | 'error'
   text?: string
   name?: string
   id?: string | null
   input?: Record<string, unknown>
   output?: string
   is_error?: boolean
+  level?: string
+  ts?: string
+  duration_ms?: number
 }
 
 export interface Message {
@@ -1388,6 +1396,55 @@ export interface ApiKeyRow {
 export interface ApiKeyCreateResult extends ApiKeyRow {
   key: string
   key_warning: string
+}
+
+/* 对外 MCP Server（后端 app/mcp_server/） */
+
+/** 一枚对外 MCP 令牌（只有掩码；明文只在签发响应里出现一次）。 */
+export interface McpAccessTokenRow {
+  id: string
+  owner_id?: string | null
+  name: string
+  key_mask: string
+  scopes: string[]
+  allowed_agent_ids: string[] | null
+  allowed_team_ids: string[] | null
+  max_concurrent_runs: number
+  enabled: boolean
+  expires_at?: string | null
+  expired: boolean
+  last_used_at?: string | null
+  revoked_at?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+/** 一个可勾选的 MCP 作用域说明。 */
+export interface McpScopeMeta {
+  id: string
+  label: string
+  description: string
+  default: boolean
+}
+
+/** 令牌列表响应：包含端点地址与作用域元数据。 */
+export interface McpTokenListResult {
+  tokens: McpAccessTokenRow[]
+  endpoint_url: string
+  available_scopes: McpScopeMeta[]
+  server_enabled: boolean
+}
+
+/** 签发响应：含一次性明文令牌与客户端配置片段。 */
+export interface McpTokenCreateResult extends McpAccessTokenRow {
+  token: string
+  key_warning: string
+  endpoint_url: string
+  client_config: {
+    claude_code: string
+    mcp_json: string
+    stdio_proxy: string
+  }
 }
 
 /** 手工模型单价（美元 / 每百万 token）。 */
@@ -1725,6 +1782,8 @@ export interface CollabValidation {
 
 export interface CollabTeam {
   id: string
+  /** 所属用户 id（鉴权关闭时为空） */
+  owner_id?: string | null
   name: string
   description?: string | null
   /** 唯一能与用户对话的节点 key */

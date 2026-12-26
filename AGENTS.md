@@ -33,6 +33,7 @@
 | 协作域 | `backend/app/collab/` —— 多智能体「工单」协作（可视化编排 + 波次并行引擎，默认串行），独立于对话域，见 `docs/计划任务/collaboration-design.md` |
 | IM 域 | `backend/app/im/` —— 把智能体连到聊天软件（Telegram / 飞书 / 钉钉 / 企业微信 / QQ / Discord / Slack / 微信个人号）；入口在每个智能体设定页的「IM」标签，见 `docs/功能文档/im.md` |
 | 设备域 | `backend/app/devices/` —— **执行端**（设备）：对话与它强绑定，新建对话先选设备；本机 + 经配对登记的远程 Coda。**叶子层**（与 `egress`/`credentials` 同级），见 `docs/功能文档/device-entry.md` |
+| 对外 MCP 域 | `backend/app/mcp_server/` —— **入站 MCP**（Coda 作 Server，与 `runtime/mcp.py` 的出站 Client 职责物理隔离）：`/api/mcp` Streamable HTTP、`/api/mcp-tokens` 独立 `cmcp_` 令牌、统一观测投影与只读 Resources，见 `docs/功能文档/external-mcp-server.md` |
 
 ---
 
@@ -96,6 +97,7 @@
  ├───────────────────────────────────────────────────────────────────┤
  │ collab/         协作域（旁路）：编排图 · 工单协议 · 波次并行引擎 · 运行 API │
  │ im/             IM 域（旁路）：连接登记 · 配对 · 平台适配器 · 运行桥   │
+ │ mcp_server/     对外 MCP（旁路）：协议 · 鉴权 · 工具/资源 · 观测投影 · 运行桥 │
  ├───────────────────────────────────────────────────────────────────┤
  │ runtime/        service=编排+持久化 · runner=执行(CLI/API) ·       │
  │                 manager=运行表(注册/取消/追踪) · skills=技能编目/分配/物化 │
@@ -117,7 +119,7 @@
 `auth.py`（口令哈希 / 令牌）与 `auth_deps.py`（当前用户 / 管理员 / 归属校验）放在顶层叶子层，
 因为协作域有架构守卫禁止依赖 `app.api.*`，但协作路由同样需要鉴权。
 
-三个**旁路域**（都不在主干上；前两个有架构守卫测试，桌面域物理隔离到连测试主干都不进）：
+四个**旁路域**（都不在主干上；前三个有架构守卫测试，桌面域物理隔离到连测试主干都不进）：
 
 - **协作域 `collab/`**：`api` 只挂子路由；它对 `runtime` 的**唯一边界**是 `collab/execution.py`；
   只允许依赖 `agents.events`、`models/db/settings` 与叶子工具 `app.credentials`、`app.attachments`、`app.persona`（拼人格与记忆）
@@ -130,6 +132,13 @@
   `im/crypto.py`（企业微信媒体解密的 AES；IM 平台适配器只允许经它使用 `cryptography`）、标准库、`httpx` 与
   `websockets`，不得 import `app.api.*` / `app.runtime.*` / `app.db` / `app.models`；
   「某个平台怎么收发消息」是适配器的知识，框架层（`im/service.py`）不得为具体平台开分支。
+- **对外 MCP 域 `mcp_server/`**：`protocol.py` 是纯协议叶子（仅标准库 + Pydantic）；
+  `bridge.py` 是**唯一运行边界**（工具 / 资源 / 观测只经它访问 `runtime.*` 与 `collab.*`）；
+  `api.py` 管 `/api/mcp-tokens` 令牌 CRUD，`transport.py` 管 `/api/mcp` Streamable HTTP；
+  `tools/*` 只依赖 `mcp_server.*` 与叶子工具 `attachments`，不得直接 `import app.runtime.*` /
+  `app.collab.*` / `app.api.*`；鉴权独立于 `auth_deps`（`cmcp_` 令牌，桌面回环不豁免），
+  框架层（`agents/` / `runtime/` / `collab/` / `im/`）禁止反向依赖 `mcp_server`；
+  架构守卫见 `tests/test_mcp_server_architecture.py`。
 - **桌面域 `desktop/`**：Electron 壳 + 内嵌 Python / Node，物理隔离——不 import 主项目代码、
   不进 `scripts/test.sh` 测试主干，构建 / 依赖 / CI 自成一体；主项目也不得 import `desktop/`。
   它与主项目的耦合点只有两个：发布时版本号同号校验（见 §11）、打包输入是 `backend/` 源码与
@@ -650,6 +659,7 @@ curl -s http://127.0.0.1:8010/api/health
 | 内核图标（`public/icons/kernels/*`） | 图形本身是手工 / 厂商产物；但要**内嵌**进前端包（图标秒显，运行期不读外部路径）：改完图形跑 `python3 scripts/gen_kernel_logos.py` 重新生成 `frontend/src/lib/kernelLogos.ts`（`tests/test_frontend_assets.py` 会核对）。取地址统一走 `frontend/src/lib/kernelIcons.ts`（内嵌清单 + 内存缓存 + 预解码），别在页面里直接写 `/icons/kernels/...` |
 | `im/*`（IM 域） | `pytest tests/test_im.py` + `tests/test_im_architecture.py`（分层 / 平台元数据 / 归属）；新增平台只加 `base.PLATFORMS` 一条 + `platforms/` 一个模块；IM 表加列登记 `im/tables.py` 的 `ADDITIVE_COLUMNS`；碰运行层只能改 `bridge.py`；同步 `docs/功能文档/im.md` |
 | `devices/*`（设备域） | `pytest tests/test_devices.py tests/test_devices_architecture.py`（领域逻辑 + 分层守卫）；设备表是新表，对话的 `device_id` / `device_session_id` 是后加列（登记 `models.ADDITIVE_COLUMNS`）；设备域是**叶子层**，只能依赖 `agents.events` 与 `models/db/security/settings`；远程执行入口留在 `api/devices.py`（要用运行层），转发客户端 `dispatch.py` 只依赖 `httpx` 与事件协议；同步 `docs/功能文档/device-entry.md` |
+| `mcp_server/*`（对外 MCP 域） | `pytest tests/test_mcp_server_*.py` + `tests/test_coda_mcp_proxy.py`（架构守卫 / 协议 / 鉴权 / 观测投影 / SSE+资源 / 协作 / 代理）；新增表或列登记 `mcp_server/tables.py` 的 `ADDITIVE_COLUMNS` 并在 `db.init_db` 注册；新增工具 / 资源只加 `tools/` 模块并由 `tools/__init__.py:load_all()` 登记；碰运行层 / 协作域只能经 `bridge.py`；消息 `run_id` 是 `messages` 后加列（登记 `models.ADDITIVE_COLUMNS` + `db._REQUIRED_INDEXES`）；同步 `docs/功能文档/external-mcp-server.md` |
 | `collab/*`（协作域） | `pytest tests/test_collab_architecture.py`（分层守卫）；新增表要在 `db.init_db` 注册；给协作表**加列**必须登记 `collab/tables.py` 的 `ADDITIVE_COLUMNS`（旧库不会被 `create_all` 补列）；碰执行层只能改 `execution.py`；节点级技能 / MCP 覆盖走 `NodeSpec.skill_ids` / `mcp_ids` + `runtime` 各查询函数的 `override_ids`（不写回智能体配置）；同步 `docs/计划任务/collaboration-design.md` |
 | 版本号 | **同步改两处**：`backend/app/__init__.py` 的 `__version__`（唯一版本源）与 `desktop/package.json` 的 `version`（去 V 同号；`release.sh` 与桌面 CI 双向校验，漏改直接发不了版）；见 §11 |
 | `desktop/*`（桌面域） | 物理隔离：不进 `scripts/test.sh` 主干，验证走 `cd desktop && npm run build`（含 `check:runtimes`）与 CI 冒烟；改 `backend/requirements.txt` / `frontend` 构建产物会改变其打包输入，发版前确认桌面 CI 绿；约定见 `docs/说明/desktop.md` |

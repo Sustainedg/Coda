@@ -138,6 +138,12 @@ AGENT_SETTINGS_STYLE_BANNER = (
 )
 DESKTOP_AGENT_SETTINGS_TUNING = "/* ---------- 桌面端：智能体设定页微调 ---------- */"
 MOBILE_AGENT_SETTINGS_TUNING = "/* ---------- 移动端：智能体设定页微调 ---------- */"
+#: 「设备码登录」：授权链接 + 配对码（组件见 `components/LoginDeviceCode.tsx`）。
+#: 样式段取到「登录二维码」横幅为止（二维码样式不含在内）。
+DEVICE_CODE_STYLE_BANNER = (
+    "/* ================= 设备码登录：授权链接 + 配对码（两端共用这一份）================= */"
+)
+LOGIN_QR_STYLE_CUT = "/* 登录二维码：白底保证任何主题下都扫得出来 */"
 
 
 def _shared_style_block(path: Path, banner: str, cut: str | None = None) -> str:
@@ -267,6 +273,48 @@ def test_agent_settings_styles_are_identical_on_both_ends():
     # 关键规则必须真的在共享段里，不然「逐字一致」可能只是两边一起空着。
     for selector in (".as-section", ".as-section-title", ".as-section-hint", ".tab-icon"):
         assert selector in desktop, f"智能体设定页共享样式段里少了 {selector}"
+
+
+@needs_frontend
+def test_login_device_code_styles_and_shared_component():
+    """设备码登录卡片两端共用一份组件与逐字一致的共享样式段；改外壳要 bump SW 缓存版本。
+
+    移动端不加载 index.css；忘了同步共享样式，手机上配对码块会失去等宽大字与底色。
+    两个详情页都必须按通用 `provision.link` / `provision.code` 渲染共享组件，不出现 `codex` 特判。
+    """
+    desktop = _shared_style_block(
+        FRONTEND / "src" / "index.css", DEVICE_CODE_STYLE_BANNER, LOGIN_QR_STYLE_CUT
+    )
+    mobile = _shared_style_block(
+        MOBILE_SRC / "mobile.css", DEVICE_CODE_STYLE_BANNER, LOGIN_QR_STYLE_CUT
+    )
+    assert desktop == mobile, (
+        "index.css 与 mobile.css 的设备码登录样式不一致：改了一边记得把另一边同步（共享段逐字一致）"
+    )
+    for selector in (".login-device", ".login-device-code"):
+        assert selector in desktop, f"设备码登录共享样式段里少了 {selector}"
+
+    component = (FRONTEND / "src" / "components" / "LoginDeviceCode.tsx").read_text(encoding="utf-8")
+    assert "copyText" in component, "配对码复制要走 lib/clipboard 的 copyText"
+    assert "fetch(" not in component, "共享展示组件不许裸发请求"
+    for text in ("打开授权页面并输入配对码完成登录", "已复制", "复制失败"):
+        assert text in component, f"LoginDeviceCode 缺少文案：{text}"
+
+    for page in (
+        FRONTEND / "src" / "pages" / "KernelDetailPage.tsx",
+        MOBILE_SRC / "pages" / "MobileRuntimesPage.tsx",
+    ):
+        source = page.read_text(encoding="utf-8")
+        assert "LoginDeviceCode" in source, f"{page.name} 要渲染共享设备码登录组件"
+        for event in ("provision.link", "provision.code"):
+            assert f"'{event}'" in source, f"{page.name} 要接住 {event} 事件"
+        assert "codex" not in source.lower(), f"{page.name} 不应对 Codex 特判（通用协议数据驱动）"
+
+    sw = (FRONTEND / "public" / "m" / "sw.js").read_text(encoding="utf-8")
+    shell = re.search(r"coda-m-shell-v(\d+)", sw)
+    asses = re.search(r"coda-m-assets-v(\d+)", sw)
+    assert shell and int(shell.group(1)) >= 162, "改过移动端外壳（mobile.css），sw.js 的 shell 缓存版本要 +1"
+    assert asses and int(asses.group(1)) >= 161, "改过移动端外壳，sw.js 的 assets 缓存版本要 +1"
 
 
 @needs_frontend

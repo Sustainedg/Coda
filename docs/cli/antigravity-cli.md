@@ -84,7 +84,8 @@ class AntigravityCliAgent(AgentDefinition):
 
 1. 助手先 POST `https://oauth2.googleapis.com/token` 探一次链路（HTTP 4xx/5xx 也算可达，
    避免浪费一次性授权码）；
-2. 内核打印授权链接，助手渲染二维码，并输出平台通用协议 `QR_IMAGE=<png路径>`；
+2. 内核打印授权链接，助手渲染二维码，并输出平台通用登录协议 `QR_IMAGE=<png路径>`
+   （通用约定含 `QR_IMAGE=` / `AUTH_LINK=` / `DEVICE_CODE=` / `INPUT_PROMPT=`；本内核只用二维码与输入提示）；
 3. 浏览器授权后把授权码贴回，助手打印 `INPUT_PROMPT=<提示文本>`；
 4. 平台把用户提交的文本经 stdin 写回登录子进程；
 5. 助手等待凭据落盘，成功后退出 0。

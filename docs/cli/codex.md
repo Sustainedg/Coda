@@ -29,6 +29,8 @@ Codex 是 OpenAI 的终端编码智能体。平台接入了它的两种运行形
 | `default_model` | `gpt-5-codex` |
 | `default_auth_style` | `bearer` |
 | `provisioner` | npm 包 `@openai/codex` |
+| `login_argv` / 登录助手 | `codex_login.py`（调 `codex login --device-auth`） |
+| 登录状态 / 多账号 | `auth_status()` 只读本机 `auth.json` 与槽位索引；支持多账号槽位切换 / 删除 |
 | `logo` | `/icons/kernels/openai.webp`（真彩色） |
 
 `Capabilities`：
@@ -52,10 +54,16 @@ skills=True     recording_gateway=True
 | 更新 | 同一个包装命令，包规格 `@openai/codex@latest` |
 | 卸载 | `npm uninstall -g @openai/codex` |
 | 查最新版 | `npm view @openai/codex version` |
-| 登录 | 未声明 `login_argv`；沿用本机 `codex` 的登录态 |
+| 登录 | `codex login --device-auth`（经 `codex_login.py` 助手；输出授权链接 + 配对码，配对码 15 分钟有效，成功写 `auth.json`） |
 
-登录态与自定义供应商配置在 `~/.codex`。技能物化时 `carry` 会把
-`config.toml` 与 `auth.json` 复制进隔离的 `CODEX_HOME`，否则会丢登录或丢供应商。
+登录态与自定义供应商配置在 `~/.codex`。详情页点「登录」后平台跑 `codex_login.py`：
+它调 `codex login --device-auth`，把内核输出翻成平台通用协议 `AUTH_LINK=<url>` 与
+`DEVICE_CODE=<配对码>`（链接 / 配对码不进任务日志，只留在管理员内存任务队列，重连时重放、
+任务收尾清除）。用户在浏览器打开授权页面并填入配对码完成授权后，内核把凭据写进
+`auth.json` 并退出 0；平台随后把这份 `auth.json` 字节原样存成一个账号槽位。
+技能物化时 `carry` 会把 `config.toml` 与 `auth.json` 复制进隔离的 `CODEX_HOME`，否则会丢登录
+或丢供应商；`auth.json` 每轮运行物化时复制一次，所以账号切换只对之后启动的对话（下一轮）生效，
+正在执行的一轮不换号。
 
 ---
 
@@ -205,7 +213,8 @@ Codex 自己会在约 90% 上限内再夹取。平台压缩与内核压缩并存
 ### 7.2 物化与隔离
 
 - `skill_mount()`：`home_name="codex-home"`，技能写进 `home/skills`。
-- `carry`：`config.toml`、`auth.json`（存在才带）。
+- `carry`：`config.toml`、`auth.json`（存在才带）。`auth.json` 每轮运行都会随隔离家物化复制一次，
+  所以切换账号槽位（写回真实 `auth.json`）对之后启动的对话 / 下一轮生效，正在执行的一轮不换号。
 - 运行期 `CODEX_HOME=<home>`，框架只物化分配到的技能。
 - **没有显式禁用自带技能的配置**：隔离目录里通常只有分配到的技能；
   `.system` 不随 `carry` 复制，内核是否在隔离家重新播种取决于 Codex 自身。
@@ -280,7 +289,13 @@ Codex 侧不做工具白名单：`exec` 是非交互，`app-server` 的 `approva
   由 Codex 用自己登录的账号鉴权。
 - `provider_name` 可自定义；留空用内置名 `coda`。
 - 不下发 `wire_api`，避免新旧版本默认协议不同导致启动失败。
-- `system_defaults()` / 模型发现 / 登录状态 / 多账号：**均未实现**。
+- **登录状态**：`auth_status()` 只读本机 `auth.json` 与槽位索引（不联网、不跑 CLI、不吐 token）；
+  `auth.json` 缺失 / 内容不完整时显式给出中文指引或要求重新登录。
+- **多账号槽位**：每次登录成功后把 `auth.json` 字节原样存进 `~/.codex/platform-accounts/`
+  （索引只存元数据、不含 token；槽位文件 0600、目录 0700）。平台接口可切换 / 删除槽位：
+  切换把选定槽位字节原样写回 `auth.json`，删除不动当前正在用的 `auth.json`；多个槽位可在内核
+  详情页（桌面 + 移动端）查看、切换。切换只影响之后启动的对话，正在跑的一轮不换号。
+- `system_defaults()` / 模型发现：**未实现**。
 - 记录网关：`recording_gateway=True`，ChatGPT 身份头
   （`chatgpt-account-id`、`originator: codex_cli_rs`、`session_id`）原样透传。
 
@@ -312,7 +327,7 @@ Codex 侧不做工具白名单：`exec` 是非交互，`app-server` 的 `approva
 6. **Codex 自带技能不随 npm 包分发**，要靠 `codex debug prompt-input` 播种；
    隔离 `CODEX_HOME` 不会自动带上 `.system`。
 7. **`-c otel.metrics_exporter="none"` 始终注入**，避免退出卡顿；旧版不认识的键会被忽略。
-8. **没有 `system_defaults` / 模型发现 / 登录状态 / 多账号**。
+8. **没有 `system_defaults` / 模型发现**。
 9. **脏行不崩**：合法 JSON 但不是对象时只进 debug 日志。
 
 ---
@@ -322,7 +337,12 @@ Codex 侧不做工具白名单：`exec` 是非交互，`app-server` 的 `approva
 | 文件 | 作用 |
 | --- | --- |
 | `backend/app/agents/builtin/codex.py` | 适配器 |
-| `backend/tests/test_adapters.py` | exec / app-server argv、网关 provider、事件解析、审批拒绝、窗口上报、workspace_only |
+| `backend/app/agents/builtin/codex_login.py` | 设备码登录助手（`login_argv` 指向它，输出 `AUTH_LINK=` / `DEVICE_CODE=`；成功后存账号槽位） |
+| `backend/app/agents/builtin/codex_accounts.py` | 多账号槽位：存档 / 切换 / 删除（`platform-accounts/`） |
+| `backend/tests/test_adapters.py` | exec / app-server argv、网关 provider、事件解析、审批拒绝、窗口上报、workspace_only、登录态与账号槽位 |
+| `backend/tests/test_codex_login.py` | 登录助手：脱敏、协议行提取、超时与快照存档 |
+| `backend/tests/test_codex_accounts.py` | 账号槽位：存档、切换、删除、索引损坏与路径穿越 |
+| `backend/tests/test_provisioning_login_links.py` | `provision.link` / `provision.code` 协议行、校验、重连重放与收尾清除 |
 | `backend/tests/test_native_compaction.py` | `model_context_window` / `model_auto_compact_token_limit` |
 | `backend/tests/test_skillhub.py` | 技能根与跨内核共享 |
 | `backend/tests/test_recording_gateway.py` | ChatGPT 身份头透传 |

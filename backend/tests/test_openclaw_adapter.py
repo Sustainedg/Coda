@@ -319,7 +319,7 @@ def test_mounts_work_with_bare_context():
 def test_logo_declared():
     definition = get_agent("openclaw")
     assert definition.logo == "/icons/kernels/openclaw.svg"
-    assert definition.logo_style == "mask"
+    assert definition.logo_style == "image"
 
 
 def test_provisioner_uses_npm():

@@ -195,7 +195,7 @@ HOST_PROJECT_DIR=/path/to/projects \
 > 它的自定义网关走隔离目录里的 `.qwen/settings.json`（`modelProviders`），
 > 官方链路是设备码登录，不需要 API Key。
 >
-> Pi Coding Agent（`pi`）要求 **Node.js ≥ 22.19**；自定义网关写隔离目录里的
+> Pi Agent（`pi`）要求 **Node.js ≥ 22.19**；自定义网关写隔离目录里的
 > `models.json`，官方登录态 P0 不共享（请先绑定网关）。
 
 ### IM 平台（只用长连接 / 长轮询，不开公网端口）

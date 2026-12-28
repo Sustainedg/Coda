@@ -1,4 +1,4 @@
-"""Pi Coding Agent（``@earendil-works/pi-coding-agent``）适配器。
+"""Pi Agent（``@earendil-works/pi-coding-agent``）适配器。
 
 Pi 是 Earendil Works 的终端编码智能体：一次运行一个子进程，``--mode json`` 把
 会话事件逐行写成 JSONL，提示词从 stdin 读入。平台按「一轮一进程」接它：
@@ -245,7 +245,7 @@ def _content_text(content: Any, block_type: str) -> str:
 @register_agent
 class PiAgent(AgentDefinition):
     id = "pi"
-    name = "Pi Coding Agent"
+    name = "Pi Agent"
     vendor = "Earendil Works"
     description = (
         "Earendil Works 的终端编码智能体 Pi：JSON 事件流、会话续接、原生人格，"

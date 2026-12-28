@@ -59,7 +59,7 @@
 | [`hermes-agent.md`](cli/hermes-agent.md) | Hermes：stream-json、HERMES_HOME、技能归属清单、上下文边界 |
 | [`custom-cli.md`](cli/custom-cli.md) | 自定义 CLI：零代码声明命令 / 输出格式 / 会话续接，适合私有内核 |
 | [`qwen-code-cli.md`](cli/qwen-code-cli.md) | Qwen Code CLI：HOME / USERPROFILE 隔离、设备码登录、Auto-Memory、技能与 MCP |
-| [`pi.md`](cli/pi.md) | Pi Coding Agent：JSON 事件流、`--session-id` 续接、隔离家配置、技能 / MCP、原生压缩 |
+| [`pi.md`](cli/pi.md) | Pi Agent：JSON 事件流、`--session-id` 续接、隔离家配置、技能 / MCP、原生压缩 |
 | [`minimax-code-cli-plan.md`](cli/minimax-code-cli-plan.md) | MiniMax Code CLI 接入方案（尚未落地）：mcode、数据目录、技能串味与 MCP 缺口 |
 
 ---
@@ -103,8 +103,12 @@
 | [`自更新多源方案.md`](计划任务/自更新多源方案.md) | 平台自更新多源（GitHub + OpenList 公开分享）：硬编码源、并行竞速、签名清单与隐藏配置，待开工 |
 | [`weixin-ilink-im-plan.md`](计划任务/weixin-ilink-im-plan.md) | 微信个人号 iLink Bot 接入 IM 域：阶段 1（扫码登录 + 文本收发 + runtime_secret）与阶段 2（图片 / 文件 / 视频入站 AES-128-ECB）已落地，阶段 3（typing）待做 |
 | [`桌面启动加速与安装期预热方案.md`](计划任务/桌面启动加速与安装期预热方案.md) | 桌面端首次启动慢 / 60 秒超时弹窗：P0 可观测与失败收尾、P1 后端就绪前移、P2 安装期预热、P3 打包加固均已交付（待客户机实测） |
+| [`Windows桌面端初始化与启动深度优化方案.md`](计划任务/Windows桌面端初始化与启动深度优化方案.md) | Windows 端安装慢、首启 60s、日常启动 26s 深度治理：W1 瘦身路径修复与消除 `yield` 后阻塞、W2 直跑只读后端与构建期预编译、W3 Python 运行时 Zip 打包、W4 启动减负埋点、W5 远程优先与开机静默托盘，待开工 |
 | [`可维护性改进方案.md`](计划任务/可维护性改进方案.md) | 大文件 · 胖 API · 双端逻辑 · 契约自动化：P0 立规矩、P1 收逻辑、P2 拆热点，待开工 |
 | [`内核分级与跨内核委派治理方案.md`](计划任务/内核分级与跨内核委派治理方案.md) | 第二版提案，待决策。维护分级与召唤修复、网关计量与协作对账、本机单层委派、跨设备单跳准入条件及分批验收 |
+| [`对话列表项目文件夹展示方案.md`](计划任务/对话列表项目文件夹展示方案.md) | 方案已拍板待实施：左侧对话列表按项目文件夹展示（普通对话归「默认」、默认仅展开当前夹与「默认」、支持手动拖拽排序、可切平铺视图、项目内直接新建）并剔除主导航「对话」右侧重复「＋」 |
+| [`external-mcp-lan-access-plan.md`](计划任务/external-mcp-lan-access-plan.md) | 对外 MCP Server 局域网与外部访问统一方案（桌面端随「允许局域网访问」自动放行 `/api/mcp`、CORS 暴露 `Mcp-Session-Id`、前端多端点展示与配置切换），待开工 |
+| [`saas-sdk-api-plan.md`](计划任务/saas-sdk-api-plan.md) | 对外 SaaS SDK 接口与运行时纯底层下沉方案（独立 `/api/v1/*` 旁路域 + `runtime/` 下沉观测投影 / 工作区文件 / 全局外部并发护栏 / 可信访问范围 + 薄 Client SDK，M0–M4），待拍板 / 开工 |
 ---
 
 ## 6. 阅读顺序建议

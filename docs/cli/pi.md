@@ -1,4 +1,4 @@
-# Pi Coding Agent 接入说明
+# Pi Agent 接入说明
 
 > 状态：**适配器已落地**（`backend/app/agents/builtin/pi.py`）。
 > 调研 / 落地版本：npm `@earendil-works/pi-coding-agent@1.8.0`（2026-12），Node.js ≥ 22.19.0。
@@ -170,7 +170,7 @@ trust-gated 的项目本地配置与资源。
 
 | 项 | 值 |
 | --- | --- |
-| `id` / `name` | `pi` / `Pi Coding Agent` |
+| `id` / `name` | `pi` / `Pi Agent` |
 | `vendor` | `Earendil Works` |
 | `runtime` / `executable` | `Runtime.CLI` / `pi` |
 | `protocol` | `openai` |

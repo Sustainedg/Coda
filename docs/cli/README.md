@@ -40,7 +40,7 @@
 | CodeBuddy CLI | `--resume` | `--append-system-prompt` / `--system-prompt` | `CODEBUDDY_CONFIG_DIR` |
 | 豆包 CLI | `--resume` | 折进 stdin | `HOME`（+ 平台维护 `XDG_DATA_HOME`） |
 | Qwen Code | `--resume` | `--append-system-prompt` / `--system-prompt` | `HOME`（Windows 同时设 `USERPROFILE`） |
-| Pi Coding Agent | `--session-id` | `APPEND_SYSTEM.md` / `SYSTEM.md` | `PI_CODING_AGENT_DIR` |
+| Pi Agent | `--session-id` | `APPEND_SYSTEM.md` / `SYSTEM.md` | `PI_CODING_AGENT_DIR` |
 | OpenClaw | `--session-id`（首轮由隔离家路径派生） | `SOUL.md` / `AGENTS.md` / `IDENTITY.md`（平台写托管区） | `OPENCLAW_HOME` / `OPENCLAW_STATE_DIR` / `OPENCLAW_CONFIG_PATH` + `HOME` |
 | Hermes | `--resume` | `SOUL.md` 或 `-q` 前置 | `HERMES_HOME` |
 | Custom CLI | 仅 `{session}` 占位符 | 仅不可续接时框架折进 prompt | 无 |
@@ -57,7 +57,7 @@
 | CodeBuddy CLI | ✅ | 配置 / 会话随隔离目录 | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 豆包 CLI | ✅ | 无（`AGENTS.md` 会改用户项目，不写） | ❌ | ✅ | ❌ | ❌ | ❌ |
 | Qwen Code | ✅ | Auto-Memory（`memories/`，按对话隔离） | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Pi Coding Agent | ✅ | 无（会话 JSONL 随隔离家） | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Pi Agent | ✅ | 无（会话 JSONL 随隔离家） | ✅ | ✅ | ✅ | ✅ | ✅ |
 | OpenClaw | ✅ | 无（`SOUL.md` 每轮按配置重建，不积累） | ✅ | ✅ | ✅ | ❌（P0 无 context 事件） | ❌ |
 | Hermes | ✅ | `SOUL.md`（平台写） | ✅ | ✅ | ✅ | ❌ | ❌ |
 | Custom CLI | ⚠️ 仅不可续接时 | 取决于外部 CLI | ❌ | ❌ | ❌ | ❌ | ❌ |

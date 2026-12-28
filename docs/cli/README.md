@@ -12,7 +12,7 @@
 | --- | --- | --- | --- |
 | [`claude-code.md`](claude-code.md) | `claude-code` | CLI `claude` | 能力最完整：原生人格、技能、MCP、上下文压缩全接 |
 | [`codex.md`](codex.md) | `codex` | CLI `codex`（app-server / exec） | JSON-RPC 常驻，窗口可信；app-server 人格注入有缺口 |
-| [`deepseek-harness.md`](deepseek-harness.md) | `deepseek-harness` | CLI `dsh` | AGENTS.md 原生人格，覆盖层做严格技能 / MCP |
+| [`deepseek-harness.md`](deepseek-harness.md) | `deepseek-harness` | CLI `dsh`（`sdk` JSON-RPC） | SDK 双向 JSON-RPC；AGENTS.md 原生人格，覆盖层做严格技能 / MCP 与原生压缩 |
 | [`openai-harness.md`](openai-harness.md) | `openai-harness` | 进程内 HTTP | 任意 OpenAI 兼容端点；自带工具循环与 MCP 客户端 |
 | [`antigravity-cli.md`](antigravity-cli.md) | `antigravity-cli` | CLI `agy` | 账号型；技能 / MCP 暂未接入 |
 | [`codebuddy-cli.md`](codebuddy-cli.md) | `codebuddy-cli` | CLI `codebuddy` | Claude Code 同构；models.json 网关、多账号 |
@@ -34,7 +34,7 @@
 | --- | --- | --- | --- |
 | Claude Code | `--resume` | `--append-system-prompt` / `--system-prompt` | `CLAUDE_CONFIG_DIR` |
 | Codex | `exec resume` / `thread/resume` | exec 折进 stdin；app-server 当前不下发 | `CODEX_HOME` |
-| DeepSeek Harness | `--session-id`（只认 `session-` 前缀） | 写 `$DSH_HOME/AGENTS.md` | `DSH_HOME` / `DSH_AGENTS_HOME` |
+| DeepSeek Harness | `session/resume`（只认 `session-` 前缀） | 写 `$DSH_HOME/AGENTS.md` | `DSH_HOME` / `DSH_AGENTS_HOME` |
 | OpenAI Harness | 无服务端会话，DB 回放 | 每轮 `system` 消息 | 无（进程内） |
 | Antigravity CLI | `--conversation` | 折进 stdin | 无（真实 `~/.gemini`） |
 | CodeBuddy CLI | `--resume` | `--append-system-prompt` / `--system-prompt` | `CODEBUDDY_CONFIG_DIR` |
@@ -51,7 +51,7 @@
 | --- | :---: | --- | :---: | :---: | :---: | :---: | :---: |
 | Claude Code | ✅ | `MEMORY.md`（按对话隔离，不跨会话） | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Codex | ⚠️ 仅 exec / transcript | `AGENTS.md`（内核读；平台不隔离） | ✅ | ✅ | ✅ | app-server ✅ | app-server ✅ |
-| DeepSeek Harness | ✅ | `AGENTS.md`（平台写） | ✅ | ✅ | ✅（无 SSE） | ✅ | ❌ |
+| DeepSeek Harness | ✅ | `AGENTS.md`（平台写） | ✅ | ✅ | ✅（无 SSE） | ✅ | ✅ |
 | OpenAI Harness | ✅ | 无 | ✅ | ✅（索引 + `read_skill`） | ✅（stdio / HTTP / SSE） | ✅ | ❌ |
 | Antigravity CLI | ✅ | 未接入 | ❌ | ❌ | ❌ | ❌ | ❌ |
 | CodeBuddy CLI | ✅ | 配置 / 会话随隔离目录 | ✅ | ✅ | ✅ | ✅ | ✅ |

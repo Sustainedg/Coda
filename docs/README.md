@@ -51,7 +51,7 @@
 | [`cli/README.md`](cli/README.md) | CLI 接入总览：统一契约、记忆 / 上下文 / 技能 / MCP 的公共机制、全部内核对照表 |
 | [`claude-code.md`](cli/claude-code.md) | Claude Code：原生人格、CLAUDE.md / 原生记忆、技能、MCP、原生压缩 |
 | [`codex.md`](cli/codex.md) | Codex：app-server 常驻协议、AGENTS.md、CODEX_HOME、config.toml、上下文窗口 |
-| [`deepseek-harness.md`](cli/deepseek-harness.md) | DeepSeek Harness：headless JSON 事件、AGENTS.md、沙箱权限、技能与 MCP |
+| [`deepseek-harness.md`](cli/deepseek-harness.md) | DeepSeek Harness：纯 `dsh sdk` 双向 JSON-RPC、三层插件治理、原生上下文压缩、AGENTS.md、技能与 MCP |
 | [`openai-harness.md`](cli/openai-harness.md) | 进程内 OpenAI 兼容内核：工具循环、技能索引、自研 MCP 客户端、上下文计量 |
 | [`antigravity-cli.md`](cli/antigravity-cli.md) | Antigravity CLI：OAuth 登录、会话续接、prompt 注入人格、MCP 边界 |
 | [`codebuddy-cli.md`](cli/codebuddy-cli.md) | CodeBuddy CLI：Claude Code 同构协议、models.json 网关、多账号、技能与 MCP |

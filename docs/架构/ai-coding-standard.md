@@ -264,10 +264,13 @@ Codex `-c` 覆盖），为空 = 不干预。
   令牌明文只进 `Invocation.env`，并声明 `McpMount.secret_free_files=True`；框架仍逐字节扫描
   落盘文件，发现明文立即 409）。
   分配、换内核、运行、接口读模型都问它，禁止各处维护内核清单。
-- **与知识库一致**：Memora 内置项的 `memory_provider=memora`，智能体 `memory_enabled/provider`
-  与 MCP 绑定是同一份分配事实；`PATCH /api/agents/{id}` 与 `PUT /api/agents/{id}/mcp-servers`
-  两条写入口共用一个事务，带 `expected_revision` 乐观锁与 `confirm_memory_switch` 确认；
-  旧的 `mcp_ids` 请求不得新建、换绑或隐式删除身份。
+- **声明式 `prompt_notice`**：Memora 就是普通内置 MCP 服务（`builtin_key=memora`），在
+  `app/builtin_mcp.py` 用 `BuiltinServer.prompt_notice` 声明提示文案；`agent_mcp_servers` 是
+  绑定的唯一权威。运行层与上下文估算层只认「声明了 `prompt_notice` 的内置服务」，不得特判
+  `memora` 或具体 `type_id`；提示只在最终实际挂载后注入（辅助运行与协作 `node.mcp_ids` 排除
+  不注入）。MCP 分配统一走 `PUT /api/agents/{id}/mcp-servers` 的 `bindings`（`expected_revision`
+  乐观锁 + `expected_type_id`）；旧的 `mcp_ids` 请求不得新建、换绑或隐式删除身份。Basic Memory
+  捆绑功能与旧的 `/api/system/memory/*` 路由已彻底移除。
 - **密钥**：凭据密文、env / headers 都只经 `app/security.py`；接口只回掩码；事件、日志、
   提示词与测试输出不得出现令牌或 `Authorization` 原值。CLI 独立身份的令牌明文只经
   `Invocation.env`（`agents/mcp.py:plan_required_http_env` 生成的确定性变量名）交付，

@@ -708,7 +708,7 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
   `agents/mcp.py:plan_required_http_env` 是纯函数，只按「`required=True` 且 `transport == "http"`」
   的服务器顺序生成确定性映射 `CODA_MCP_BEARER_<idx>`（值为**裸令牌**，不含 `Bearer ` 前缀）与
   `CODA_MCP_HEADER_<idx>_<hidx>`（非 Bearer 请求头 / 非 Bearer 形式的 Authorization，完整值），
-  不受任务进度卡 / Basic Memory / 共享服务增删影响；适配器在 `effective_env` 之后覆盖注入，
+  不受任务进度卡 / 共享服务增删影响；适配器在 `effective_env` 之后覆盖注入，
   防止用户 `options["env"]` 劫持同名变量。适配器用 `McpMount.secret_free_files=True` 声明
   「本轮落盘文件不含明文密钥」，框架因此不要求 `sensitive_files`，缺少 POSIX 权限位的 Windows
   也能开放 CLI 独立身份；**零信任兜底不降级**——仍对全部落盘文件做逐字节明文密钥扫描，
@@ -795,29 +795,41 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
 退回已有围栏协议，不创建令牌、不设置 `ctx.task_card_mcp`；已创建上下文后凭据落盘失败会
 `finish` 并终止准备，不保留无效配置或权限。
 
-**知识库 MCP（平台内部能力）**：智能体的 `memory_enabled` / `memory_provider` / `memory_mode`
-是平台级字段（不是内核 ConfigField，换内核记忆归属不变）。`memory_provider` 只取
-`basic_memory`（默认，旧库）或 `memora`；`memory_mode` 只属于 Basic Memory，切走时保留旧值。
-Basic Memory 启用后 `prepare_mcp_home` 会滤掉手工分配的旧 Basic Memory 条目，并追加一条
-内部 server（slug `basic-memory`）：
+**知识库：声明式 `prompt_notice` 的普通内置 MCP**：Basic Memory 捆绑功能已彻底移除，
+平台不再内置 / 安装 / 自动挂载 `basic-memory`。内核 system prompt 里的知识库说明来自**声明**：
 
-- 先按适配器能力过滤候选：`shared` 依次尝试 HTTP、stdio，`private` 只允许 stdio；
-  HTTP 未起且 stdio 不被允许时明确告警，不越过计划；知识库提示、估算与物化使用同一候选口径；
-- `shared`：共享库，可见 `main` + `agent-shared`（复数约束补丁缺失时回落单项目
-  `agent-shared`），优先用平台内常驻 streamable-http 进程，避免每轮重启 `bm mcp` 的冷启动；
-- `private`：每个智能体一个项目 `agent-<id8>`，走 stdio，按进程环境约束隔离；
-- 项目注册以 `config.json` 为权威，`runtime/memory_settings.ensure_project` 会抢救
-  「数据库有、config 没有」的半截项目；
-- 提示词由 `app/knowledge_base.notice` 注入，明确项目名、工具名与调用约定。
-
-Memora 则来自普通 MCP 分配（内置项 `memory_provider=memora`，身份从 `agent_mcp_servers`
-读取，不在 profile 另存身份或 Token）：两条写入口（`PATCH /api/agents/{id}` 与
-`PUT .../mcp-servers`）共用同一事务，计算最终完整绑定与提供方后由 `replace_bindings`
-一次写入；同一保存操作 `mcp_revision` 最多加一。启用 / 更换身份 / 跨提供方切换需要
-`expected_revision` 与显式确认；关闭或从新 PUT 移除 Memora 时保留 `memory_provider=memora`、
-身份与远端数据，但不自动开启旧库。本轮提示词按实际挂载生成（先 `list_projects`，再用
-`project_id` 调 `search_notes` / `read_note` / `create_note`，更新用 `expected_sha256`），
-辅助任务与节点排除不追加；估算点只读已授权元数据，不可用时省略提示并注明近似。
+- `app/builtin_mcp.py` 的 `BuiltinServer.prompt_notice: str | None`（Memora 的说明文案就在
+  `MEMORA.prompt_notice`）；普通服务 / 未声明的内置项为空；
+- 框架层**只认「声明了 `prompt_notice` 的内置 MCP 服务」**，不得特判 `memora`、具体
+  `type_id` 或 `builtin_key`：
+  - `mcp_execution.prompt_notices_from_selections(selections, scenario=…)` 按已选好的无密选择
+    收集（`AUXILIARY` 返回空）；
+  - `mcp_execution.mounted_prompt_notices(selections, mcp_servers)` **只在 `item.slug` 出现在
+    最终 `ctx.mcp_servers` 里时**才贡献文案（R4：准备失败 / 路由剔除 / 挂载审计去掉都不注入）；
+  - 运行层（`runtime/service.py`、`collab/execution.py`）在 `prepare_mcp_home()` 之后用
+    `mounted_prompt_notices` 重拼最终 `system_prompt`（保留技能索引）；辅助运行与协作节点
+    `node.mcp_ids` 排除都不注入；
+  - `mcp_execution.estimate_mcp_notices(session, profile)` 只读元数据（不取密 / 不发 HTTP），
+    逐项校验归属、可用、启用与身份 / 凭据就绪；不可用则跳过并标记 `approximate=True`，
+    估算接口据此注明近似（`mcp_notices_estimate` / `mcp_notices_note`）。
+- **Memora 就是普通内置 MCP 服务**：`builtin_key=memora`、`auth_mode=identity`、
+  `binding_policy=exclusive`、`transport=http`（首版只支持根路径 `/mcp/agent`），由
+  `agent_mcp_servers` 分配生效（单一事实来源）；不再有 `memory_enabled` / `memory_provider` /
+  `memory_binding` / `confirm_memory_switch` 等旧字段与 `basic_memory ↔ memora` 双写逻辑。
+  身份从 `agent_mcp_servers` 读取，不在 profile 另存身份或 Token；`PATCH /api/agents/{id}`
+  只负责普通字段，MCP 分配统一走 `PUT /api/agents/{id}/mcp-servers` 的 `bindings`
+  （乐观锁 `expected_revision` / `expected_type_id`）。换内核丢弃不兼容 MCP 时显式递增
+  `mcp_revision`；跨用户换核且涉及独立身份绑定返回 404。
+- **旧库兼容**：`agent_profiles` 仍保留 `memory_enabled` / `memory_mode` / `memory_provider`
+  三个**已废弃的历史兼容列**（旧库 `create_all` 建表时 `NOT NULL` 且没有 SQL 默认值），
+  新逻辑不再读写；只保留 ORM 映射与 Python 默认值，避免旧库新建智能体 `INSERT` 报
+  `NOT NULL constraint failed`。旧库的历史 `basic_memory` 记录不再挂载 `bm`，旧的 `memora`
+  记录（带绑定）无缝继续挂载并注入 `MEMORA.prompt_notice`。用户磁盘上的 `.basic-memory`
+  与历史笔记**绝不删除**。
+- 旧 `/api/system/memory/*` 路由、请求模型与 Basic Memory 相关模块（`knowledge_base.py`、
+  `runtime/agent_memory.py`、`runtime/memory_http.py`、`runtime/memory_settings.py`）均已删除；
+  设置页不再有「知识库」标签，智能体「记忆」页只剩「核心记忆 + 用户偏好 + 保存」。详见
+  [`功能文档/记忆系统.md`](../功能文档/记忆系统.md)。
 
 **验证工具（T07）**：`scripts/verify_mcp_transports.py` 默认只启动项目内回环模拟服务
 （stdio / Streamable HTTP JSON 响应 / Streamable HTTP SSE 响应 / 旧 SSE），用进程内客户端
@@ -826,7 +838,7 @@ Memora 则来自普通 MCP 分配（内置项 `memory_provider=memora`，身份�
 `--kernel <id>` 时只在隔离 HOME / XDG / 工作目录与虚构环境里调用本机 CLI；没有模型端点或
 无法观察工具调用时如实记为未执行，不把 `mcp list` 当成通过。
 
-详见 [`功能文档/记忆系统.md`](../功能文档/记忆系统.md) §3.4–§3.7（Basic Memory）与 §7（Memora 外部知识库）。
+详见 [`功能文档/记忆系统.md`](../功能文档/记忆系统.md)（声明式 `prompt_notice` 与内置 Memora MCP）。
 
 **平台内置的通用服务器**：`scripts/mcp/image_mcp_server.py` 是随平台分发的一个「图片生成」MCP
 服务器（stdio、纯标准库）——把 OpenAI 兼容网关的生图接口包成一个 `generate_image` 工具：
@@ -913,7 +925,7 @@ custom_kernels(id="ck-…", name, vendor, description, gateway_id→gateways, de
                # 用户自建 OpenAI 兼容内核：没有可执行文件，是 OpenAICompatibleHarness 的命名实例；
                # 地址 / 密钥 / 模型白名单都落在随行创建的 kind="custom" 网关上
 agent_profiles(id, name, avatar, avatar_preset, avatar_file, tagline, description, system_prompt,
-               core_memory, user_preferences, memory_enabled, memory_mode, type_id,
+               core_memory, user_preferences, memory_enabled, memory_mode, memory_provider, type_id,
                gateway_id→gateways, model, account_id,
                options JSON, enabled, is_default, group_name, deleted_at, owner_id)
                -- account_id = 多账号内核的账号槽位（只在官方默认链路生效，见 §4.1）
@@ -925,9 +937,9 @@ agent_profiles(id, name, avatar, avatar_preset, avatar_file, tagline, descriptio
                -- core_memory / user_preferences 是「核心记忆 / 用户偏好」：跨对话的长效事实，
                -- 由 app.persona.compose_system_prompt 拼进 system prompt 最前方（协作与 IM 同样生效），
                -- 现为手动编辑，未来会有程序化写入方（见 docs/说明/agent-core-memory.md）
-               -- memory_enabled / memory_mode = 平台知识库（Basic Memory）：运行时由
-               -- runtime/agent_memory.py 自动挂 MCP，shared 用项目 agent-shared、
-               -- private 用 agent-<id8>；提示词声明见 app/knowledge_base.py
+               -- memory_enabled / memory_mode / memory_provider = 已废弃的历史兼容列（旧库建表时
+               -- NOT NULL 且无 SQL 默认值，只保留映射与默认值兜底 INSERT）；Basic Memory 捆绑已移除，
+               -- 新逻辑不再读写；Memora 绑定只认 agent_mcp_servers，提示见 builtin_mcp.MEMORA.prompt_notice
 credentials(id, name, description, value_encrypted, created_at, updated_at, deleted_at, owner_id)
 agent_credentials(agent_profile_id→agent_profiles, credential_id→credentials，复合主键 + position)
 conversations(id, title, agent_profile_id→agent_profiles, session_id, workspace_dir, model, archived,
@@ -1007,7 +1019,7 @@ runtime_status(type_id PRIMARY KEY, installed, version, detail, checked_at)
                 # 「内核管理」的可用性缓存：读接口只读这里，探测由后台线程 / 定时任务做
 kernel_network_settings(type_id PRIMARY KEY, mode(inherit|proxy|direct), proxy_url, updated_at)
 platform_settings(key PRIMARY KEY, value, updated_at)
-                # 平台级键值（代理、标题、上下文、记忆系统等配置）
+                # 平台级键值（代理、标题、上下文等配置）
 
 -- 协作域（独立于对话域，见 docs/计划任务/collaboration-design.md）
 collab_teams(id, name, description, entry_key, workspace_dir, graph JSON, budget JSON, owner_id)
@@ -1393,7 +1405,7 @@ frontend/
   **内核管理只有一处**（桌面端「设置 → 内核管理」；移动端「设置 → 内核管理」进独立一页），
   老地址 `/runtimes` 重定向到桌面端那个标签页。
 - **桌面端设置页按设置类型分标签页**：系统（主题 / 网络代理） · 桌面 · 账号 · 用户（仅管理员） ·
-  对话 · 网关 · 外部 API · 凭据 · 记忆系统 · 内核管理 · 关于（`pages/SettingsPage.tsx` 的 `ALL_TABS`），当前页写在
+  对话 · 网关 · 外部 API · 凭据 · 备份 · 内核管理 · 关于（`pages/SettingsPage.tsx` 的 `ALL_TABS`），当前页写在
   `?tab=` 上（刷新、分享链接、老地址重定向都能落到正确的页）。标签栏独占一行（页头只留标题，
   分割线交给标签栏）；标签数量以 `ALL_TABS` 为准，不在文档里写死。
   分页只是分组 —— 各项设置的组件与语义没变，每个组件仍自带标题与说明；**只读信息收进「关于」**
@@ -1410,7 +1422,7 @@ frontend/
   逐字一致）。形态是**凹槽 + 抬起的选中块**（更高的面 + 外阴影 + 一道细边，选中态前面一颗会亮起的
   品牌色圆点 —— 不选中也占位，切换时文字不会左右跳），带 `:focus-visible` 焦点环与
   `prefers-reduced-motion` 降级；选中态文字用 `--text` 压在面板色上，两种主题都过 WCAG AA。
-- **移动端设置页**只留「外观 / 配置 / 记忆系统（仅管理员）/ 备份（仅管理员）/
+- **移动端设置页**只留「外观 / 配置 / 备份（仅管理员）/
   版本更新（仅管理员）/ 更多」：运行概览、版本记录这类信息
   看桌面端即可；「版本更新」与桌面端共用 `/api/update/*`（检测 · 更新 · 回滚，后端重启后走
   `mobile/pwa.ts:refreshShell()` 清缓存再重载，避免 PWA 继续吃旧外壳），成员看不到入口。

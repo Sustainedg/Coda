@@ -20,7 +20,6 @@ from typing import Any, AsyncIterator
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import knowledge_base
 from ..agents import AgentContext, AgentDefinition, get_agent
 from ..agents.events import AgentEvent
 from ..models import AgentProfile, Gateway, new_id
@@ -29,14 +28,15 @@ from ..runtime.credentials import decrypt_for_profile
 from ..runtime.gateway import bind_gateway
 from ..runtime.kernel_network import resolve as resolve_network
 from ..runtime.manager import ActiveRun
-from ..runtime.mcp import McpError, memory_turn_for_metadata, prepare_mcp_home
+from ..runtime.mcp import McpError, prepare_mcp_home
 from ..runtime import mcp_secrets
 from ..runtime.mcp_execution import (
     McpScenario,
     McpScope,
     McpSelection,
     build_scope,
-    mounted_memory_turn,
+    mounted_prompt_notices,
+    prompt_notices_from_selections,
     resolve_bindings,
 )
 from ..runtime.runner import stream_run
@@ -413,26 +413,16 @@ async def _build_context(
                 f"节点「{node_name}」使用了独立身份服务，"
                 "但本次运行的归属与该智能体的归属不一致，无法使用它的身份"
             )
-    try:
-        memory_turn = await memory_turn_for_metadata(
-            session,
-            profile,
-            override_ids=override_mcp_ids,
-            scenario=scope.scenario if scope is not None else McpScenario.COLLAB_STEP,
-            strict=True,
-        )
-    except McpError as exc:
-        raise StepError(f"节点「{node_name}」的知识库配置无效：{exc}") from None
-    # 知识库提示先只带已确认的 Memora；Basic Memory 等真实挂载完成后再决定（R4）。
-    provisional_notice = (
-        knowledge_base.turn_notice(profile, memory_turn)
-        if knowledge_base.uses_memora(profile)
-        else None
+    # 服务说明（声明式 prompt_notice）先按已选好的无密选择生成；最终提示等
+    # prepare_mcp_home 后按实际挂载重拼（R4）。
+    provisional_notices = prompt_notices_from_selections(
+        selections or [],
+        scenario=scope.scenario if scope is not None else McpScenario.COLLAB_STEP,
     )
     # 统一拼装（核心记忆 + 用户偏好 + 人格 + 凭据说明，见 app.persona）：与对话域同一份，
     # 协作节点天然带着各自智能体的记忆（协作 C5「不共享记忆」指不共享对话历史，两者不冲突）。
     system_prompt = compose_system_prompt(
-        profile, resolved.credentials, knowledge_notice=provisional_notice
+        profile, resolved.credentials, mcp_notices=provisional_notices
     )
     if system_prompt and not definition.capabilities.native_system_prompt:
         # 适配器不接受独立人格参数时，把人格折进这一轮的输入（同对话链路的做法）
@@ -482,13 +472,10 @@ async def _build_context(
         # 物化 / 受限读取 / 含密写入失败都要转成 StepError（带节点名与安全原因）；
         # 绝不能把原始 McpError 抛到 engine（那里只捕获 StepError，会把步骤卡死）。
         raise StepError(f"节点「{node_name}」的 MCP 连接准备失败：{exc}") from None
-    # 按最终实际挂载结果决定知识库提示，并同步到本轮系统提示 / 折叠文本。
-    final_memory = mounted_memory_turn(profile, ctx.mcp_servers, memory_turn)
-    knowledge_notice = knowledge_base.turn_notice(profile, final_memory)
+    # 按最终实际挂载结果决定服务说明，并同步到本轮系统提示 / 折叠文本。
+    mounted_notices = mounted_prompt_notices(selections or [], ctx.mcp_servers)
     system_prompt = system_prompt_with_skill_index(
-        compose_system_prompt(
-            profile, resolved.credentials, knowledge_notice=knowledge_notice
-        ),
+        compose_system_prompt(profile, resolved.credentials, mcp_notices=mounted_notices),
         ctx.skill_index_prompt,
     )
     if system_prompt and not definition.capabilities.native_system_prompt:

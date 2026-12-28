@@ -570,7 +570,6 @@ async def test_builtin_mcp_servers_are_seeded_editable_and_parameterized(
                 assert view["binding_policy"] == "exclusive"
                 assert view["endpoint_editable"] is True
                 assert view["supports_verification"] is True
-                assert view["memory_provider"] == "memora"
                 continue
             assert row.command and row.args
             assert Path(row.args[0]).is_file()  # 脚本必须随包存在，否则内置服务器起不来

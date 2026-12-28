@@ -99,7 +99,7 @@ def test_agent_settings_splits_memory_and_env_into_their_own_tabs():
     """设定页按「一块信息一个标签」分组：记忆 / 环境变量各有自己的标签与保存按钮。
 
     这条守卫钉住的是**信息架构**（不是样式）：
-    - 「记忆」标签里只有记忆三件套（核心记忆 / 用户偏好 / 知识库），
+    - 「记忆」标签里只有「核心记忆 + 用户偏好」两个输入框与保存按钮（不再有知识库区块），
       **不含**身份介绍（系统提示词）—— 身份介绍归「基础信息」；
     - 「环境变量」标签里是凭据（凭据即运行时注入的环境变量）；
     - 两端（桌面 / 移动）的标签清单必须一致：移动端不是桌面端的窄屏版，
@@ -119,11 +119,19 @@ def test_agent_settings_splits_memory_and_env_into_their_own_tabs():
     assert tab_ids(desktop) == expected, f"桌面端标签清单应为 {expected}"
     assert tab_ids(mobile) == expected, f"移动端标签清单应与桌面端一致：{expected}"
 
-    # 记忆标签：三个记忆字段 + 知识库，且**不含**身份介绍。
+    # 记忆标签：只有核心记忆 + 用户偏好两个输入框，**不含**知识库区块与身份介绍。
     memory_block = desktop.split("function AgentMemoryPanel", 1)[1].split("\nfunction ", 1)[0]
     assert "MemoryField" in memory_block, "记忆标签要渲染记忆字段"
-    assert "KnowledgeBaseFields" in memory_block, "记忆标签要渲染知识库开关"
+    assert memory_block.count("<MemoryField") == 2, "记忆标签只保留核心记忆 + 用户偏好两个输入框"
+    assert "KnowledgeBaseFields" not in memory_block, "记忆标签不再有知识库区块"
+    assert "reloadMemory" not in memory_block and "stale.memory" not in memory_block
     assert "systemPrompt" not in memory_block, "记忆标签不该放身份介绍（系统提示词归基础信息标签）"
+
+    # 移动端「记忆」标签同样只有两个输入框与保存按钮。
+    mobile_memory = mobile.split("function AgentMemoryPanel", 1)[1].split("\nfunction ", 1)[0]
+    assert mobile_memory.count("<MemoryField") == 2
+    assert "KnowledgeBaseFields" not in mobile_memory
+    assert "reloadMemory" not in mobile_memory and "stale.memory" not in mobile_memory
 
     # 环境变量标签：凭据编辑器。
     env_block = desktop.split("function AgentEnvPanel", 1)[1].split("\nfunction ", 1)[0]

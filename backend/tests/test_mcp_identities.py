@@ -64,7 +64,7 @@ async def _make_identity_service(
 async def _make_agent(owner_id: str | None, name: str = "身份智能体") -> str:
     async with SessionLocal() as session:
         profile = AgentProfile(
-            name=name, type_id="custom-cli", owner_id=owner_id, memory_provider="basic_memory"
+            name=name, type_id="custom-cli", owner_id=owner_id
         )
         session.add(profile)
         await session.commit()

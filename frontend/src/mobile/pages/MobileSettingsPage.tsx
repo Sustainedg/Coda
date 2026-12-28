@@ -2,7 +2,6 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../../components/AuthGate'
 import { THEME_OPTIONS, useThemeMode } from '../../lib/theme'
-import { MemorySettingsPanel } from '../../components/MemorySettingsPanel'
 import { BackupPanel } from '../../components/BackupPanel'
 import { MobileTopBar } from '../components/MobileTopBar'
 import { MobileUpdatePanel } from '../components/MobileUpdatePanel'
@@ -148,10 +147,6 @@ export function MobileSettingsPage({ version }: { version: string }) {
           <TitleSettingsSection />
 
           <ProxySettings />
-
-          {/* 记忆系统（Basic Memory）是平台级配置：只有管理员能改，成员不显示这个入口
-              （面板内部也有同样的兜底，双保险防 403）。 */}
-          {user?.role === 'admin' && <MemorySettingsPanel />}
 
           {/* WebDAV 备份是平台级运维动作（后端 /api/backup/* 也要求管理员）：成员不显示，
               免得点进去只拿到 403。 */}

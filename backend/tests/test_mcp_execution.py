@@ -63,7 +63,6 @@ async def _setup(auth_client: httpx.AsyncClient, username: str = "exec-user"):
         name="执行智能体",
         type_id="openai-harness",
         owner_id=owner_id,
-        memory_provider="basic_memory",
     )
     async with SessionLocal() as session:
         session.add(profile)

@@ -6,14 +6,11 @@
 * :func:`active_admin` —— 取当前启用中的管理员（老库已有用户时回填用）；
 * :func:`ensure_desktop_owner` —— 桌面本机模式的数据归属用户（默认最早的管理员）；
 * :func:`backfill_ownership` —— 把老库（原本单用户、所有数据无归属）的存量行
-  ``owner_id`` 回填给管理员，用 ``.ownership_backfilled`` 标记防重复；
-* :func:`backfill_agent_memory` —— 把旧部署手工分配的 Basic Memory MCP 迁移成
-  智能体的知识库开关，用 ``.agent_memory_backfilled`` 标记只跑一次。
+  ``owner_id`` 回填给管理员，用 ``.ownership_backfilled`` 标记防重复。
 """
 from __future__ import annotations
 
 import logging
-import os
 import secrets
 from typing import TYPE_CHECKING, Sequence
 
@@ -23,9 +20,7 @@ from sqlmodel import select
 
 from .auth import hash_password
 from .devices import service as device_service
-from .knowledge_base import SHARED_PROJECTS
 from .models import (
-    AgentMcpServer,
     AgentProfile,
     ApiKey,
     Conversation,
@@ -36,7 +31,7 @@ from .models import (
     UsageRecord,
     User,
 )
-from .security import decrypt, encrypt
+from .security import encrypt
 from .settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -415,79 +410,3 @@ async def backfill_ownership(session: AsyncSession, admin: User) -> None:
         return
     await session.commit()
     marker.write_text("done\n", encoding="utf-8")
-
-
-def _looks_like_basic_memory(row: McpServer) -> bool:
-    """旧部署手工建的 Basic Memory MCP 条目：命令是 bm、参数含 mcp。"""
-    command = os.path.basename((row.command or "").replace("\\", "/")).lower()
-    if command in {"bm", "bm.exe"} and any(
-        str(arg).strip().lower() == "mcp" for arg in (row.args or [])
-    ):
-        return True
-    return (row.slug or "").lower().startswith("basic-memory")
-
-
-def _legacy_memory_mode(row: McpServer) -> str:
-    """从手工条目的环境约束推断模式：只看见共享项目（或没约束）算共享。"""
-    for key, value in (row.env_encrypted or {}).items():
-        plain = decrypt(str(value) if value else None) or ""
-        if key == "BASIC_MEMORY_MCP_PROJECT":
-            project = plain.strip()
-            if project and project not in SHARED_PROJECTS:
-                return "private"
-        if key == "BASIC_MEMORY_MCP_PROJECTS":
-            projects = [item.strip() for item in plain.split(",") if item.strip()]
-            if projects and any(item not in SHARED_PROJECTS for item in projects):
-                return "private"
-    return "shared"
-
-
-async def backfill_agent_memory(session: AsyncSession) -> int:
-    """把既有的手工 Basic Memory MCP 分配迁移成智能体的知识库开关。
-
-    升级前「智能体有没有知识库」藏在 MCP 分配里（每台机器自己建条目）。现在
-    平台一等字段接管：识别出这类条目 → 打开 ``memory_enabled``、推断 shared /
-    private → 摘掉旧的手工分配（条目本身保留在目录里，不删数据）。
-    用 ``.agent_memory_backfilled`` 标记只跑一次，避免用户后来手工加的条目又被搬走。
-    """
-    settings = get_settings()
-    marker = settings.data_dir / ".agent_memory_backfilled"
-    if marker.exists():
-        return 0
-    rows = (await session.execute(select(McpServer))).scalars().all()
-    memory_rows = {row.id: row for row in rows if _looks_like_basic_memory(row)}
-    if not memory_rows:
-        marker.write_text("done\n", encoding="utf-8")
-        return 0
-    links = (
-        await session.execute(
-            select(AgentMcpServer).where(AgentMcpServer.mcp_server_id.in_(list(memory_rows)))
-        )
-    ).scalars().all()
-    migrated: dict[str, list[AgentMcpServer]] = {}
-    for link in links:
-        migrated.setdefault(link.agent_profile_id, []).append(link)
-    count = 0
-    for profile_id, agent_links in migrated.items():
-        profile = await session.get(AgentProfile, profile_id)
-        if profile is None or profile.deleted_at is not None:
-            continue
-        # 已显式选择新提供方（Memora）的智能体不能被旧回填覆盖。
-        if str(getattr(profile, "memory_provider", "") or "").strip().lower() == "memora":
-            continue
-        modes = {
-            _legacy_memory_mode(memory_rows[link.mcp_server_id])
-            for link in agent_links
-            if link.mcp_server_id in memory_rows
-        }
-        profile.memory_enabled = True
-        profile.memory_provider = "basic_memory"
-        profile.memory_mode = "private" if "private" in modes else "shared"
-        for link in agent_links:
-            await session.delete(link)
-        count += 1
-    await session.commit()
-    marker.write_text("done\n", encoding="utf-8")
-    if count:
-        logger.info("智能体知识库迁移完成：%s 个智能体转用平台知识库开关", count)
-    return count

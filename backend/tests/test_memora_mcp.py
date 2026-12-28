@@ -964,7 +964,6 @@ async def test_memora_verified_identity_materializes_through_prepare_mcp_home(
     async with SessionLocal() as session:
         profile = await session.get(AgentProfile, agent["id"])
         assert profile is not None
-        assert profile.memory_enabled is False
         assert profile.owner_id
         # 测试专用：T13 之前 API 不允许新增知识库绑定，这里直接用已核验数据落绑定。
         session.add(
@@ -1096,7 +1095,6 @@ async def test_memora_first_config_validates_endpoint_and_builtin_edits(
     assert row["enabled"] is False and row["available"] is False
     assert row["endpoint_editable"] is True
     assert row["endpoint_hint"] and "/mcp/agent" in row["endpoint_hint"]
-    assert row["memory_provider"] == "memora"
     assert row["supports_verification"] is True
     assert row["auth_schema"].get("verification") == "memora_projects"
 
@@ -1637,10 +1635,10 @@ async def test_memora_verify_detects_changed_subject_and_disables_identity(
     assert listed["active_credential"] is None
 
 
-async def test_memora_binding_allowed_after_knowledge_base_switch(
+async def test_memora_binding_saved_and_old_interface_cannot_remove_identity(
     auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ):
-    """T13 起知识库提供方与绑定同事务切换；旧接口仍不得隐式关闭 Memora。"""
+    """Memora 就是普通内置 MCP 服务：按绑定接口保存；旧 mcp_ids 接口不得隐式解绑身份。"""
     upstream = _upstream()
     _install_verifier(monkeypatch, upstream)
     token, owner_id, row = await _ready_memora(auth_client, "memora-binding-guard")
@@ -1679,8 +1677,6 @@ async def test_memora_binding_allowed_after_knowledge_base_switch(
     )
     assert new_form.status_code == 200, new_form.text
     body = new_form.json()
-    assert body["memory_enabled"] is True
-    assert body["memory_provider"] == "memora"
     assert body["mcp_revision"] == before_revision + 1
     stored = await bindings()
     assert len(stored) == 1
@@ -1688,14 +1684,14 @@ async def test_memora_binding_allowed_after_knowledge_base_switch(
     assert stored[0].identity_id == identity_id
     assert await revision() == before_revision + 1
 
-    # 旧 mcp_ids 接口试图移除 Memora 绑定 → 409 提示升级，关系与版本不变。
+    # 旧 mcp_ids 接口试图移除身份绑定 → 409（不得隐式解绑），关系与版本不变。
     old_form = await auth_client.put(
         f"/api/agents/{agent['id']}/mcp-servers",
         json={"mcp_ids": []},
         headers=auth_headers(token),
     )
     assert old_form.status_code == 409
-    assert "Memora" in old_form.json()["detail"]
+    assert "独立身份" in old_form.json()["detail"]
     assert len(await bindings()) == 1
     assert await revision() == before_revision + 1
     assert owner_id

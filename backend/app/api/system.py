@@ -1,16 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from typing import Any
-
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import StreamingResponse
-
-from pydantic import BaseModel, Field
-from sqlmodel import select
-
 from datetime import datetime, timezone
 from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from sqlmodel import select
 
 from .. import VERSION_HISTORY, __version__
 from ..agents import all_agents
@@ -20,22 +15,13 @@ from ..persona import compose_system_prompt
 from ..runtime import availability as availability_service
 from ..runtime import context as context_service
 from ..runtime import mcp_execution
-from ..runtime import memory_settings as memory_service
 from ..runtime import registry
 from ..runtime import titles
 from ..settings import get_settings
-from ..transport.sse import sse_stream
 from ..warmup import warmup_state
 from .auth import current_user, owner_id_for, require_admin, require_owned_strict
 
 router = APIRouter(tags=["system"])
-
-#: SSE 响应头：禁止缓存与反向代理缓冲，保持长连接。本文件的长任务接口共用一份。
-_SSE_HEADERS = {
-    "Cache-Control": "no-cache",
-    "X-Accel-Buffering": "no",
-    "Connection": "keep-alive",
-}
 
 
 class ProxySettings(BaseModel):
@@ -244,16 +230,14 @@ async def set_context_settings(
                 raise HTTPException(status_code=422, detail=str(exc)) from None
             profile = await session.get(AgentProfile, conversation.agent_profile_id)
             active_run = registry.active_for(conversation.id)
-            # 与对话面板同一口径：只读已授权元数据，不可用时省略知识库提示并降级为近似。
-            knowledge_notice, _approximate = await mcp_execution.estimate_memory_notice(
-                session, profile
-            )
+            # 与对话面板同一口径：只读已授权元数据，不可用时省略服务说明并降级为近似。
+            mcp_notices, _approximate = await mcp_execution.estimate_mcp_notices(session, profile)
             used, _ = await context_service.conversation_usage(
                 session,
                 conversation,
                 # 与面板 ⑤ 同一份拼装（记忆 + 人格，不带凭据块）：校验「上限不能低于
                 # 当前已用量」时漏掉记忆块，用户就能把上限设到低于真实已用、压缩立刻触发。
-                compose_system_prompt(profile, None, knowledge_notice=knowledge_notice),
+                compose_system_prompt(profile, None, mcp_notices=mcp_notices),
                 active_run_id=active_run.id if active_run else None,
             )
             # 校验用**实际生效**的上限：自动模式跟随内核窗口时，上限可能不是用户填的那个。
@@ -267,9 +251,9 @@ async def set_context_settings(
             await session.commit()
             view = _context_settings_view(settings)
             if _approximate:
-                view["knowledge_base_estimate"] = "approximate"
-                view["knowledge_base_note"] = (
-                    "知识库提示当前不可用，已省略该提示并按近似值估算上下文上限"
+                view["mcp_notices_estimate"] = "approximate"
+                view["mcp_notices_note"] = (
+                    "MCP 服务说明当前不可用，已省略该说明并按近似值估算上下文上限"
                 )
             return view
         try:
@@ -292,218 +276,6 @@ async def health() -> dict:
         "warmup": warmup_state.as_dict(),
     }
 
-
-# --- 记忆系统（Basic Memory）设置 ----------------------------------------------
-
-
-class MemoryConfigSetBody(BaseModel):
-    """写入一条记忆系统配置；值经 bm 的 Pydantic 校验，非法值直接拒绝。"""
-
-    value: str
-
-
-class MemoryStorageSettings(BaseModel):
-    """知识库存储位置：笔记根目录 + 本体目录；空值 = 恢复默认。"""
-
-    notes_root: str | None = Field(default=None, max_length=1000)
-    state_root: str | None = Field(default=None, max_length=1000)
-
-
-class MemoryReindexBody(BaseModel):
-    """重建某个项目的向量索引。"""
-
-    project: str = Field(min_length=1, max_length=200)
-
-
-def _not_installed_response() -> dict:
-    """bm 未安装时的统一响应：不是错误，而是「待安装」状态（前端展示安装引导）。"""
-    return {
-        "installed": False,
-        "message": "知识库（Basic Memory）尚未安装",
-        "install_command": "uv tool install basic-memory",
-        "items": [],
-    }
-
-
-@router.get("/system/memory/config")
-async def get_memory_config(
-    refresh: bool = False,
-    admin: Annotated[User, Depends(require_admin)] = None,
-) -> dict:
-    """列出记忆系统的全部配置（`bm config list` 的外壳）。
-
-    默认命中 5 分钟进程内缓存（面板秒开）；缓存过期时先回旧值、后台重跑 bm，
-    响应里的 ``refreshing: true`` 提示前端稍后静默补拉；``?refresh=true`` 强制同步重跑。
-    敏感键（api_key 等）只回掩码；`source` 标记值来自文件还是环境变量
-    （env 来源只读，界面要置灰）。bm 未安装时返回 ``installed: false``，
-    由界面展示安装引导而不是报错。仅管理员。
-    """
-    try:
-        items, refreshing = await memory_service.list_config_with_refreshing(force=refresh)
-    except memory_service.MemoryNotInstalledError:
-        return _not_installed_response()
-    except memory_service.MemorySettingsError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
-    return {"installed": True, "items": memory_service.items_view(items), "refreshing": refreshing}
-
-
-@router.put("/system/memory/config/{key}")
-async def set_memory_config(
-    key: str,
-    payload: MemoryConfigSetBody,
-    admin: Annotated[User, Depends(require_admin)] = None,
-) -> dict:
-    """写入一条记忆系统配置（敏感键传掩码字符串＝保持原值）。仅管理员。"""
-    try:
-        item = await memory_service.set_config(key, payload.value)
-    except memory_service.MemoryNotInstalledError:
-        raise HTTPException(status_code=503, detail="知识库尚未安装，请先安装 Basic Memory") from None
-    except memory_service.MemorySettingsError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
-    return {"item": {"key": item.key, "value": item.value, "source": item.source}}
-
-
-@router.delete("/system/memory/config/{key}")
-async def unset_memory_config(
-    key: str,
-    admin: Annotated[User, Depends(require_admin)] = None,
-) -> dict:
-    """恢复一条记忆系统配置为默认值。仅管理员。"""
-    try:
-        item = await memory_service.unset_config(key)
-    except memory_service.MemoryNotInstalledError:
-        raise HTTPException(status_code=503, detail="知识库尚未安装，请先安装 Basic Memory") from None
-    except memory_service.MemorySettingsError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
-    return {"item": {"key": item.key, "value": item.value, "source": item.source}}
-
-
-@router.get("/system/memory/storage")
-async def get_memory_storage(
-    admin: Annotated[User, Depends(require_admin)] = None,
-) -> dict:
-    """知识库存储位置：笔记根目录 + 本体目录 + 已有项目实际路径。仅管理员。"""
-    return await memory_service.storage_view()
-
-
-@router.put("/system/memory/storage")
-async def set_memory_storage(
-    payload: MemoryStorageSettings,
-    admin: Annotated[User, Depends(require_admin)] = None,
-) -> dict:
-    """保存存储位置（笔记根目录只影响新建项目；本体目录会迁移存量文件）。仅管理员。
-
-    语义：字段出现 = 这次要保存它（``None`` / 空字符串 = 恢复默认）；字段缺省 = 不动。
-    本体目录先处理：迁移后 config.json 的解析位置就变了，笔记根的校验
-    （要读 config.json 里的项目路径）基于迁移后的状态才准确。
-    """
-    try:
-        if "state_root" in payload.model_fields_set:
-            await memory_service.set_state_root(payload.state_root)
-        if "notes_root" in payload.model_fields_set:
-            return await memory_service.set_notes_root(payload.notes_root)
-        return await memory_service.storage_view()
-    except memory_service.MemorySettingsError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
-
-
-@router.get("/system/memory/embedding")
-async def get_memory_embedding(
-    refresh: bool = False,
-    admin: Annotated[User, Depends(require_admin)] = None,
-) -> dict:
-    """当前向量模型配置 + 各项目是否已按该模型重建索引。仅管理员。"""
-    try:
-        return await memory_service.embedding_status(force=refresh)
-    except memory_service.MemoryNotInstalledError:
-        return _not_installed_response()
-    except memory_service.MemorySettingsError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
-
-
-@router.post("/system/memory/embedding/test")
-async def test_memory_embedding(
-    admin: Annotated[User, Depends(require_admin)] = None,
-) -> dict:
-    """用当前配置真实向量化一次，验证云端模型 / 密钥 / 地址是否可用。仅管理员。"""
-    try:
-        return await memory_service.test_embedding_model()
-    except memory_service.MemoryNotInstalledError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
-    except memory_service.MemorySettingsError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
-
-
-async def _reindex_events(project: str) -> AsyncIterator[dict[str, Any]]:
-    """把重建索引输出包装成 SSE 事件源（与安装输出同一形状）。"""
-    try:
-        async for line in memory_service.stream_reindex(project):
-            yield {"type": "output", "text": line}
-        yield {"type": "finished", "ok": True}
-    except memory_service.MemorySettingsError as exc:
-        yield {"type": "output", "text": str(exc), "level": "error"}
-        yield {"type": "finished", "ok": False, "error": str(exc)}
-
-
-@router.post("/system/memory/reindex")
-async def reindex_memory(
-    payload: MemoryReindexBody,
-    admin: Annotated[User, Depends(require_admin)] = None,
-) -> StreamingResponse:
-    """重建指定项目的向量索引（`bm reindex --embeddings`），输出流式回显。仅管理员。"""
-    return StreamingResponse(
-        sse_stream(_reindex_events(payload.project)),
-        media_type="text/event-stream",
-        headers=_SSE_HEADERS,
-    )
-
-
-@router.get("/system/memory/health")
-async def get_memory_health(
-    deep: bool = False,
-    self_test: bool = False,
-    admin: Annotated[User, Depends(require_admin)] = None,
-) -> dict:
-    """记忆系统健康检查 + 存储概览。
-
-    默认只做**轻量检查**（文件存在性 + config.json 项目数，毫秒级）；``?deep=true``
-    才跑 `bm doctor`，默认跳过 embedding 自检（5~6 秒）；``?deep=true&self_test=true``
-    才跑完整自检（20 秒+，可能因索引 / 模型忙而超时）。
-    bm 未安装时返回 ``installed: false`` + 安装命令，界面展示安装引导。仅管理员。
-    """
-    try:
-        if deep:
-            check = await memory_service.doctor(self_test=self_test)
-            stats = await memory_service.storage_stats()
-            return {"installed": True, "doctor": check["output"], "deep": True, **stats}
-        stats = await memory_service.quick_health()
-        return {"installed": True, "deep": False, **stats}
-    except memory_service.MemoryNotInstalledError:
-        return _not_installed_response()
-    except memory_service.MemorySettingsError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
-
-
-async def _install_events() -> AsyncIterator[dict[str, Any]]:
-    """把安装输出流包装成事件源（供 SSE；事件形如内核管理的 output 事件）。"""
-    try:
-        async for line in memory_service.install_basic_memory():
-            yield {"type": "output", "text": line}
-        yield {"type": "finished", "ok": True}
-    except memory_service.MemorySettingsError as exc:
-        yield {"type": "output", "text": str(exc), "level": "error"}
-        yield {"type": "finished", "ok": False, "error": str(exc)}
-
-
-@router.post("/system/memory/install", dependencies=[Depends(require_admin)])
-async def install_memory() -> StreamingResponse:
-    """一键安装 Basic Memory：受控子进程跑 `uv tool install basic-memory`，
-    安装输出以 SSE 流式回显，结束后自动复测 bm 是否可用。仅管理员。"""
-    return StreamingResponse(
-        sse_stream(_install_events()),
-        media_type="text/event-stream",
-        headers=_SSE_HEADERS,
-    )
 
 @router.get("/system/overview")
 async def overview(

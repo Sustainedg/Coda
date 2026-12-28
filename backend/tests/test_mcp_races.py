@@ -393,13 +393,19 @@ async def test_selection_then_revoke_fails(client):
 
 
 async def test_bidirectional_edit_one_revision_wins(client, monkeypatch: pytest.MonkeyPatch):
-    """同一智能体、同一 revision 被 MCP 绑定写入与知识库设置写入同时保存：
-    严格一个成功、另一个 409，最终开关与关系来自同一套完整结果。"""
+    """同一智能体、同一 revision 被两个 MCP 绑定写入同时保存：
+    严格一个成功、另一个 409，最终关系来自同一套完整结果。"""
     shared_id = "mcp-shared-bidir"
+    other_id = "mcp-shared-bidir-2"
     async with SessionLocal() as session:
         session.add(McpServer(
             id=shared_id, name="共享服务", slug="shared-bidir", source_kind="manual",
             transport="stdio", command="npx", args=["-y", "x"], enabled=True,
+            available=True, owner_id=None, auth_mode="shared", binding_policy="reusable",
+        ))
+        session.add(McpServer(
+            id=other_id, name="共享服务二", slug="shared-bidir-2", source_kind="manual",
+            transport="stdio", command="npx", args=["-y", "y"], enabled=True,
             available=True, owner_id=None, auth_mode="shared", binding_policy="reusable",
         ))
         await session.commit()
@@ -414,14 +420,13 @@ async def test_bidirectional_edit_one_revision_wins(client, monkeypatch: pytest.
 
     monkeypatch.setattr(mcp_service, "_existing_links", slow_existing)
 
-    async def save(target: list[Binding], updates: dict):
+    async def save(target: list[Binding]):
         async with SessionLocal() as session:
             profile = await session.get(AgentProfile, pid)
             assert profile is not None
             try:
                 await mcp_service.replace_bindings(
                     session, profile, target, expected_revision=0,
-                    profile_updates=updates,
                 )
                 await session.commit()
                 return "ok"
@@ -430,8 +435,8 @@ async def test_bidirectional_edit_one_revision_wins(client, monkeypatch: pytest.
                 return exc.status_code
 
     results = await asyncio.gather(
-        save([Binding(shared_id)], {}),
-        save([], {"memory_enabled": True, "memory_provider": "memora"}),
+        save([Binding(shared_id)]),
+        save([Binding(other_id)]),
     )
     assert sorted(map(str, results)) == ["409", "ok"], results
     async with SessionLocal() as session:
@@ -443,11 +448,10 @@ async def test_bidirectional_edit_one_revision_wins(client, monkeypatch: pytest.
                 AgentMcpServer.agent_profile_id == pid
             ))
         ).scalars().all()
-        memory_switched = bool(profile.memory_enabled) and profile.memory_provider == "memora"
-        if memory_switched:
-            assert links == [], "知识库开关生效时不应出现 MCP 绑定"
-        else:
+        if results[0] == "ok":
             assert [link.mcp_server_id for link in links] == [shared_id]
+        else:
+            assert [link.mcp_server_id for link in links] == [other_id]
 
 
 # --- 15.2 两个执行者并发（各用自己的身份）---------------------------------------

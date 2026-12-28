@@ -143,7 +143,7 @@ def plan_required_http_env(specs: Iterable[McpServerSpec]) -> RequiredHttpEnvPla
     """为必需的 HTTP MCP 服务器生成确定性的环境变量映射（纯函数、无状态）。
 
     仅按 ``required=True`` 且 ``transport == "http"`` 的服务器顺序编号，
-    不受可选服务（任务进度卡、Basic Memory、共享服务）增删的影响；
+    不受可选服务（任务进度卡、共享服务）增删的影响；
     由本机受管桥生成的**可选**内核侧规格（``managed_bridge=True``）使用独立
     命名空间 ``CODA_MCP_BRIDGE_<idx>`` / ``CODA_MCP_BRIDGE_HEADER_<idx>_<hidx>``，
     不与身份凭据编号互相影响；

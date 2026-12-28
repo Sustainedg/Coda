@@ -9,7 +9,7 @@
 * **HTTP MCP 工具链**（握手 → 列工具 → 读一篇笔记 → 关闭）能真实跑通一条；
 * **可选服务故障只告警**（不影响其余服务器）；
 * 当前四个内置项（image-gen / coda-admin / task-card / memora）、任务卡不可分配、
-  辅助调用不挂载、Basic Memory 的默认路径。
+  辅助调用不挂载。
 
 按手册 §0.5：失败断言一律用**独立数据库会话**复查；秘密只以标签出现，
 断言失败时不打印原字符串。
@@ -24,7 +24,6 @@ import httpx
 import pytest
 from sqlmodel import select
 
-from app import knowledge_base
 from app.agents import get_agent
 from app.agents.base import AgentContext
 from app.agents.builtin.harness_mcp import HttpConnection, McpPool
@@ -247,7 +246,7 @@ async def test_builtin_baseline(auth_client: httpx.AsyncClient):
     assert builtins["coda-admin"]["assignable"] is True
     # Memora：HTTP 独立身份项，地址为空即「待配置」，不报「内置脚本缺失」。
     assert builtins["memora"]["auth_mode"] == "identity"
-    assert builtins["memora"]["memory_provider"] == "memora"
+    assert builtins["memora"]["supports_verification"] is True
     assert builtins["memora"]["available"] is False
     assert builtins["memora"]["endpoint_editable"] is True
     assert not builtins["memora"]["note"]
@@ -268,33 +267,6 @@ async def test_auxiliary_run_does_not_mount_mcp(
     assert warnings == []
     assert ctx.mcp_servers == []
     assert ctx.home_dir is None
-
-
-def test_basic_memory_default_path():
-    """Basic Memory 的默认路径：共享模式的项目名与提示词块。"""
-    profile = AgentProfile(
-        id="8cafe430d04643c18f58ed36940f8575",
-        name="基线智能体",
-        type_id="claude-code",
-        memory_enabled=True,
-        memory_mode="shared",
-    )
-    assert knowledge_base.memory_enabled(profile) is True
-    assert knowledge_base.project_name(profile) == "agent-shared"
-    notice = knowledge_base.notice(profile)
-    assert notice is not None
-    assert "【知识库】" in notice
-    assert "agent-shared" in notice
-    assert "basic-memory" in notice
-
-    off = AgentProfile(
-        id="8cafe430d04643c18f58ed36940f8575",
-        name="基线智能体",
-        type_id="claude-code",
-        memory_enabled=False,
-    )
-    assert knowledge_base.notice(off) is None
-    assert knowledge_base.project_name(off) == "agent-shared"
 
 
 async def test_legacy_server_rows_are_readable_after_reset(auth_client: httpx.AsyncClient):

@@ -114,7 +114,6 @@ async def _build_world(client: httpx.AsyncClient, username: str) -> World:
         name="执行智能体",
         type_id="openai-harness",
         owner_id=owner_id,
-        memory_provider="basic_memory",
     )
     async with SessionLocal() as session:
         session.add(profile)
@@ -238,7 +237,7 @@ async def _snapshot(world: World) -> dict[str, Any]:
             )
             for row in credentials
         ],
-        "profile": (int(profile.mcp_revision or 0), profile.memory_provider),
+        "profile": (int(profile.mcp_revision or 0),),
     }
 
 

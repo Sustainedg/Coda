@@ -141,7 +141,7 @@ async def test_identity_service_read_model(auth_client: httpx.AsyncClient):
     assert row["endpoint_revision"] == 1
     assert row["endpoint_editable"] is True
     assert row["supports_verification"] is False
-    assert row["memory_provider"] is None
+    assert "memory_provider" not in row
     # 服务行本身不承载任何鉴权材料。
     assert row["env_keys"] == [] and row["header_keys"] == []
 

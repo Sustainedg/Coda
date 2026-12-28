@@ -10,7 +10,6 @@ import { ExternalApiPanel } from '../components/ExternalApiPanel'
 import { ExternalMcpPanel } from '../components/ExternalMcpPanel'
 import { GatewayManager } from '../components/GatewayManager'
 import { KernelManager } from '../components/KernelManager'
-import { MemorySettingsPanel } from '../components/MemorySettingsPanel'
 import { ProxySettings } from '../components/ProxySettings'
 import { TitleSettingsSection } from '../components/TitleSettings'
 import { TraceSettingsSection } from '../components/TraceSettingsSection'
@@ -44,7 +43,6 @@ const ALL_TABS = [
   { id: 'external', label: '外部 API' },
   { id: 'external-mcp', label: '外部 MCP' },
   { id: 'credentials', label: '凭据' },
-  { id: 'memory', label: '知识库' },
   { id: 'backup', label: '备份' },
   { id: 'kernels', label: '内核管理' },
   { id: 'about', label: '关于' },
@@ -259,18 +257,6 @@ export function SettingsPage() {
         {tab === 'external-mcp' && <ExternalMcpPanel />}
 
         {tab === 'credentials' && <CredentialVault />}
-
-        {/* 知识库：Basic Memory 的平台级配置（embedding 提供商 / 敏感参数 / 存储状态），
-            外壳模式不改 basic-memory 源码 —— 仅管理员，与网关 / 凭据同级的平台基础设施。 */}
-        {tab === 'memory' &&
-          (isAdmin ? (
-            <MemorySettingsPanel />
-          ) : (
-            <section className="card">
-              <div className="card-title">知识库由管理员配置</div>
-              <p className="dim small">这一项管理全平台共享的记忆库（Basic Memory），只有管理员能修改。</p>
-            </section>
-          ))}
 
         {tab === 'backup' && isAdmin && <BackupPanel />}
 

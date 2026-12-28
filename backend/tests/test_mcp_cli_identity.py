@@ -257,7 +257,7 @@ def test_plan_strips_bearer_prefix_and_keeps_bare_token():
 
 
 def test_plan_numbers_only_required_http_servers():
-    """可选服务（任务进度卡 / Basic Memory / 共享服务）不参与编号。"""
+    """可选服务（任务进度卡 / 共享服务）不参与编号。"""
     specs = [
         McpServerSpec(
             name="任务进度卡",
@@ -267,10 +267,10 @@ def test_plan_numbers_only_required_http_servers():
             headers={"Authorization": "Bearer card-token"},
         ),
         McpServerSpec(
-            name="Basic Memory",
-            slug="basic-memory",
+            name="共享服务",
+            slug="shared-mcp",
             transport="http",
-            url="https://bm.example.test/mcp",
+            url="https://shared.example.test/mcp",
         ),
         McpServerSpec(
             name="Memora",

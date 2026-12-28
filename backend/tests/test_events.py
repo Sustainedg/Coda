@@ -14,16 +14,16 @@ def test_tool_call_accepts_name_in_tool_input():
     event = tool_call(
         "mcp_create",
         "call-1",
-        **{"name": "basic-memory", "transport": "stdio", "command": "/bin/bm"},
+        **{"name": "demo-mcp", "transport": "stdio", "command": "/bin/demo"},
     )
 
     assert event.type is EventType.TOOL_CALL
     assert event.name == "mcp_create"
     assert event.call_id == "call-1"
     assert event.payload["input"] == {
-        "name": "basic-memory",
+        "name": "demo-mcp",
         "transport": "stdio",
-        "command": "/bin/bm",
+        "command": "/bin/demo",
     }
 
 

@@ -1,54 +1,48 @@
-"""T13 · Memora 知识库提供方、绑定事务与提示词。
+"""Memora 内置 MCP 与声明式 ``prompt_notice`` 的回归测试。
 
-按《工程实施手册》T13 验收：
+Basic Memory 捆绑功能已彻底移除，Memora 下沉为普通内置 MCP 服务：
 
-* 知识库提供方只有 ``basic_memory | memora``，旧行默认旧库；``memory_mode`` 只属于
-  Basic Memory，切走保留旧值；
-* 两条写入口（``PATCH /api/agents/{id}`` 与 ``PUT .../mcp-servers``）共用同一事务
-  逻辑：先算出最终完整绑定与提供方，校验权限 / 确认 / 能力 / 占用 / 版本，再由
-  ``replace_bindings`` 写关系与 profile；同一保存操作 ``mcp_revision`` 最多加一；
-* 13.1 的状态表逐行覆盖；失败断言用**独立数据库会话**读回；
-* 纯 Memora 场景不触发任何 Basic Memory 外部操作；
-* 每轮只挂一个 Memora、不挂 Basic；提示词与压缩估算使用同一份文本；
-* 辅助任务与节点排除均不追加提示；
-* 启用 Memora 却缺少绑定时普通运行明确失败，不退回 Basic。
+* ``builtin_mcp.MEMORA.prompt_notice`` 声明提示文案；框架层只认「声明了
+  ``prompt_notice`` 的内置服务」，零硬编码 ``memora`` / 具体 ``type_id``；
+* 运行层只在**最终实际挂载**后注入提示（辅助运行、协作 ``node.mcp_ids`` 排除、
+  挂载未生效都不注入）；
+* 身份失效时普通运行 409 阻断；
+* 估算点只读元数据、不可用时降级为近似；
+* 克隆不继承身份绑定；换核遇身份不兼容要阻断；管理员跨用户换核 404；
+* 换核丢弃不兼容 MCP 时 ``mcp_revision`` 递增；
+* 旧库 ``NOT NULL`` 无 SQL 默认值的兼容列、旧 ``/api/system/memory/*`` 路由已下线。
 """
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-from sqlmodel import select
 
-from app import knowledge_base
+from app import builtin_mcp
 from app.agents.mcp import McpServerSpec
-from app.bootstrap import backfill_agent_memory
-from app.db import SessionLocal
+from app.collab import execution as collab_execution
+from app.collab.schemas import NodeSpec
+from app.collab.tables import CollabRun
+from app.db import SessionLocal, engine
 from app.models import (
     AgentMcpServer,
     AgentProfile,
     McpIdentity,
     McpServer,
 )
-from app.persona import compose_system_prompt
-from app.runtime import agent_memory
 from app.runtime import mcp as mcp_service
 from app.runtime import mcp_execution
 from app.runtime import mcp_identities as identities
-from app.runtime import memory_http
-from app.runtime import memory_settings
 from app.runtime import service as runtime_service
-from app.runtime.mcp_common import McpError
-from app.runtime.memory_settings import MemorySettingsError
 from app.runtime.service import ConfigurationError, prepare_run
 from app.schemas import SendMessage
 from mcp_fixtures import (
     auth_client,
     auth_headers,
     create_harness_agent,
-    create_legacy_server,
     identity_verifier,
     random_token,
     register_user,
@@ -60,31 +54,9 @@ SERVICE_URL = f"{ORIGIN}/mcp/agent"
 
 TOKEN_A = random_token("a")
 TOKEN_B = random_token("b")
-TOKEN_C = random_token("c")
 
 
 # --- 夹具与辅助 -----------------------------------------------------------------
-
-
-@pytest.fixture(autouse=True)
-def basic_ops(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """禁用所有 Basic Memory 外部操作；记录是否有调用（纯 Memora 必须为 0）。"""
-    calls: list[str] = []
-
-    async def fake_ensure(name: str) -> Path:
-        calls.append(f"ensure:{name}")
-        return Path("/tmp/coda-fake-bm")
-
-    async def fake_warm() -> None:
-        calls.append("warm")
-
-    async def no_shared() -> None:
-        return None
-
-    monkeypatch.setattr(memory_settings, "ensure_project", fake_ensure)
-    monkeypatch.setattr(agent_memory, "warm_shared", fake_warm)
-    monkeypatch.setattr(memory_http, "shared_url", no_shared)
-    return calls
 
 
 async def _ready_memora(
@@ -143,839 +115,54 @@ async def _bindings(profile_id: str) -> list[mcp_service.Binding]:
         return await mcp_service.bindings_for_profile(session, profile_id)
 
 
-async def _snapshot(profile_id: str) -> dict[str, Any]:
-    profile = await _profile_row(profile_id)
-    return {
-        "enabled": bool(profile.memory_enabled),
-        "provider": knowledge_base.memory_provider(profile),
-        "mode": knowledge_base.memory_mode(profile),
-        "revision": int(profile.mcp_revision or 0),
-        "core": profile.core_memory,
-        "bindings": [
-            (item.mcp_server_id, item.identity_id)
-            for item in await _bindings(profile_id)
-        ],
-    }
-
-
-def _binding_payload(mcp_id: str, identity_id: str | None) -> dict[str, Any]:
-    return {"mcp_server_id": mcp_id, "identity_id": identity_id}
-
-
-async def _patch_agent(
-    client: httpx.AsyncClient, token: str, profile_id: str, body: dict[str, Any]
-) -> httpx.Response:
-    return await client.patch(
-        f"/api/agents/{profile_id}", json=body, headers=auth_headers(token)
-    )
-
-
-async def _put_bindings(
+async def _bind(
     client: httpx.AsyncClient,
     token: str,
     profile_id: str,
-    bindings: list[dict[str, Any]],
-    expected_revision: int,
+    mcp_id: str,
+    identity_id: str,
     *,
-    confirm: bool = False,
+    expected_revision: int | None = None,
 ) -> httpx.Response:
+    if expected_revision is None:
+        profile = await _profile_row(profile_id)
+        expected_revision = int(profile.mcp_revision or 0)
     return await client.put(
         f"/api/agents/{profile_id}/mcp-servers",
         json={
-            "bindings": bindings,
+            "bindings": [{"mcp_server_id": mcp_id, "identity_id": identity_id}],
             "expected_revision": expected_revision,
-            "confirm_memory_switch": confirm,
         },
         headers=auth_headers(token),
     )
 
 
-# --- 纯函数与提示词 ---------------------------------------------------------
-
-
-def test_knowledge_base_provider_and_turn_notice_are_pure():
-    basic = AgentProfile(
-        id="p1",
-        name="旧库",
-        type_id="openai-harness",
-        system_prompt="你是测试员。",
-        memory_enabled=True,
-        memory_mode="private",
-    )
-    assert knowledge_base.memory_provider(basic) == "basic_memory"
-    assert knowledge_base.uses_basic_memory(basic) is True
-    assert knowledge_base.uses_memora(basic) is False
-    basic_notice = knowledge_base.notice(basic)
-    assert basic_notice and "bm_search" in basic_notice
-    assert knowledge_base.turn_notice(
-        basic, knowledge_base.MemoryTurn("basic_memory")
-    ) == basic_notice
-
-    memora = AgentProfile(
-        id="p2",
-        name="新库",
-        type_id="openai-harness",
-        system_prompt="你是测试员。",
-        memory_enabled=True,
-        memory_provider="memora",
-        memory_mode="private",
-    )
-    assert knowledge_base.uses_basic_memory(memora) is False
-    assert knowledge_base.uses_memora(memora) is True
-    assert knowledge_base.memory_mode(memora) == "private"  # 旧 mode 保留
-    assert knowledge_base.notice(memora) is None
-    # 默认拼装（未提供哨兵）只沿用旧库提示：新库不会被塞进 bm_* 规则。
-    assert "【知识库】" not in (compose_system_prompt(memora, None) or "")
-
-    memora_prompt = knowledge_base.turn_notice(
-        memora, knowledge_base.MemoryTurn("memora", "Memora")
-    )
-    assert memora_prompt is not None
-    assert "【知识库】" in memora_prompt
-    for needle in (
-        "list_projects",
-        "project_id",
-        "search_notes",
-        "read_note",
-        "create_note",
-        "sha256",
-        "expected_sha256",
-        "write",
-        "delete",
-    ):
-        assert needle in memora_prompt, needle
-    assert "bm_" not in memora_prompt
-    assert "agent-shared" not in memora_prompt
-    # 显式不追加（None）优先于默认；显式字符串原样使用。
-    assert compose_system_prompt(basic, None, knowledge_notice=None) == basic.system_prompt
-    explicit = compose_system_prompt(memora, None, knowledge_notice=memora_prompt)
-    assert explicit and "【知识库】" in explicit
-    assert compose_system_prompt(memora, None, knowledge_notice=None) == memora.system_prompt
-    # 无 Memora 选择时不生成新提示；辅助运行 / 排除同理。
-    assert knowledge_base.turn_notice(memora, None) is None
-
-
-def test_knowledge_base_gate_helpers_keep_old_profile_default():
-    legacy = AgentProfile(id="old", name="老库", type_id="openai-harness")
-    assert knowledge_base.memory_provider(legacy) == "basic_memory"
-    assert knowledge_base.uses_basic_memory(legacy) is False
-    legacy.memory_enabled = True
-    assert knowledge_base.uses_basic_memory(legacy) is True
-    dirty = AgentProfile(
-        id="dirty", name="脏值", type_id="openai-harness", memory_provider="weird"
-    )
-    assert knowledge_base.memory_provider(dirty) == "basic_memory"
-
-
-@pytest.mark.asyncio
-async def test_memora_does_not_trigger_basic_external_operations(
-    auth_client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-    basic_ops: list[str],
-):
-    async def forbidden(*_args, **_kwargs):
-        raise AssertionError("纯 Memora 场景不应触发旧 Basic Memory 操作")
-
-    monkeypatch.setattr(memory_settings, "ensure_project", forbidden)
-    monkeypatch.setattr(agent_memory, "warm_shared", forbidden)
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-no-basic")
-    identity_id = await _create_identity(owner_id, mcp_id)
-    agent = await create_harness_agent(auth_client, token, "纯Memora")
-    response = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_id),
-            "expected_revision": 0,
-        },
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["memory_enabled"] is True
-    assert response.json()["memory_provider"] == "memora"
-    assert basic_ops == []
-
-    # 旧项目补登记跳过新提供方。
-    await agent_memory.ensure_enabled_projects()
-    async with SessionLocal() as session:
-        profile = await session.get(AgentProfile, agent["id"])
-        assert profile is not None
-        await agent_memory.ensure_project(profile)
-    assert basic_ops == []
-
-
-# --- 两条写入口与状态表 -------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_mcp_put_switch_table_and_confirm(
-    auth_client: httpx.AsyncClient, basic_ops: list[str]
-):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-mcp-put")
-    identity_a = await _create_identity(owner_id, mcp_id, name="A", subject="PA", token=TOKEN_A)
-    identity_b = await _create_identity(owner_id, mcp_id, name="B", subject="PB", token=TOKEN_B)
-    identity_c = await _create_identity(owner_id, mcp_id, name="C", subject="PC", token=TOKEN_C)
-    shared = await create_legacy_server(
-        auth_client, token, "普通共享服务", slug="t13-shared"
-    )
-
-    # 1) 关闭 → 从 MCP 页加 M→A：启用 memora，唯一有效绑定，其他项顺序不变。
-    off_agent = await create_harness_agent(auth_client, token, "关闭状态")
-    first = await _put_bindings(
-        auth_client,
-        token,
-        off_agent["id"],
-        [_binding_payload(shared["id"], None), _binding_payload(mcp_id, identity_a)],
-        expected_revision=0,
-    )
-    assert first.status_code == 200, first.text
-    body = first.json()
-    assert body["memory_enabled"] is True
-    assert body["memory_provider"] == "memora"
-    assert body["memory_mode"] == "shared"  # 旧 mode 保留
-    assert [b.mcp_server_id for b in await _bindings(off_agent["id"])] == [
-        shared["id"],
-        mcp_id,
-    ]
-    assert body["mcp_revision"] == 1
-
-    # 2) Basic 开启 → 从 MCP 页加 M：未确认 409，原库不动；确认后切换。
-    basic_agent = await create_harness_agent(auth_client, token, "基本库开启")
-    enabled = await _patch_agent(
-        auth_client,
-        token,
-        basic_agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_mode": "private",
-            "memory_provider": "basic_memory",
-        },
-    )
-    assert enabled.status_code == 200, enabled.text
-    before = await _snapshot(basic_agent["id"])
-    assert before["enabled"] is True and before["provider"] == "basic_memory"
-    conflict = await _put_bindings(
-        auth_client,
-        token,
-        basic_agent["id"],
-        [_binding_payload(mcp_id, identity_a)],
-        expected_revision=before["revision"],
-    )
-    assert conflict.status_code == 409
-    assert await _snapshot(basic_agent["id"]) == before
-    switched = await _put_bindings(
-        auth_client,
-        token,
-        basic_agent["id"],
-        [_binding_payload(mcp_id, identity_c)],
-        expected_revision=before["revision"],
-        confirm=True,
-    )
-    assert switched.status_code == 200, switched.text
-    assert switched.json()["memory_provider"] == "memora"
-    assert switched.json()["memory_enabled"] is True
-    assert switched.json()["memory_mode"] == "private"  # 切走保留旧 mode
-
-    # 3) 换身份 B：未确认 409 原库不动；确认后原位替换，其他项顺序不变。
-    put_shared = await _put_bindings(
-        auth_client,
-        token,
-        basic_agent["id"],
-        [
-            _binding_payload(mcp_id, identity_c),
-            _binding_payload(shared["id"], None),
-        ],
-        expected_revision=switched.json()["mcp_revision"],
-    )
-    assert put_shared.status_code == 200, put_shared.text
-    before_change = await _snapshot(basic_agent["id"])
-    unconfirmed = await _put_bindings(
-        auth_client,
-        token,
-        basic_agent["id"],
-        [
-            _binding_payload(mcp_id, identity_b),
-            _binding_payload(shared["id"], None),
-        ],
-        expected_revision=before_change["revision"],
-    )
-    assert unconfirmed.status_code == 409
-    assert await _snapshot(basic_agent["id"]) == before_change
-    changed = await _put_bindings(
-        auth_client,
-        token,
-        basic_agent["id"],
-        [
-            _binding_payload(mcp_id, identity_b),
-            _binding_payload(shared["id"], None),
-        ],
-        expected_revision=before_change["revision"],
-        confirm=True,
-    )
-    assert changed.status_code == 200, changed.text
-    assert [b.mcp_server_id for b in await _bindings(basic_agent["id"])] == [
-        mcp_id,
-        shared["id"],
-    ]
-    assert (await _bindings(basic_agent["id"]))[0].identity_id == identity_b
-
-    # 4) B 已被另一个智能体独占时，换绑整笔失败、原绑定不变。
-    occupant = await create_harness_agent(auth_client, token, "占用者")
-    back_to_a = await _put_bindings(
-        auth_client,
-        token,
-        basic_agent["id"],
-        [
-            _binding_payload(mcp_id, identity_c),
-            _binding_payload(shared["id"], None),
-        ],
-        expected_revision=changed.json()["mcp_revision"],
-        confirm=True,
-    )
-    assert back_to_a.status_code == 200, back_to_a.text
-    occupied = await _put_bindings(
-        auth_client,
-        token,
-        occupant["id"],
-        [_binding_payload(mcp_id, identity_b)],
-        expected_revision=0,
-    )
-    assert occupied.status_code == 200, occupied.text
-    before_conflict = await _snapshot(basic_agent["id"])
-    taken = await _put_bindings(
-        auth_client,
-        token,
-        basic_agent["id"],
-        [
-            _binding_payload(mcp_id, identity_b),
-            _binding_payload(shared["id"], None),
-        ],
-        expected_revision=before_conflict["revision"],
-        confirm=True,
-    )
-    assert taken.status_code == 409
-    assert await _snapshot(basic_agent["id"]) == before_conflict
-
-
-@pytest.mark.asyncio
-async def test_patch_transitions_old_requests_and_project_failure(
-    auth_client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-    basic_ops: list[str],
-):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-patch")
-    identity_a = await _create_identity(owner_id, mcp_id, name="A", subject="PA", token=TOKEN_A)
-    identity_b = await _create_identity(owner_id, mcp_id, name="B", subject="PB", token=TOKEN_B)
-    agent = await create_harness_agent(auth_client, token, "PATCH 切换")
-
-    # Basic 开启（private）→ PATCH 切 Memora：未确认 409，确认后切。
-    basic_on = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_mode": "private",
-            "memory_provider": "basic_memory",
-        },
-    )
-    assert basic_on.status_code == 200, basic_on.text
-    before = await _snapshot(agent["id"])
-    unconfirmed = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": before["revision"],
-            "confirm_memory_switch": False,
-        },
-    )
-    assert unconfirmed.status_code == 409
-    assert await _snapshot(agent["id"]) == before
-    switched = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": before["revision"],
-            "confirm_memory_switch": True,
-        },
-    )
-    assert switched.status_code == 200, switched.text
-    after_switch = await _snapshot(agent["id"])
-    assert after_switch["enabled"] is True
-    assert after_switch["provider"] == "memora"
-    assert after_switch["mode"] == "private"
-    assert after_switch["bindings"] == [(mcp_id, identity_a)]
-    revision_after = after_switch["revision"]
-
-    # 修改核心记忆 + 旧请求重复相同开关：不隐式切库，身份保持，revision 不变。
-    old_repeat = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {"core_memory": "新记忆", "memory_enabled": True, "memory_mode": "shared"},
-    )
-    assert old_repeat.status_code == 200, old_repeat.text
-    repeated = await _snapshot(agent["id"])
-    assert repeated["provider"] == "memora"
-    assert repeated["enabled"] is True
-    assert repeated["mode"] == "private"
-    assert repeated["bindings"] == [(mcp_id, identity_a)]
-    assert repeated["core"] == "新记忆"
-    assert repeated["revision"] == revision_after
-
-    # 旧请求试图关闭 Memora：409 提示升级。
-    old_close = await _patch_agent(
-        auth_client, token, agent["id"], {"memory_enabled": False}
-    )
-    assert old_close.status_code == 409
-    assert await _snapshot(agent["id"]) == repeated
-
-    # Memora → 关闭（新协议）：enabled=false，保留 provider=memora，移除绑定；身份仍在。
-    closed = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": False,
-            "memory_provider": "memora",
-            "expected_revision": repeated["revision"],
-        },
-    )
-    assert closed.status_code == 200, closed.text
-    closed_snapshot = await _snapshot(agent["id"])
-    assert closed_snapshot["enabled"] is False
-    assert closed_snapshot["provider"] == "memora"
-    assert closed_snapshot["bindings"] == []
-    assert closed_snapshot["revision"] == repeated["revision"] + 1
-    async with SessionLocal() as session:
-        assert await session.get(McpIdentity, identity_a) is not None
-
-    # 再次启用（已关闭，不需要 confirm；需要 binding 与 expected_revision）。
-    reopened = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": closed_snapshot["revision"],
-        },
-    )
-    assert reopened.status_code == 200, reopened.text
-    reopened_snapshot = await _snapshot(agent["id"])
-    assert reopened_snapshot["enabled"] is True
-    assert reopened_snapshot["bindings"] == [(mcp_id, identity_a)]
-
-    # 换身份 B 未确认 409；确认后原位替换。
-    bad_rebind = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_b),
-            "expected_revision": reopened_snapshot["revision"],
-            "confirm_memory_switch": False,
-        },
-    )
-    assert bad_rebind.status_code == 409
-    assert await _snapshot(agent["id"]) == reopened_snapshot
-    rebound = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_b),
-            "expected_revision": reopened_snapshot["revision"],
-            "confirm_memory_switch": True,
-        },
-    )
-    assert rebound.status_code == 200, rebound.text
-    rebound_snapshot = await _snapshot(agent["id"])
-    assert rebound_snapshot["bindings"] == [(mcp_id, identity_b)]
-
-    # Memora → 开启 Basic：旧项目准备失败则整笔不改（绑定与 profile 均不动）。
-    async def fail_ensure(_name: str) -> Path:
-        raise MemorySettingsError("模拟旧项目准备失败")
-
-    monkeypatch.setattr(memory_settings, "ensure_project", fail_ensure)
-    failed_switch = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "basic_memory",
-            "expected_revision": rebound_snapshot["revision"],
-            "confirm_memory_switch": True,
-        },
-    )
-    assert failed_switch.status_code == 422
-    assert await _snapshot(agent["id"]) == rebound_snapshot
-
-    # 恢复成功：移除 M 绑定、启用 basic_memory、保留旧 mode。
-    async def ok_ensure(name: str) -> Path:
-        basic_ops.append(f"ensure:{name}")
-        return Path("/tmp/coda-fake-bm")
-
-    monkeypatch.setattr(memory_settings, "ensure_project", ok_ensure)
-    to_basic = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "basic_memory",
-            "expected_revision": rebound_snapshot["revision"],
-            "confirm_memory_switch": True,
-        },
-    )
-    assert to_basic.status_code == 200, to_basic.text
-    basic_snapshot = await _snapshot(agent["id"])
-    assert basic_snapshot["enabled"] is True
-    assert basic_snapshot["provider"] == "basic_memory"
-    assert basic_snapshot["mode"] == "private"
-    assert basic_snapshot["bindings"] == []
-    assert any(call.startswith("ensure:agent-") for call in basic_ops)
-
-
-@pytest.mark.asyncio
-async def test_mcp_put_remove_memora_and_old_form_is_rejected(
-    auth_client: httpx.AsyncClient,
-):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-remove")
-    identity_a = await _create_identity(owner_id, mcp_id)
-    shared = await create_legacy_server(
-        auth_client, token, "共享二", slug="t13-shared-2"
-    )
-    agent = await create_harness_agent(auth_client, token, "移除绑定")
-    enabled = await _put_bindings(
-        auth_client,
-        token,
-        agent["id"],
-        [_binding_payload(shared["id"], None), _binding_payload(mcp_id, identity_a)],
-        expected_revision=0,
-    )
-    assert enabled.status_code == 200, enabled.text
-    revision = enabled.json()["mcp_revision"]
-
-    # 旧 mcp_ids 试图移除 M：409（提示升级），数据库不动。
-    before = await _snapshot(agent["id"])
-    legacy_remove = await auth_client.put(
-        f"/api/agents/{agent['id']}/mcp-servers",
-        json={"mcp_ids": [shared["id"]]},
-        headers=auth_headers(token),
-    )
-    assert legacy_remove.status_code == 409
-    assert "Memora" in legacy_remove.json()["detail"]
-    assert await _snapshot(agent["id"]) == before
-
-    # 新 PUT 显式移除 M 即可关闭：保留 provider=memora，移除绑定。
-    removed = await _put_bindings(
-        auth_client,
-        token,
-        agent["id"],
-        [_binding_payload(shared["id"], None)],
-        expected_revision=revision,
-    )
-    assert removed.status_code == 200, removed.text
-    removed_snapshot = await _snapshot(agent["id"])
-    assert removed_snapshot["enabled"] is False
-    assert removed_snapshot["provider"] == "memora"
-    assert removed_snapshot["bindings"] == [(shared["id"], None)]
-    assert removed_snapshot["revision"] == revision + 1
-
-    # 旧形态保留已存在的同一身份绑定可以，但不得新建 / 换绑 / 隐式删除。
-    re_enabled = await _put_bindings(
-        auth_client,
-        token,
-        agent["id"],
-        [_binding_payload(shared["id"], None), _binding_payload(mcp_id, identity_a)],
-        expected_revision=removed_snapshot["revision"],
-    )
-    assert re_enabled.status_code == 200, re_enabled.text
-    old_form = await auth_client.put(
-        f"/api/agents/{agent['id']}/mcp-servers",
-        json={"mcp_ids": [mcp_id, shared["id"]]},
-        headers=auth_headers(token),
-    )
-    assert old_form.status_code == 200, old_form.text
-    assert [b.mcp_server_id for b in await _bindings(agent["id"])] == [
-        mcp_id,
-        shared["id"],
-    ]
-    assert (await _bindings(agent["id"]))[0].identity_id == identity_a
-
-
-@pytest.mark.asyncio
-async def test_create_reject_duplicate_soft_delete_and_kernel_change(
-    auth_client: httpx.AsyncClient,
-):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-create-duplicate")
-    identity_a = await _create_identity(owner_id, mcp_id)
-    # 创建时试图启用 Memora：明确拒绝并提示先创建。
-    rejected = await auth_client.post(
-        "/api/agents",
-        json={
-            "name": "直接 Memora",
-            "type_id": "openai-harness",
-            "memory_enabled": True,
-            "memory_provider": "memora",
-        },
-        headers=auth_headers(token),
-    )
-    assert rejected.status_code == 422
-    assert "创建" in rejected.json()["detail"]
-
-    agent = await create_harness_agent(auth_client, token, "源智能体")
-    baseline = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_mode": "private",
-            "memory_provider": "basic_memory",
-        },
-    )
-    assert baseline.status_code == 200
-    rev = baseline.json()["mcp_revision"]
-    enabled = await _put_bindings(
-        auth_client,
-        token,
-        agent["id"],
-        [_binding_payload(mcp_id, identity_a)],
-        expected_revision=rev,
-        confirm=True,
-    )
-    assert enabled.status_code == 200, enabled.text
-
-    # 副本：关闭、无身份、保留旧 memory_mode。
-    clone = await auth_client.post(
-        f"/api/agents/{agent['id']}/duplicate", headers=auth_headers(token)
-    )
-    assert clone.status_code == 201, clone.text
-    clone_body = clone.json()
-    assert clone_body["memory_enabled"] is False
-    assert clone_body["memory_provider"] == "memora"
-    assert clone_body["memory_mode"] == "private"
-    assert clone_body["mcp_servers"] == []
-    assert await _bindings(clone_body["id"]) == []
-
-    # 换到不支持独立身份连接的内核：409 且不静默切换身份。
-    before_change = await _snapshot(agent["id"])
-    changed = await _patch_agent(
-        auth_client, token, agent["id"], {"type_id": "qwen-cli"}
-    )
-    assert changed.status_code == 409
-    assert await _snapshot(agent["id"]) == before_change
-
-    # 软删除后通过解除占用入口显式解绑：同步关闭知识库，保留身份。
-    deleted = await auth_client.delete(
-        f"/api/agents/{agent['id']}", headers=auth_headers(token)
-    )
-    assert deleted.status_code == 204
-    async with SessionLocal() as session:
-        identity = await session.get(McpIdentity, identity_a)
-        assert identity is not None
-        version = int(identity.version or 1)
-        profile = await session.get(AgentProfile, agent["id"])
-        assert profile is not None
-        expected_revision = int(profile.mcp_revision or 0)
-    released = await auth_client.delete(
-        f"/api/mcp-servers/{mcp_id}/identities/{identity_a}/bindings/{agent['id']}",
-        params={"version": version, "expected_revision": expected_revision},
-        headers=auth_headers(token),
-    )
-    assert released.status_code == 204, released.text
-    released_snapshot = await _snapshot(agent["id"])
-    assert released_snapshot["enabled"] is False
-    assert released_snapshot["provider"] == "memora"
-    assert released_snapshot["bindings"] == []
-    async with SessionLocal() as session:
-        assert await session.get(McpIdentity, identity_a) is not None
-
-
-# --- 原子性、失败恢复与旧库回填 --------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_transaction_failure_after_flush_rolls_back_independent_session(
-    auth_client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-atomic")
-    identity_a = await _create_identity(owner_id, mcp_id)
-    agent = await create_harness_agent(auth_client, token, "原子性")
-    baseline = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_mode": "private",
-            "memory_provider": "basic_memory",
-        },
-    )
-    assert baseline.status_code == 200
-    before = await _snapshot(agent["id"])
-
-    # 1) 运行层写完关系并 flush 后、commit 前失败：独立会话读回原状态。
-    async with SessionLocal() as session:
-        profile = await session.get(AgentProfile, agent["id"])
-        assert profile is not None
-        await mcp_service.save_agent_memory(
-            session,
-            profile,
-            enabled=True,
-            provider="memora",
-            binding=mcp_service.Binding(mcp_id, identity_a),
-            binding_provided=True,
-            new_protocol=True,
-            expected_revision=before["revision"],
-            expected_revision_provided=True,
-            confirm=True,
-            owner_id=owner_id,
-            builtin_owner_id=owner_id,
-        )
-        # flush 已发生：同一会话可见新关系与新字段。
-        assert profile.memory_provider == "memora"
-        assert await mcp_service.bindings_for_profile(session, profile.id) == [
-            mcp_service.Binding(mcp_id, identity_a)
-        ]
-        await session.rollback()
-    assert await _snapshot(agent["id"]) == before
-
-    # 2) API 入口在 profile 写入 / 关系 flush 后、commit 前的辅助步骤失败：整笔回滚。
-    from app.credentials import CredentialError
-    from app.api import agents as agents_api
-
-    async def fail_credentials(*_args, **_kwargs):
-        raise CredentialError("模拟写入失败", status_code=422)
-
-    monkeypatch.setattr(
-        agents_api.credential_service, "set_agent_credentials", fail_credentials
-    )
-    failed = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": before["revision"],
-            "confirm_memory_switch": True,
-            "credentials": [],
-        },
-    )
-    assert failed.status_code == 422
-    assert await _snapshot(agent["id"]) == before
-
-
-@pytest.mark.asyncio
-async def test_restart_backfill_and_basic_gates_do_not_override_memora(
-    auth_client: httpx.AsyncClient, basic_ops: list[str]
-):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-backfill")
-    identity_a = await _create_identity(owner_id, mcp_id)
-    agent = await create_harness_agent(auth_client, token, "回填保护")
-    enabled = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": 0,
-        },
-    )
-    assert enabled.status_code == 200, enabled.text
-
-    # 模拟旧库里残留的手工 Basic Memory 分配：旧回填不得覆盖已选 Memora。
-    async with SessionLocal() as session:
-        legacy = McpServer(
-            id="legacy-basic-t13",
-            name="Basic Memory",
-            slug="Basic-Memory",
-            command="/x/bm",
-            args=["mcp"],
-            owner_id=owner_id,
-        )
-        session.add(legacy)
-        await session.flush()
-        session.add(
-            AgentMcpServer(
-                agent_profile_id=agent["id"], mcp_server_id=legacy.id, position=5
-            )
-        )
-        await session.commit()
-    marker = None
-    try:
-        from app.settings import get_settings
-
-        marker = get_settings().data_dir / ".agent_memory_backfilled"
-        if marker.exists():
-            marker.unlink()
-        async with SessionLocal() as session:
-            await backfill_agent_memory(session)
-        snapshot = await _snapshot(agent["id"])
-        assert snapshot["provider"] == "memora"
-        assert snapshot["enabled"] is True
-        assert (mcp_id, identity_a) in snapshot["bindings"]
-    finally:
-        if marker is not None and marker.exists():
-            marker.unlink()
-    assert basic_ops == []
-
-
-# --- 运行、提示词与估算 -----------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_memora_run_mounts_once_prompt_matches_compaction_and_estimate(
-    auth_client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-    basic_ops: list[str],
-):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-run")
-    identity_a = await _create_identity(owner_id, mcp_id)
-    agent = await create_harness_agent(auth_client, token, "运行验证")
-    enabled = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": 0,
-        },
-    )
-    assert enabled.status_code == 200, enabled.text
-    conversation = await auth_client.post(
+async def _conversation(client: httpx.AsyncClient, token: str, agent_id: str) -> str:
+    response = await client.post(
         "/api/conversations",
-        json={"agent_profile_id": agent["id"]},
+        json={"agent_profile_id": agent_id},
         headers=auth_headers(token),
     )
-    assert conversation.status_code == 201, conversation.text
-    conversation_id = conversation.json()["id"]
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
 
+
+async def _agent_with_memora(
+    client: httpx.AsyncClient, username: str
+) -> tuple[str, str, str, str, dict[str, Any]]:
+    token, owner_id, mcp_id = await _ready_memora(client, username)
+    identity_id = await _create_identity(owner_id, mcp_id)
+    agent = await create_harness_agent(client, token, f"{username} 智能体")
+    bound = await _bind(client, token, agent["id"], mcp_id, identity_id)
+    assert bound.status_code == 200, bound.text
+    return token, owner_id, mcp_id, identity_id, agent
+
+
+async def _prepare_chat(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    conversation_id: str,
+):
     captured: dict[str, str | None] = {}
 
     async def spy_auto_compact(conversation_row, rows, *, system_prompt, prompt, settings):
@@ -987,46 +174,294 @@ async def test_memora_run_mounts_once_prompt_matches_compaction_and_estimate(
         prepared = await prepare_run(
             session, conversation_id, SendMessage(content="你好")
         )
-    prompt_text = prepared.ctx.system_prompt or ""
-    assert prompt_text.count("【知识库】") == 1
-    assert "list_projects" in prompt_text
-    assert "bm_search" not in prompt_text
-    assert captured["system_prompt"] == prompt_text
-    assert [spec.slug for spec in prepared.ctx.mcp_servers] == ["memora"]
-    assert len(prepared.ctx.mcp_servers) == 1
-    assert all(spec.slug != "basic-memory" for spec in prepared.ctx.mcp_servers)
-    assert basic_ops == []
+    return prepared, captured
 
-    # 估算点：只读元数据（不调 mcp_service.decrypt），提示文本与实际发送一致。
-    def forbidden_decrypt(*_args, **_kwargs):
-        raise AssertionError("估算点不允许解密")
 
-    monkeypatch.setattr(mcp_service, "decrypt", forbidden_decrypt)
-    context_view = await auth_client.get(
-        f"/api/conversations/{conversation_id}/context", headers=auth_headers(token)
+def _seed_run(tmp_path: Path, *, owner: str) -> CollabRun:
+    return CollabRun(
+        team_id="team-prompt-notice",
+        goal="协作提示回归",
+        workspace_dir=str(tmp_path / "ws"),
+        owner_id=owner,
     )
-    assert context_view.status_code == 200, context_view.text
-    assert "知识库提示当前不可用" not in context_view.json()["estimation"]
+
+
+# --- 声明式 prompt_notice 声明与纯函数 ---------------------------------------------
+
+
+def test_builtin_memora_declares_prompt_notice_instead_of_memory_provider():
+    """BuiltinServer 只有 prompt_notice，没有 knowledge base 专用字段。"""
+    fields = {item.name for item in dataclasses.fields(builtin_mcp.BuiltinServer)}
+    assert "prompt_notice" in fields
+    assert "memory_provider" not in fields
+    notice = builtin_mcp.MEMORA.prompt_notice
+    assert notice is not None
+    assert "【知识库】" in notice
+    assert "list_projects" in notice
+    # 普通内置项不声明提示文案。
+    assert builtin_mcp.IMAGE_GEN.prompt_notice is None
+    assert builtin_mcp.ADMIN.prompt_notice is None
+
+
+def test_prompt_notice_helpers_are_generic_and_follow_mounted_slugs():
+    """框架层只认「声明了 prompt_notice 的内置项」，不硬编码任何具体服务标识。"""
+    scope = mcp_execution.build_scope(
+        owner_id="u", profile_id="p", scenario=mcp_execution.McpScenario.CHAT
+    )
+    memora_item = mcp_execution.McpSelection(
+        scope=scope,
+        service_id="s1",
+        slug="memora",
+        name="Memora",
+        source_kind="manual",
+        transport="http",
+        auth_mode="identity",
+        builtin_key="memora",
+    )
+    plain_item = mcp_execution.McpSelection(
+        scope=scope,
+        service_id="s2",
+        slug="plain",
+        name="普通",
+        source_kind="manual",
+        transport="http",
+        auth_mode="none",
+    )
+    notices = mcp_execution.prompt_notices_from_selections(
+        [plain_item, memora_item], scenario=mcp_execution.McpScenario.CHAT
+    )
+    assert notices == (builtin_mcp.MEMORA.prompt_notice,)
+    # 辅助运行不挂 MCP：绝不返回任何提示文案。
+    assert (
+        mcp_execution.prompt_notices_from_selections(
+            [memora_item], scenario=mcp_execution.McpScenario.AUXILIARY
+        )
+        == ()
+    )
+    # 按最终实际挂载的 slug 筛选：没挂上就不注入。
+    assert mcp_execution.mounted_prompt_notices([memora_item], []) == ()
+    mounted = McpServerSpec(
+        name="Memora", slug="memora", transport="http", url=SERVICE_URL
+    )
+    assert mcp_execution.mounted_prompt_notices([memora_item], [mounted]) == (
+        builtin_mcp.MEMORA.prompt_notice,
+    )
+
+
+def test_fictitious_builtin_with_prompt_notice_needs_zero_framework_changes(monkeypatch):
+    """虚构一个声明 prompt_notice 的内置服务：不特判任何 key 也能注入 / 不注入。"""
+    preset = builtin_mcp.BuiltinServer(
+        key="demo-custom",
+        name="演示自定义",
+        slug="demo-custom",
+        description="虚构内置项",
+        transport="http",
+        auth_mode="none",
+        prompt_notice="【演示提示】\n只认声明文案。",
+    )
+    monkeypatch.setitem(builtin_mcp._BY_KEY, preset.key, preset)
+    scope = mcp_execution.build_scope(
+        owner_id="u", profile_id="p", scenario=mcp_execution.McpScenario.CHAT
+    )
+    item = mcp_execution.McpSelection(
+        scope=scope,
+        service_id="s-demo",
+        slug="demo-custom",
+        name="演示自定义",
+        source_kind="manual",
+        transport="http",
+        auth_mode="none",
+        builtin_key="demo-custom",
+    )
+    assert mcp_execution.prompt_notices_from_selections([item]) == (
+        "【演示提示】\n只认声明文案。",
+    )
+    mounted = McpServerSpec(
+        name="演示自定义", slug="demo-custom", transport="http", url="http://127.0.0.1:9/mcp"
+    )
+    assert mcp_execution.mounted_prompt_notices([item], [mounted]) == (
+        "【演示提示】\n只认声明文案。",
+    )
+    assert mcp_execution.mounted_prompt_notices([item], []) == ()
+
+
+# --- 实际挂载注入与排除 ---------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_memora_prompt_notice_injected_after_real_mount(
+    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    token, _owner_id, _mcp_id, _identity_id, agent = await _agent_with_memora(
+        auth_client, "kb-run"
+    )
+    conversation_id = await _conversation(auth_client, token, agent["id"])
+    prepared, captured = await _prepare_chat(auth_client, monkeypatch, conversation_id)
+    try:
+        prompt_text = prepared.ctx.system_prompt or ""
+        assert [spec.slug for spec in prepared.ctx.mcp_servers] == ["memora"]
+        assert prompt_text.count("【知识库】") == 1
+        assert "list_projects" in prompt_text
+        assert "bm_search" not in prompt_text
+        assert captured["system_prompt"] == prompt_text
+    finally:
+        await runtime_service.abort_prepared(prepared)
+
+
+@pytest.mark.asyncio
+async def test_auxiliary_run_and_unmounted_selection_get_no_prompt(
+    auth_client: httpx.AsyncClient,
+):
+    token, _owner_id, _mcp_id, _identity_id, agent = await _agent_with_memora(
+        auth_client, "kb-aux"
+    )
     async with SessionLocal() as session:
         profile = await session.get(AgentProfile, agent["id"])
-        notice, approximate = await mcp_execution.estimate_memory_notice(session, profile)
-    assert approximate is False
-    assert notice == knowledge_base.memora_notice()
+        assert profile is not None
+        scope = mcp_execution.build_scope(
+            owner_id=profile.owner_id,
+            profile_id=profile.id,
+            scenario=mcp_execution.McpScenario.CHAT,
+        )
+        selections = await mcp_execution.resolve_bindings(session, scope, profile)
+    assert [item.slug for item in selections] == ["memora"]
+    # 辅助运行不挂 MCP：不产生任何提示。
+    assert (
+        mcp_execution.prompt_notices_from_selections(
+            selections, scenario=mcp_execution.McpScenario.AUXILIARY
+        )
+        == ()
+    )
+    # 候选存在但最终没挂载：不注入。
+    assert mcp_execution.mounted_prompt_notices(selections, []) == ()
+    # 辅助运行的 prepare_mcp_home 直接不挂任何 MCP。
+    from app.agents import AgentContext, get_agent
 
-    # 身份停用后估算不可用：省略提示并注明近似，但接口本身仍 200。
+    ctx = AgentContext(agent_id="aux", agent_name="辅助", auxiliary=True)
+    warnings = await mcp_service.prepare_mcp_home(
+        None, get_agent(profile.type_id), profile, None, ctx
+    )
+    assert warnings == []
+    assert ctx.mcp_servers == []
+
+
+@pytest.mark.asyncio
+async def test_collab_node_mcp_ids_exclusion_and_injection(
+    auth_client: httpx.AsyncClient, tmp_path: Path
+):
+    token, owner_id, _mcp_id, _identity_id, agent = await _agent_with_memora(
+        auth_client, "kb-collab"
+    )
+    run = _seed_run(tmp_path, owner=owner_id)
     async with SessionLocal() as session:
-        identity = await session.get(McpIdentity, identity_a)
+        included = await collab_execution.prepare_step(
+            session,
+            run=run,
+            node=NodeSpec(key="solo", agent_profile_id=agent["id"], mcp_ids=None),
+            step_id="s-inc",
+            prompt="干活",
+        )
+    try:
+        assert [spec.slug for spec in included.ctx.mcp_servers] == ["memora"]
+        assert "【知识库】" in (included.ctx.system_prompt or "")
+        assert "list_projects" in (included.ctx.system_prompt or "")
+    finally:
+        await collab_execution.release_prepared(included)
+
+    async with SessionLocal() as session:
+        excluded = await collab_execution.prepare_step(
+            session,
+            run=run,
+            node=NodeSpec(key="solo", agent_profile_id=agent["id"], mcp_ids=[]),
+            step_id="s-exc",
+            prompt="干活",
+        )
+    try:
+        assert excluded.ctx.mcp_servers == []
+        assert "【知识库】" not in (excluded.ctx.system_prompt or "")
+    finally:
+        await collab_execution.release_prepared(excluded)
+
+
+# --- 身份失效 / 估算降级 ---------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_identity_disabled_blocks_run_with_409(
+    auth_client: httpx.AsyncClient,
+):
+    token, _owner_id, _mcp_id, identity_id, agent = await _agent_with_memora(
+        auth_client, "kb-disabled-run"
+    )
+    conversation_id = await _conversation(auth_client, token, agent["id"])
+    async with SessionLocal() as session:
+        identity = await session.get(McpIdentity, identity_id)
         assert identity is not None
         identity.enabled = False
         session.add(identity)
         await session.commit()
+
+    # prepare_run 明确抛配置错误；接口层转成 409（不降级成无工具运行）。
+    with pytest.raises(ConfigurationError):
+        async with SessionLocal() as session:
+            await prepare_run(session, conversation_id, SendMessage(content="不该发送"))
+    response = await auth_client.post(
+        f"/api/conversations/{conversation_id}/messages",
+        json={"content": "不该发送"},
+        headers=auth_headers(token),
+    )
+    assert response.status_code == 409, response.text
+    assert "身份" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_context_estimate_degrades_to_approximate_without_decrypt(
+    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    token, _owner_id, _mcp_id, identity_id, agent = await _agent_with_memora(
+        auth_client, "kb-estimate"
+    )
+    conversation_id = await _conversation(auth_client, token, agent["id"])
+
+    # 估算点只读元数据：绝不解密。
+    def forbidden_decrypt(*_args, **_kwargs):
+        raise AssertionError("估算点不允许解密")
+
+    monkeypatch.setattr(mcp_service, "decrypt", forbidden_decrypt)
+    async with SessionLocal() as session:
+        profile = await session.get(AgentProfile, agent["id"])
+        assert profile is not None
+        notices, approximate = await mcp_execution.estimate_mcp_notices(session, profile)
+    assert approximate is False
+    assert notices == (builtin_mcp.MEMORA.prompt_notice,)
+
+    view = await auth_client.get(
+        f"/api/conversations/{conversation_id}/context", headers=auth_headers(token)
+    )
+    assert view.status_code == 200, view.text
+    assert "MCP 服务说明当前不可用" not in view.json()["estimation"]
+
+    # 身份停用后估算跳过该服务并标记近似，接口本身仍 200。
+    async with SessionLocal() as session:
+        identity = await session.get(McpIdentity, identity_id)
+        assert identity is not None
+        identity.enabled = False
+        session.add(identity)
+        await session.commit()
+    async with SessionLocal() as session:
+        profile = await session.get(AgentProfile, agent["id"])
+        assert profile is not None
+        degraded_notices, degraded_approximate = await mcp_execution.estimate_mcp_notices(
+            session, profile
+        )
+    assert degraded_notices == ()
+    assert degraded_approximate is True
     degraded = await auth_client.get(
         f"/api/conversations/{conversation_id}/context", headers=auth_headers(token)
     )
     assert degraded.status_code == 200, degraded.text
-    assert "知识库提示当前不可用" in degraded.json()["estimation"]
+    assert "MCP 服务说明当前不可用" in degraded.json()["estimation"]
 
-    # system.py 的上下文上限校验同样降级为近似并注明（不因单个服务未就绪失败）。
     context_put = await auth_client.put(
         "/api/system/context",
         json={
@@ -1037,657 +472,375 @@ async def test_memora_run_mounts_once_prompt_matches_compaction_and_estimate(
         headers=auth_headers(token),
     )
     assert context_put.status_code == 200, context_put.text
-    assert context_put.json().get("knowledge_base_estimate") == "approximate"
-    assert "近似" in (context_put.json().get("knowledge_base_note") or "")
+    assert context_put.json().get("mcp_notices_estimate") == "approximate"
+    assert "近似" in (context_put.json().get("mcp_notices_note") or "")
 
 
 @pytest.mark.asyncio
-async def test_memora_missing_binding_fails_run_and_auxiliary_or_override_has_no_prompt(
-    auth_client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-run-fail")
-    identity_a = await _create_identity(owner_id, mcp_id)
-    agent = await create_harness_agent(auth_client, token, "失效运行")
-    enabled = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": 0,
-        },
+async def test_estimate_swallows_unexpected_errors_and_returns_approximate():
+    """估算辅助异常只脱敏记日志：返回空文案 + 近似，不拖垮概览。"""
+
+    class BrokenSession:
+        async def execute(self, *_args, **_kwargs):
+            raise RuntimeError("boom")
+
+        async def get(self, *_args, **_kwargs):
+            raise RuntimeError("boom")
+
+    profile = AgentProfile(
+        id="p-est", name="估算", type_id="openai-harness", owner_id="u-est"
     )
-    assert enabled.status_code == 200, enabled.text
-    conversation = (
-        await auth_client.post(
-            "/api/conversations",
-            json={"agent_profile_id": agent["id"]},
-            headers=auth_headers(token),
-        )
-    ).json()
+    notices, approximate = await mcp_execution.estimate_mcp_notices(
+        BrokenSession(), profile
+    )
+    assert notices == ()
+    assert approximate is True
 
-    # 模拟已启用 Memora 却缺少绑定：普通运行显式失败，绝不降级为无工具 / Basic。
-    async with SessionLocal() as session:
-        link = (
-            await session.execute(
-                select(AgentMcpServer).where(
-                    AgentMcpServer.agent_profile_id == agent["id"],
-                    AgentMcpServer.mcp_server_id == mcp_id,
-                )
-            )
-        ).scalars().first()
-        assert link is not None
-        await session.delete(link)
-        await session.commit()
-    with pytest.raises(ConfigurationError) as excinfo:
-        async with SessionLocal() as session:
-            await prepare_run(
-                session, conversation["id"], SendMessage(content="不该发送")
-            )
-    assert "Memora" in str(excinfo.value)
 
-    # 显式解绑后上下文提示不存在；辅助运行与节点排除也不生成提示。
-    async with SessionLocal() as session:
-        profile = await session.get(AgentProfile, agent["id"])
-        assert profile is not None
-        assert mcp_execution.memory_turn_from_selections(
-            profile, [], scenario=mcp_execution.McpScenario.AUXILIARY
-        ) is None
-        assert await mcp_execution.memory_turn_for_metadata(
-            session,
-            profile,
-            override_ids=[],
-            scenario=mcp_execution.McpScenario.COLLAB_STEP,
-            strict=True,
-        ) is None
-        assert knowledge_base.turn_notice(profile, None) is None
-
-        calls: dict[str, Any] = {}
-
-        async def fake_skill(*_args, **_kwargs):
-            calls["skill"] = _kwargs.get("override_ids")
-            return []
-
-        async def fake_mcp(*_args, **_kwargs):
-            calls["mcp"] = _kwargs.get("override_ids")
-            return []
-
-        from app.collab import execution
-        from app.collab.schemas import NodeSpec
-
-        monkeypatch.setattr(execution, "prepare_skill_home", fake_skill)
-        monkeypatch.setattr(execution, "prepare_mcp_home", fake_mcp)
-        node = NodeSpec(
-            key="worker",
-            agent_profile_id=profile.id,
-            mcp_ids=[],
-        )
-        ctx, _warnings = await execution._build_context(
-            session,
-            resolved=execution.ResolvedProfile(
-                profile=profile,
-                definition=execution.get_agent(profile.type_id),
-                options={},
-                model=None,
-                gateway=None,
-                gateway_kind=None,
-                api_key=None,
-                auth_style=None,
-                credentials={},
-                cwd="/tmp",
-                scope=execution.WorkspaceScope.WRITE,
-            ),
-            home_scope="run-profile-step",
-            prompt="干活",
-            node=node,
-        )
-    assert "【知识库】" not in (ctx.system_prompt or "")
-    assert calls == {"skill": None, "mcp": []}
+# --- 克隆 / 换核 / 管理员保护 --------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_switch_back_to_basic_mounts_basic_only_and_prompt_reverses(
-    auth_client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-    basic_ops: list[str],
-):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-switch-back")
-    identity_a = await _create_identity(owner_id, mcp_id)
-    agent = await create_harness_agent(auth_client, token, "来回切换")
-    enabled = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": 0,
-        },
+async def test_clone_does_not_inherit_identity_binding(auth_client: httpx.AsyncClient):
+    token, _owner_id, _mcp_id, _identity_id, agent = await _agent_with_memora(
+        auth_client, "kb-clone"
     )
-    assert enabled.status_code == 200, enabled.text
-
-    async def fake_basic_spec(_profile, **_kwargs):
-        return McpServerSpec(
-            name="记忆知识库",
-            slug="basic-memory",
-            transport="stdio",
-            command="/fake/bm",
-            args=["mcp"],
-        )
-
-    monkeypatch.setattr(agent_memory, "memory_spec", fake_basic_spec)
-    conversation = (
-        await auth_client.post(
-            "/api/conversations",
-            json={"agent_profile_id": agent["id"]},
-            headers=auth_headers(token),
-        )
-    ).json()
-    async with SessionLocal() as session:
-        memora_prepared = await prepare_run(
-            session, conversation["id"], SendMessage(content="第一轮")
-        )
-    assert [spec.slug for spec in memora_prepared.ctx.mcp_servers] == ["memora"]
-    assert "list_projects" in (memora_prepared.ctx.system_prompt or "")
-    assert "bm_search" not in (memora_prepared.ctx.system_prompt or "")
-
-    # 切回 Basic：确认后移除 M、启用 basic_memory；运行只挂 Basic、提示换回 bm_*。
-    profile = await _profile_row(agent["id"])
-    switched = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "basic_memory",
-            "expected_revision": int(profile.mcp_revision or 0),
-            "confirm_memory_switch": True,
-        },
+    patched = await auth_client.patch(
+        f"/api/agents/{agent['id']}",
+        json={"core_memory": "要带走的记忆"},
+        headers=auth_headers(token),
     )
-    assert switched.status_code == 200, switched.text
-    conversation2 = (
-        await auth_client.post(
-            "/api/conversations",
-            json={"agent_profile_id": agent["id"]},
-            headers=auth_headers(token),
-        )
-    ).json()
-    async with SessionLocal() as session:
-        basic_prepared = await prepare_run(
-            session, conversation2["id"], SendMessage(content="第二轮")
-        )
-    assert [spec.slug for spec in basic_prepared.ctx.mcp_servers] == ["basic-memory"]
-    assert "bm_search" in (basic_prepared.ctx.system_prompt or "")
-    assert "list_projects" not in (basic_prepared.ctx.system_prompt or "")
-
-    # 再切回 Memora：确认后恢复；一轮只挂 M、不挂 Basic。
-    profile = await _profile_row(agent["id"])
-    back = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": int(profile.mcp_revision or 0),
-            "confirm_memory_switch": True,
-        },
+    assert patched.status_code == 200, patched.text
+    clone = await auth_client.post(
+        f"/api/agents/{agent['id']}/duplicate", headers=auth_headers(token)
     )
-    assert back.status_code == 200, back.text
-    conversation3 = (
-        await auth_client.post(
-            "/api/conversations",
-            json={"agent_profile_id": agent["id"]},
-            headers=auth_headers(token),
-        )
-    ).json()
-    async with SessionLocal() as session:
-        memora_again = await prepare_run(
-            session, conversation3["id"], SendMessage(content="第三轮")
-        )
-    assert [spec.slug for spec in memora_again.ctx.mcp_servers] == ["memora"]
-    assert "list_projects" in (memora_again.ctx.system_prompt or "")
+    assert clone.status_code == 201, clone.text
+    body = clone.json()
+    assert body["mcp_ids"] == []
+    assert body["mcp_servers"] == []
+    assert body["core_memory"] == "要带走的记忆"
+    # 独立会话复核：副本没有任何 MCP 绑定。
+    assert await _bindings(body["id"]) == []
 
 
 @pytest.mark.asyncio
-async def test_shared_mode_cycle_and_invalid_identity_keeps_binding_until_unbind(
-    auth_client: httpx.AsyncClient, basic_ops: list[str]
-):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-shared-cycle")
-    identity_a = await _create_identity(owner_id, mcp_id)
-    agent = await create_harness_agent(auth_client, token, "共享库循环")
-    # 原共享库（Basic 默认 shared）→ Memora → 关闭 → 原共享库。
-    basic_shared = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_mode": "shared",
-            "memory_provider": "basic_memory",
-        },
-    )
-    assert basic_shared.status_code == 200, basic_shared.text
-    rev = basic_shared.json()["mcp_revision"]
-    to_memora = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": rev,
-            "confirm_memory_switch": True,
-        },
-    )
-    assert to_memora.status_code == 200, to_memora.text
-    state = await _snapshot(agent["id"])
-    assert state["provider"] == "memora" and state["mode"] == "shared"
-    closed = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": False,
-            "memory_provider": "memora",
-            "expected_revision": state["revision"],
-        },
-    )
-    assert closed.status_code == 200, closed.text
-    state = await _snapshot(agent["id"])
-    assert state["provider"] == "memora" and state["enabled"] is False
-    assert state["bindings"] == []
-    back_shared = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "basic_memory",
-            "expected_revision": state["revision"],
-            "confirm_memory_switch": True,
-        },
-    )
-    assert back_shared.status_code == 200, back_shared.text
-    state = await _snapshot(agent["id"])
-    assert state["provider"] == "basic_memory"
-    assert state["enabled"] is True and state["mode"] == "shared"
-    assert any(call == "ensure:agent-shared" for call in basic_ops)
-
-    # 再启用 Memora，然后模拟身份失效 / 服务暂停：
-    # 绑定与配置保留、显示不可用、普通运行显式失败、允许解除、不退到 Basic。
-    again = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": state["revision"],
-            "confirm_memory_switch": True,
-        },
-    )
-    assert again.status_code == 200, again.text
-    async with SessionLocal() as session:
-        identity = await session.get(McpIdentity, identity_a)
-        assert identity is not None
-        identity.enabled = False
-        session.add(identity)
-        await session.commit()
-    read = await auth_client.get(
-        f"/api/agents/{agent['id']}", headers=auth_headers(token)
-    )
-    assert read.status_code == 200
-    briefs = read.json()["mcp_servers"]
-    assert any(
-        brief["memory_provider"] == "memora" and brief["identity_state"] == "disabled"
-        for brief in briefs
-    )
-    conversation = (
-        await auth_client.post(
-            "/api/conversations",
-            json={"agent_profile_id": agent["id"]},
-            headers=auth_headers(token),
-        )
-    ).json()
-    with pytest.raises(ConfigurationError):
-        async with SessionLocal() as session:
-            await prepare_run(
-                session, conversation["id"], SendMessage(content="应显式失败")
-            )
-    retained = await _snapshot(agent["id"])
-    assert retained["provider"] == "memora"
-    assert retained["enabled"] is True
-    assert retained["bindings"] == [(mcp_id, identity_a)]
-    # 仍允许解除（关闭知识库）：保留身份与 provider，不自动开启旧库。
-    unbound = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": False,
-            "memory_provider": "memora",
-            "expected_revision": retained["revision"],
-        },
-    )
-    assert unbound.status_code == 200, unbound.text
-    after = await _snapshot(agent["id"])
-    assert after["provider"] == "memora" and after["enabled"] is False
-    assert after["bindings"] == []
-
-
-@pytest.mark.asyncio
-async def test_admin_cannot_mutate_other_users_memora_identity(
+async def test_kernel_change_with_incompatible_identity_is_blocked(
     auth_client: httpx.AsyncClient,
 ):
-    admin = await register_user(auth_client, "t13-admin-root")
+    token, _owner_id, mcp_id, identity_id, agent = await _agent_with_memora(
+        auth_client, "kb-switch"
+    )
+    before = await _profile_row(agent["id"])
+    blocked = await auth_client.patch(
+        f"/api/agents/{agent['id']}",
+        json={"type_id": "custom-cli"},
+        headers=auth_headers(token),
+    )
+    assert blocked.status_code == 409, blocked.text
+    assert "独立身份" in blocked.json()["detail"]
+    # 独立会话复核：内核、绑定与版本都没变。
+    after = await _profile_row(agent["id"])
+    assert after.type_id == before.type_id
+    assert int(after.mcp_revision or 0) == int(before.mcp_revision or 0)
+    assert [(item.mcp_server_id, item.identity_id) for item in await _bindings(agent["id"])] == [
+        (mcp_id, identity_id)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_admin_cross_user_kernel_change_with_identity_returns_404(
+    auth_client: httpx.AsyncClient,
+):
+    admin = await register_user(auth_client, "kb-admin")
     admin_token = admin["access_token"]
-    assert admin["user"]["role"] == "admin"
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-user-owned")
-    identity_a = await _create_identity(owner_id, mcp_id)
-    agent = await create_harness_agent(auth_client, token, "用户自有智能体")
-    enabled = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": 0,
-        },
-    )
-    assert enabled.status_code == 200, enabled.text
-    before = await _snapshot(agent["id"])
+    owner = await register_user(auth_client, "kb-owner")
+    owner_token = owner["access_token"]
+    owner_id = owner["user"]["id"]
 
-    # 管理员跨用户关闭 Memora：404，数据库不动。
-    closed = await auth_client.patch(
-        f"/api/agents/{agent['id']}",
-        json={
-            "memory_enabled": False,
-            "memory_provider": "memora",
-            "expected_revision": before["revision"],
-        },
-        headers=auth_headers(admin_token),
+    response = await auth_client.get(
+        "/api/mcp-servers", headers=auth_headers(owner_token)
     )
-    assert closed.status_code == 404
-    assert await _snapshot(agent["id"]) == before
-
-    # 管理员跨用户提交身份绑定 / 换绑：404，数据库不动。
-    rebound = await auth_client.patch(
-        f"/api/agents/{agent['id']}",
-        json={
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": before["revision"],
-            "confirm_memory_switch": True,
-        },
-        headers=auth_headers(admin_token),
+    assert response.status_code == 200, response.text
+    memora = next(
+        item for item in response.json()["items"] if item.get("builtin_key") == "memora"
     )
-    assert rebound.status_code == 404
-    assert await _snapshot(agent["id"]) == before
+    configured = await auth_client.patch(
+        f"/api/mcp-servers/{memora['id']}",
+        json={"url": SERVICE_URL, "enabled": True},
+        headers=auth_headers(owner_token),
+    )
+    assert configured.status_code == 200, configured.text
+    identity_id = await _create_identity(owner_id, memora["id"])
+    agent = await create_harness_agent(auth_client, owner_token, "成员智能体")
+    bound = await _bind(auth_client, owner_token, agent["id"], memora["id"], identity_id)
+    assert bound.status_code == 200, bound.text
+    before = await _profile_row(agent["id"])
 
-    # 不涉及独立授权 / Memora 状态的普通字段仍允许管理员维护。
+    # 管理员改普通字段（改名）仍允许。
     renamed = await auth_client.patch(
         f"/api/agents/{agent['id']}",
         json={"name": "管理员改名"},
         headers=auth_headers(admin_token),
     )
     assert renamed.status_code == 200, renamed.text
-    assert (await _profile_row(agent["id"])).name == "管理员改名"
-    assert await _snapshot(agent["id"]) == before
 
-
-def test_is_memory_row_requires_real_bm_process_not_slug():
-    real = McpServer(
-        id="bm-real",
-        name="Basic Memory",
-        slug="bm-real",
-        transport="stdio",
-        command="/usr/local/bin/bm",
-        args=["mcp"],
+    # 但带着独立身份跨用户换核：404（不泄露存在性，也不静默丢授权）。
+    cross = await auth_client.patch(
+        f"/api/agents/{agent['id']}",
+        json={"type_id": "custom-cli"},
+        headers=auth_headers(admin_token),
     )
-    same_name_http = McpServer(
-        id="bm-http",
-        name="Basic Memory",
-        slug="basic-memory",
-        transport="http",
-        url="https://other.example.test/mcp",
-    )
-    assert agent_memory.is_memory_row(real) is True
-    assert agent_memory.is_memory_row(same_name_http) is False
+    assert cross.status_code == 404, cross.text
+    after = await _profile_row(agent["id"])
+    assert after.type_id == before.type_id
+    assert int(after.mcp_revision or 0) == int(before.mcp_revision or 0)
+    assert len(await _bindings(agent["id"])) == 1
 
 
 @pytest.mark.asyncio
-async def test_memora_conflict_blocks_real_bm_but_allows_same_name_http(
+async def test_dropped_incompatible_mcp_increments_mcp_revision(
     auth_client: httpx.AsyncClient,
 ):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-bm-conflict")
-    identity_a = await _create_identity(owner_id, mcp_id, name="A", subject="PA")
-    identity_b = await _create_identity(
-        owner_id, mcp_id, name="B", subject="PB", token=TOKEN_B
+    """换内核丢弃不兼容的扫描项时，必须显式递增 mcp_revision。"""
+    user = await register_user(auth_client, "kb-drop")
+    token = user["access_token"]
+    owner_id = user["user"]["id"]
+    agent = await auth_client.post(
+        "/api/agents",
+        json={"name": "换核智能体", "type_id": "deepseek-harness"},
+        headers=auth_headers(token),
     )
-    # 同名陌生 HTTP 服务：不能靠 slug 误判成旧 Basic Memory，允许切到 Memora。
-    http_svc = await create_legacy_server(
-        auth_client,
-        token,
-        "Basic Memory",
-        slug="basic-memory",
-        transport="http",
-        url="https://other.example.test/mcp",
-    )
-    agent = await create_harness_agent(auth_client, token, "同名HTTP放行")
-    assigned = await _put_bindings(
-        auth_client,
-        token,
-        agent["id"],
-        [_binding_payload(http_svc["id"], None)],
-        expected_revision=0,
-    )
-    assert assigned.status_code == 200, assigned.text
-    switched = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": assigned.json()["mcp_revision"],
-        },
-    )
-    assert switched.status_code == 200, switched.text
-    assert switched.json()["memory_provider"] == "memora"
-
-    # 真 `bm mcp` 旧服务：保存时明确提示先移除冲突项，整笔不动。
-    other = await create_harness_agent(auth_client, token, "真bm冲突")
+    assert agent.status_code == 201, agent.text
+    agent_id = agent.json()["id"]
+    # 造一条属于 deepseek-harness 的扫描项，再换成 openai-harness（内核不匹配 → 被丢弃）。
     async with SessionLocal() as session:
-        legacy = McpServer(
-            id="legacy-real-bm",
-            name="旧 Basic Memory",
-            slug="legacy-real-bm",
-            transport="stdio",
-            command="/usr/local/bin/bm",
-            args=["mcp"],
-            owner_id=owner_id,
+        session.add(
+            McpServer(
+                id="scan-drop",
+                name="扫描项",
+                slug="scan-drop",
+                type_id="deepseek-harness",
+                source_kind="user",
+                transport="stdio",
+                command="npx",
+                args=["srv"],
+                env_encrypted={},
+                headers_encrypted={},
+                enabled=True,
+                available=True,
+                owner_id=owner_id,
+            )
         )
-        session.add(legacy)
         await session.flush()
         session.add(
             AgentMcpServer(
-                agent_profile_id=other["id"], mcp_server_id=legacy.id, position=0
+                agent_profile_id=agent_id, mcp_server_id="scan-drop", position=0
             )
         )
         await session.commit()
-    before = await _snapshot(other["id"])
-    blocked = await _patch_agent(
-        auth_client,
-        token,
-        other["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_b),
-            "expected_revision": before["revision"],
-        },
-    )
-    assert blocked.status_code == 409
-    assert "冲突项" in blocked.json()["detail"]
-    assert await _snapshot(other["id"]) == before
-
-
-@pytest.mark.asyncio
-async def test_memory_turn_metadata_does_not_leak_other_users_service_name(
-    auth_client: httpx.AsyncClient,
-):
-    token_u, owner_u, mcp_u = await _ready_memora(auth_client, "t13-leak-u")
-    identity_u = await _create_identity(owner_u, mcp_u)
-    agent = await create_harness_agent(auth_client, token_u, "归属检查")
-    enabled = await _patch_agent(
-        auth_client,
-        token_u,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_u, identity_u),
-            "expected_revision": 0,
-        },
-    )
-    assert enabled.status_code == 200, enabled.text
-    _token_v, _owner_v, mcp_v = await _ready_memora(auth_client, "t13-leak-v")
-    async with SessionLocal() as session:
-        other_server = await session.get(McpServer, mcp_v)
-        assert other_server is not None
-        other_server.name = "V的机密知识库"
-        session.add(other_server)
-        await session.commit()
-    async with SessionLocal() as session:
-        profile = await session.get(AgentProfile, agent["id"])
-        assert profile is not None
-        with pytest.raises(McpError) as excinfo:
-            await mcp_execution.memory_turn_for_metadata(
-                session,
-                profile,
-                override_ids=[mcp_v],
-                scenario=mcp_execution.McpScenario.COLLAB_STEP,
-                strict=True,
-            )
-        assert excinfo.value.status_code == 404
-        assert "机密" not in str(excinfo.value)
-
-
-@pytest.mark.asyncio
-async def test_closed_memora_to_basic_applies_explicit_memory_mode(
-    auth_client: httpx.AsyncClient,
-):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-mode-explicit")
-    identity_a = await _create_identity(owner_id, mcp_id)
-    agent = await create_harness_agent(auth_client, token, "模式显式生效")
-    enabled = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": 0,
-        },
-    )
-    assert enabled.status_code == 200, enabled.text
-    state = await _snapshot(agent["id"])
-    closed = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": False,
-            "memory_provider": "memora",
-            "expected_revision": state["revision"],
-        },
-    )
-    assert closed.status_code == 200, closed.text
-    state = await _snapshot(agent["id"])
-    assert state["mode"] == "shared"
-    switched = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "basic_memory",
-            "memory_mode": "private",
-            "expected_revision": state["revision"],
-            "confirm_memory_switch": True,
-        },
+    before = await _profile_row(agent_id)
+    switched = await auth_client.patch(
+        f"/api/agents/{agent_id}",
+        json={"type_id": "openai-harness"},
+        headers=auth_headers(token),
     )
     assert switched.status_code == 200, switched.text
-    final = await _snapshot(agent["id"])
-    assert final["provider"] == "basic_memory"
-    assert final["enabled"] is True
-    assert final["mode"] == "private"
+    body = switched.json()
+    assert body["mcp_ids"] == []
+    assert body["mcp_revision"] == int(before.mcp_revision or 0) + 1
+    assert await _bindings(agent_id) == []
+
+
+# --- 旧路由已下线、旧库 NOT NULL 兼容 -------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_system_context_override_estimation_degrades_without_decrypt(
-    auth_client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    token, owner_id, mcp_id = await _ready_memora(auth_client, "t13-sys-ctx")
-    identity_a = await _create_identity(owner_id, mcp_id)
-    agent = await create_harness_agent(auth_client, token, "上下文设置估算")
-    enabled = await _patch_agent(
-        auth_client,
-        token,
-        agent["id"],
-        {
-            "memory_enabled": True,
-            "memory_provider": "memora",
-            "memory_binding": _binding_payload(mcp_id, identity_a),
-            "expected_revision": 0,
-        },
-    )
-    assert enabled.status_code == 200, enabled.text
-    conversation_id = (
-        await auth_client.post(
-            "/api/conversations",
-            json={"agent_profile_id": agent["id"]},
-            headers=auth_headers(token),
+async def test_removed_memory_system_routes_return_404(auth_client: httpx.AsyncClient):
+    await register_user(auth_client, "kb-routes")
+    for method, path in (
+        ("GET", "/api/system/memory/config"),
+        ("GET", "/api/system/memory/health"),
+        ("GET", "/api/system/memory/storage"),
+        ("GET", "/api/system/memory/embedding"),
+        ("POST", "/api/system/memory/install"),
+        ("POST", "/api/system/memory/reindex"),
+    ):
+        response = await auth_client.request(method, path)
+        # 已下线路由：GET 命中 SPA 兜底后明确 404；POST 没匹配任何路由时框架回 405。
+        assert response.status_code in (404, 405), (
+            f"{method} {path} → {response.status_code}"
         )
-    ).json()["id"]
 
-    def forbidden_decrypt(*_args, **_kwargs):
-        raise AssertionError("上下文配置估算点不允许解密")
 
-    monkeypatch.setattr(mcp_service, "decrypt", forbidden_decrypt)
-    ok_resp = await auth_client.put(
-        "/api/system/context",
-        json={"conversation_id": conversation_id, "limit_tokens": 32000},
-        headers=auth_headers(token),
+_OLD_PROFILES_DDL = """
+CREATE TABLE agent_profiles (
+    id VARCHAR NOT NULL PRIMARY KEY,
+    name VARCHAR(120) NOT NULL,
+    avatar VARCHAR(16) NOT NULL,
+    avatar_preset VARCHAR(32),
+    avatar_file VARCHAR(120),
+    tagline VARCHAR(200),
+    description TEXT,
+    system_prompt TEXT NOT NULL,
+    user_preferences TEXT NOT NULL,
+    core_memory TEXT NOT NULL,
+    memory_enabled BOOLEAN NOT NULL,
+    memory_mode VARCHAR(16) NOT NULL,
+    memory_provider VARCHAR(24) NOT NULL,
+    mcp_revision INTEGER NOT NULL,
+    type_id VARCHAR(64) NOT NULL,
+    gateway_id VARCHAR(64),
+    model VARCHAR(160),
+    account_id VARCHAR(64),
+    options JSON NOT NULL,
+    enabled BOOLEAN NOT NULL,
+    is_default BOOLEAN NOT NULL,
+    group_name VARCHAR(60) NOT NULL,
+    created_at DATETIME,
+    updated_at DATETIME,
+    deleted_at DATETIME,
+    owner_id VARCHAR(64),
+    FOREIGN KEY(gateway_id) REFERENCES gateways (id) ON DELETE RESTRICT
+)
+"""
+
+
+def _old_profile_values(
+    *,
+    profile_id: str,
+    name: str,
+    owner_id: str,
+    memory_enabled: int,
+    memory_mode: str,
+    memory_provider: str,
+) -> dict[str, Any]:
+    return {
+        "id": profile_id,
+        "name": name,
+        "avatar": "",
+        "system_prompt": "",
+        "user_preferences": "",
+        "core_memory": "",
+        "memory_enabled": memory_enabled,
+        "memory_mode": memory_mode,
+        "memory_provider": memory_provider,
+        "mcp_revision": 0,
+        "type_id": "openai-harness",
+        "options": "{}",
+        "enabled": 1,
+        "is_default": 0,
+        "group_name": "",
+        "created_at": "2024-01-01 00:00:00",
+        "updated_at": "2024-01-01 00:00:00",
+        "owner_id": owner_id,
+    }
+
+
+@pytest.mark.asyncio
+async def test_old_db_not_null_columns_and_legacy_records(
+    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    """旧库三列 NOT NULL 且没有 SQL 默认值：新写入成功，旧记录不挂 bm、Memora 无缝继续。
+
+    手工建旧 ``agent_profiles`` 表结构 → 插入旧 ``basic_memory`` 与旧 ``memora``
+    （带 ``agent_mcp_servers`` 绑定）记录 → 验证：
+
+    1. ``POST /api/agents`` 写入成功（ORM 仍保留三个兼容列的默认值）；
+    2. 旧 ``basic_memory`` 智能体不挂载 ``bm`` 且提示词里没有 ``bm_*``；
+    3. 旧 ``memora`` 智能体无缝继续挂载并注入 ``MEMORA.prompt_notice``。
+    """
+    token, owner_id, mcp_id = await _ready_memora(auth_client, "kb-olddb")
+    identity_id = await _create_identity(owner_id, mcp_id)
+
+    # —— 手工重建旧表：三列 NOT NULL 且**没有** SQL 默认值 ——
+    async with engine.begin() as conn:
+        await conn.exec_driver_sql("DROP TABLE agent_profiles")
+        await conn.exec_driver_sql(_OLD_PROFILES_DDL)
+    # 确认旧表确实没有靠 SQL 默认值兜底。
+    table_sql = _OLD_PROFILES_DDL.lower()
+    for column in ("memory_enabled", "memory_mode", "memory_provider"):
+        line = next(
+            row.strip() for row in table_sql.splitlines() if row.strip().startswith(column)
+        )
+        assert "default" not in line, f"{column} 旧表不应有 SQL 默认值"
+
+    basic_values = _old_profile_values(
+        profile_id="old-basic",
+        name="旧 Basic Memory 智能体",
+        owner_id=owner_id,
+        memory_enabled=1,
+        memory_mode="shared",
+        memory_provider="basic_memory",
     )
-    assert ok_resp.status_code == 200, ok_resp.text
-    assert "knowledge_base_estimate" not in ok_resp.json()
-
+    memora_values = _old_profile_values(
+        profile_id="old-memora",
+        name="旧 Memora 智能体",
+        owner_id=owner_id,
+        memory_enabled=1,
+        memory_mode="shared",
+        memory_provider="memora",
+    )
+    async with engine.begin() as conn:
+        for values in (basic_values, memora_values):
+            columns = ", ".join(values)
+            placeholders = ", ".join(f":{key}" for key in values)
+            await conn.exec_driver_sql(
+                f"INSERT INTO agent_profiles ({columns}) VALUES ({placeholders})",
+                values,
+            )
     async with SessionLocal() as session:
-        identity = await session.get(McpIdentity, identity_a)
-        assert identity is not None
-        identity.enabled = False
-        session.add(identity)
+        session.add(
+            AgentMcpServer(
+                agent_profile_id="old-memora",
+                mcp_server_id=mcp_id,
+                position=0,
+                identity_id=identity_id,
+                exclusive=True,
+            )
+        )
         await session.commit()
-    degraded = await auth_client.put(
-        "/api/system/context",
-        json={"conversation_id": conversation_id, "limit_tokens": 32000},
+
+    # 1) 新智能体写入成功（兼容列仍有 Python 侧默认值）。
+    created = await auth_client.post(
+        "/api/agents",
+        json={"name": "新建智能体", "type_id": "openai-harness"},
         headers=auth_headers(token),
     )
-    assert degraded.status_code == 200, degraded.text
-    assert degraded.json().get("knowledge_base_estimate") == "approximate"
-    assert "知识库提示当前不可用" in degraded.json().get("knowledge_base_note", "")
+    assert created.status_code == 201, created.text
+    created_id = created.json()["id"]
+    async with engine.connect() as conn:
+        raw = (
+            await conn.exec_driver_sql(
+                "SELECT memory_enabled, memory_mode, memory_provider "
+                "FROM agent_profiles WHERE id = :pid",
+                {"pid": created_id},
+            )
+        ).one()
+    assert tuple(raw) == (0, "shared", "basic_memory")
+
+    # 2) 旧 basic_memory 智能体不挂 bm、提示词里没有 bm_*。
+    basic_conversation = await _conversation(auth_client, token, "old-basic")
+    basic_prepared, _captured = await _prepare_chat(
+        auth_client, monkeypatch, basic_conversation
+    )
+    try:
+        assert basic_prepared.ctx.mcp_servers == []
+        basic_prompt = basic_prepared.ctx.system_prompt or ""
+        assert "bm_search" not in basic_prompt
+        assert "basic-memory" not in basic_prompt
+        assert "【知识库】" not in basic_prompt
+    finally:
+        await runtime_service.abort_prepared(basic_prepared)
+
+    # 3) 旧 memora 智能体无缝继续挂载并注入声明式 prompt_notice。
+    memora_conversation = await _conversation(auth_client, token, "old-memora")
+    memora_prepared, _captured = await _prepare_chat(
+        auth_client, monkeypatch, memora_conversation
+    )
+    try:
+        assert [spec.slug for spec in memora_prepared.ctx.mcp_servers] == ["memora"]
+        memora_prompt = memora_prepared.ctx.system_prompt or ""
+        assert builtin_mcp.MEMORA.prompt_notice in memora_prompt
+        assert "bm_search" not in memora_prompt
+    finally:
+        await runtime_service.abort_prepared(memora_prepared)

@@ -6,6 +6,7 @@ import contextlib
 import logging
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +27,6 @@ from ..devices import dispatch as device_dispatch
 from ..devices import service as device_service
 from ..devices.tables import Device
 from ..image_ingest import ingest_images
-from .. import knowledge_base
 from ..models import AgentProfile, Conversation, Gateway, Message, new_id
 from ..persona import compose_system_prompt
 from ..settings import get_settings
@@ -205,9 +205,6 @@ def resolve_runtime(
 #: 「显式忽略对话级模型」，与「主场没有对话级模型」（同为 None）区分开。
 SUMMON_IGNORE_MODEL = "__summon_ignore_model__"
 
-#: build_context 的「知识库提示未指定」哨兵：保持旧的默认拼装（仅 Basic Memory）。
-_KNOWLEDGE_AUTO = object()
-
 #: build_context 的「会话 id 未指定」哨兵：默认沿用 ``conversation.session_id``。
 #: 召唤轮显式传 ``session_id=None``（不续接主场内核会话）必须与「没传」区分开，
 #: 否则 ``None`` 会回退到对话的会话 id，把被召唤者接到主场的内核会话上。
@@ -216,18 +213,6 @@ _SESSION_AUTO = object()
 #: prepare_run 的「归属未指定」哨兵：默认沿用 ``conversation.owner_id``。
 #: 与「显式传入 None（本机 / 鉴权关闭）」区分开，避免可信调用方传 None 时被当成未传。
 _OWNER_AUTO = object()
-
-
-def _knowledge_notice_for_mounted(
-    profile: AgentProfile,
-    ctx: AgentContext,
-    memory_turn: knowledge_base.MemoryTurn | None,
-) -> str | None:
-    """按本轮**最终实际挂载**的 MCP 服务器决定知识库提示（没有挂载就不提示）。"""
-    final_turn = mcp_execution.mounted_memory_turn(
-        profile, ctx.mcp_servers, memory_turn
-    )
-    return knowledge_base.turn_notice(profile, final_turn)
 
 
 async def build_context(
@@ -243,7 +228,7 @@ async def build_context(
     model_override: str | None = None,
     session_id: str | None | object = _SESSION_AUTO,
     credentials: dict[str, str] | None = None,
-    knowledge_notice: str | None | object = _KNOWLEDGE_AUTO,
+    mcp_notices: Sequence[str] | str | None = (),
 ) -> AgentContext:
     """组装一次运行的 :class:`AgentContext`。
 
@@ -283,14 +268,8 @@ async def build_context(
         # 内核级网络设置：CLI 子进程由运行层注入代理变量，API 内核自己建客户端时读取。
         network_mode=network.mode,
         network_proxy=network.proxy_url,
-        # 统一拼装（核心记忆 + 用户偏好 + 知识库 + 人格 + 凭据说明）：只有这一份实现。
-        system_prompt=(
-            compose_system_prompt(profile, credentials)
-            if knowledge_notice is _KNOWLEDGE_AUTO
-            else compose_system_prompt(
-                profile, credentials, knowledge_notice=knowledge_notice
-            )
-        ),
+        # 统一拼装（核心记忆 + 用户偏好 + MCP 服务说明 + 人格 + 凭据说明）：只有这一份实现。
+        system_prompt=compose_system_prompt(profile, credentials, mcp_notices=mcp_notices),
         credentials=credentials,
         workspace_dir=workspace,
         session_id=(
@@ -1198,19 +1177,10 @@ async def _prepare_reserved(
         selections = await mcp_execution.resolve_bindings(session, scope, profile)
     except mcp_execution.McpError as exc:
         raise ConfigurationError(str(exc)) from None
-    # 记忆库只在本轮**准备阶段真正尝试一次**（ensure_project + memory_spec）；
-    # 知识库提示与压缩估算都按**最终实际挂载**结果生成，不能凭候选/元数据提前承诺
-    # 工具可用（R4）。只读预览与独立估算函数保持无外部副作用。
-    try:
-        memory_turn = mcp_execution.memory_turn_from_selections(
-            profile, selections, scenario=scope_scenario, definition=definition
-        )
-    except mcp_execution.McpError as exc:
-        raise ConfigurationError(str(exc)) from None
-    provisional_notice = (
-        knowledge_base.turn_notice(profile, memory_turn)
-        if knowledge_base.uses_memora(profile)
-        else None
+    # 服务说明（声明式 prompt_notice）只在**准备阶段真正尝试一次**；压缩前的估算
+    # 按已选好的无密选择生成，最终提示等 prepare_mcp_home 后按实际挂载重拼（R4）。
+    provisional_notices = mcp_execution.prompt_notices_from_selections(
+        selections, scenario=scope_scenario
     )
 
     async def _record_invalidation() -> None:
@@ -1265,13 +1235,13 @@ async def _prepare_reserved(
             ctx = await build_context(
                 session, definition, profile, gateway, conversation, prompt_text, pre_history, workspace,
                 model_override=SUMMON_IGNORE_MODEL, session_id=None, credentials=credentials,
-                knowledge_notice=provisional_notice,
+                mcp_notices=provisional_notices,
             )
         else:
             ctx = await build_context(
                 session, definition, profile, gateway, conversation, prompt_text, pre_history, workspace,
                 session_id=plan.resume_id(), credentials=credentials,
-                knowledge_notice=provisional_notice,
+                mcp_notices=provisional_notices,
             )
             ctx.persisted_session_id = persisted_session_id
         # 原生压缩口径：上限 / 阈值在估算与压缩都算完之后再下发，保证与平台压缩同一份。
@@ -1318,11 +1288,9 @@ async def _prepare_reserved(
                 )
         # 最终提示只看真实挂载结果（准备失败、可回退项、挂载审计剔除都反映在这里），
         # 并统一并入适配器渲染的技能索引（R4a：不能把物化阶段写入的索引覆盖掉）。
-        knowledge_notice = _knowledge_notice_for_mounted(profile, ctx, memory_turn)
+        mounted_notices = mcp_execution.mounted_prompt_notices(selections, ctx.mcp_servers)
         ctx.system_prompt = system_prompt_with_skill_index(
-            compose_system_prompt(
-                profile, credentials, knowledge_notice=knowledge_notice
-            ),
+            compose_system_prompt(profile, credentials, mcp_notices=mounted_notices),
             ctx.skill_index_prompt,
         )
         effective_system_prompt = ctx.system_prompt

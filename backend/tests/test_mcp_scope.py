@@ -35,7 +35,7 @@ TOKEN_A1 = "{{SECRET_z8wm3kdv}}"
 async def _make_agent(owner_id: str | None, name: str = "范围智能体", type_id: str = "custom-cli") -> str:
     async with SessionLocal() as session:
         profile = AgentProfile(
-            name=name, type_id=type_id, owner_id=owner_id, memory_provider="basic_memory"
+            name=name, type_id=type_id, owner_id=owner_id
         )
         session.add(profile)
         await session.commit()

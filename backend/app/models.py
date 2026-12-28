@@ -60,12 +60,11 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         # 「用户偏好 / 核心记忆」是后加的：老行一律按空串补上（= 没有记忆，行为与升级前一致）。
         "user_preferences": "TEXT NOT NULL DEFAULT ''",
         "core_memory": "TEXT NOT NULL DEFAULT ''",
-        # 「知识库」是后加的：老行默认关闭（与升级前一致）；启动时会把既有手工
-        # Basic Memory MCP 分配迁移成这里的两列（见 bootstrap.backfill_agent_memory）。
+        # ⚠️ 已废弃的历史兼容列：旧库建表时是 NOT NULL 且没有 SQL DEFAULT，删掉 ORM
+        # 映射会让老库的 INSERT 直接 NOT NULL constraint failed。新逻辑不再读写这三列，
+        # 仅保留列映射与默认值让旧行 / 新行都能写入（Basic Memory 捆绑功能已移除）。
         "memory_enabled": "BOOLEAN NOT NULL DEFAULT 0",
         "memory_mode": "VARCHAR(16) NOT NULL DEFAULT 'shared'",
-        # 「知识库提供方」是后加的：老行一律按 basic_memory（与升级前一致）。
-        # 只有用户显式切到 memora 才变；切走时旧 mode 保留，方便再切回来。
         "memory_provider": "VARCHAR(24) NOT NULL DEFAULT 'basic_memory'",
         # 「MCP 分配的并发检测版本」是后加的：双向整表编辑（智能体页 / 服务页）
         # 用它做条件更新，避免两边同时保存时后提交者悄悄覆盖先提交者。
@@ -350,12 +349,14 @@ class AgentProfile(SQLModel, table=True):
     #: 核心记忆：跨对话记住的重要事实（手动维护；后续演进为 AI 自动总结）。与
     #: ``user_preferences`` 同一块注入，只是语义不同——「记事」与「记用户的习惯」。
     core_memory: str = Field(default="", sa_column=Column(Text, nullable=False))
-    #: 是否挂载平台记忆知识库（Basic Memory MCP）。平台级语义，不属于某个内核的
-    #: ConfigField：换内核时记忆归属不变（见 ``app.knowledge_base``）。
+    # ⚠️ 以下三列是已废弃的历史兼容列（Basic Memory 捆绑功能已移除，新逻辑不再读写）。
+    # 旧库 create_all 建表时它们是 NOT NULL 且没有 SQL SERVER_DEFAULT：删掉映射会让
+    # 老库新建智能体的 INSERT 报 NOT NULL constraint failed，因此只保留映射与默认值。
+    #: 是否挂载平台记忆知识库（废弃：新逻辑不再读写，默认 False，仅兼容旧库 NOT NULL 约束）。
     memory_enabled: bool = Field(default=False, sa_column=Column(Boolean, nullable=False))
-    #: 知识库模式：shared（共享项目 agent-shared）/ private（本智能体独立项目）。
+    #: 知识库模式（废弃：新逻辑不再读写，默认 shared，仅兼容旧库 NOT NULL 约束）。
     memory_mode: str = Field(default="shared", sa_column=Column(String(16), nullable=False))
-    #: 知识库提供方：basic_memory（默认）/ memora。老行一律 basic_memory。
+    #: 知识库提供方（废弃：新逻辑不再读写，默认 basic_memory，仅兼容旧库 NOT NULL 约束）。
     memory_provider: str = Field(
         default="basic_memory", sa_column=Column(String(24), nullable=False)
     )

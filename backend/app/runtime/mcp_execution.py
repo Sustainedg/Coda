@@ -29,7 +29,6 @@ from typing import Any, Awaitable, Callable, Sequence
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from .. import knowledge_base
 from ..agents.base import AgentDefinition
 from ..agents.mcp import McpServerSpec
 from ..builtin_mcp import builtin_by_key
@@ -112,8 +111,8 @@ class McpSelection:
     profile_revision: int = 0
     identity_version: int = 0
     endpoint_revision: int = 1
-    #: 这一项声明的知识库提供方（内置项才有；普通服务为空）。
-    memory_provider: str | None = None
+    #: 服务声明（``builtin_mcp``）里带说明文案的内置项标识（普通服务 / 未声明为空）。
+    builtin_key: str | None = None
     #: 扫描项须匹配本轮实际内核，历史对话可能使用路由快照。
     source_type_id: str | None = None
     #: 平台内置服务（图片生成 / 系统管理 / Memora 等）：不参与本机桥接试点。
@@ -317,7 +316,7 @@ async def resolve_bindings(
                 required=False,
                 profile_revision=int(profile.mcp_revision or 0),
                 endpoint_revision=int(server.endpoint_revision or 1),
-                memory_provider=_memory_provider(server),
+                builtin_key=_builtin_key(server),
                 builtin=server.builtin_key is not None,
                 available=bool(server.available),
                 enabled=bool(server.enabled),
@@ -373,251 +372,173 @@ async def _identity_selection(
         profile_revision=int(profile.mcp_revision or 0),
         identity_version=int(identity.version or 1),
         endpoint_revision=int(server.endpoint_revision or 1),
-        memory_provider=_memory_provider(server),
+        builtin_key=_builtin_key(server),
         builtin=server.builtin_key is not None,
         available=bool(server.available),
         enabled=bool(server.enabled),
     )
 
 
-def _memory_provider(server: McpServer) -> str | None:
-    """服务声明的知识库提供方（仅平台内置声明，手建同名服务永远为空）。"""
+def _builtin_key(server: McpServer) -> str | None:
+    """服务声明的内置项标识（仅平台内置声明，手建同名服务永远为空）。"""
     preset = builtin_by_key(server.builtin_key)
-    if preset is None:
-        return None
-    return preset.memory_provider or None
+    return server.builtin_key if preset is not None else None
 
 
-def memory_turn_from_selections(
-    profile: AgentProfile | None,
+def prompt_notices_from_selections(
     selections: Sequence[McpSelection],
     *,
     scenario: McpScenario = McpScenario.CHAT,
-    strict: bool = True,
-    definition: AgentDefinition | None = None,
-    basic_memory_mounted: bool = False,
-) -> knowledge_base.MemoryTurn | None:
-    """按本轮**已选好**的 MCP 选择算出知识库提示选择（纯函数，不读数据库）。
+) -> tuple[str, ...]:
+    """按本轮**已选好**的 MCP 选择收集服务声明的说明文案（纯函数，不读数据库）。
 
-    * 辅助运行 / 未启用：不追加；
-    * Basic Memory：**只有显式确认本轮已实际挂载**（``basic_memory_mounted=True``）
-      才返回提示；候选存在不等于准备成功，不能凭元数据承诺工具可用（R4）；
-    * Memora：必须恰好选中一个声明为 Memora 的服务，否则视为配置错误
-      （``strict=False`` 时返回 ``None``，供估算点降级省略提示）。
+    * 辅助运行（``AUXILIARY``）不挂 MCP：返回空元组；
+    * 其余场景按选择顺序去重读取 ``builtin_by_key(item.builtin_key).prompt_notice``；
+    * 只认「声明了 ``prompt_notice`` 的内置服务」，不特判任何具体服务标识。
     """
-    if scenario is McpScenario.AUXILIARY or profile is None:
-        return None
-    if knowledge_base.uses_basic_memory(profile):
-        if definition is not None:
-            from . import agent_memory
-
-            if not agent_memory.memory_transport_candidates(profile, definition):
-                return None
-        if not basic_memory_mounted:
-            return None
-        return knowledge_base.MemoryTurn(provider="basic_memory")
-    if not knowledge_base.uses_memora(profile):
-        return None
-    found = [item for item in (selections or ()) if item.memory_provider == "memora"]
-    if not found:
-        if strict:
-            raise McpError(
-                "智能体启用了 Memora 知识库，但本轮没有可用的身份绑定；"
-                "请先在智能体设定的「记忆」页选择身份",
-                status_code=409,
-            )
-        return None
-    if len(found) > 1:
-        if strict:
-            raise McpError("同一轮只能绑定一个 Memora 知识库服务", status_code=409)
-        return None
-    return knowledge_base.MemoryTurn(provider="memora", server_name=found[0].name)
+    if scenario is McpScenario.AUXILIARY:
+        return ()
+    notices: list[str] = []
+    seen: set[str] = set()
+    for item in selections or ():
+        if not item.builtin_key or item.builtin_key in seen:
+            continue
+        seen.add(item.builtin_key)
+        preset = builtin_by_key(item.builtin_key)
+        notice = (preset.prompt_notice or "").strip() if preset is not None else ""
+        if notice:
+            notices.append(notice)
+    return tuple(notices)
 
 
-async def memory_turn_for_metadata(
-    session: AsyncSession,
-    profile: AgentProfile | None,
-    *,
-    override_ids: Sequence[str] | None = None,
-    scenario: McpScenario = McpScenario.COLLAB_STEP,
-    strict: bool = True,
-) -> knowledge_base.MemoryTurn | None:
-    """只用**已授权元数据**解析本轮知识库选择（不取密、不发 HTTP、不建目录）。
-
-    协作节点覆盖与估算点都用这一份口径：
-
-    * ``override_ids is None``：跟随智能体自己的完整分配；
-    * 给了列表：以它为准（列表里没有 Memora 即本轮排除，不报错）；
-    * 启用了 Memora 却缺少可用绑定 / 身份 / 凭据元数据时，``strict=True`` 明确
-      报配置错误；``strict=False`` 返回 ``None`` 让估算点省略提示并注明近似。
-    """
-    if scenario is McpScenario.AUXILIARY or profile is None:
-        return None
-    if knowledge_base.uses_basic_memory(profile):
-        return knowledge_base.MemoryTurn(provider="basic_memory")
-    if not knowledge_base.uses_memora(profile):
-        return None
-
-    def _reject(message: str, status_code: int = 409) -> None:
-        """严格模式抛配置错误；估算降级模式返回 None（调用方直接 return）。"""
-        if strict:
-            raise McpError(message, status_code=status_code)
-        return None
-
-    if profile.deleted_at is not None:
-        return _reject("这个智能体已被删除，它绑定的 Memora 身份不能继续使用")
-    if session is None:
-        return _reject("无法读取 Memora 知识库绑定")
-
-    links = list(
-        (
-            await session.execute(
-                select(AgentMcpServer)
-                .where(AgentMcpServer.agent_profile_id == profile.id)
-                .order_by(AgentMcpServer.position)
-            )
-        )
-        .scalars()
-        .all()
-    )
-    links_by_server = {link.mcp_server_id: link for link in links}
-    if override_ids is None:
-        candidate_ids = list(links_by_server)
-    else:
-        candidate_ids = list(dict.fromkeys(str(item) for item in override_ids))
-    if not candidate_ids:
-        if override_ids is not None:
-            # 节点明确排除了全部普通 MCP（例如 mcp_ids=[]）：本轮不追加 Memora。
-            return None
-        return _reject("智能体启用了 Memora 知识库，但没有绑定可用的身份")
-
-    rows = {
-        row.id: row
-        for row in (
-            await session.execute(select(McpServer).where(McpServer.id.in_(candidate_ids)))
-        )
-        .scalars()
-        .all()
-    }
-    memora_rows = [
-        row
-        for row in rows.values()
-        if row.deleted_at is None and _memory_provider(row) == "memora"
-    ]
-    if not memora_rows:
-        if override_ids is not None:
-            # 节点明确排除了 Memora：本轮不追加任何 Memora 提示，不报错。
-            return None
-        return _reject("智能体启用了 Memora 知识库，但没有绑定可用的身份")
-    if len(memora_rows) > 1:
-        return _reject("同一轮只能绑定一个 Memora 知识库服务")
-    server = memora_rows[0]
-    if owner_key(server.owner_id) != owner_key(profile.owner_id):
-        # 先校验归属再谈绑定：不向调用方泄露他人服务名称或是否存在身份。
-        return _reject("资源不存在或无权访问", status_code=404)
-    link = links_by_server.get(server.id)
-    if link is None or not link.identity_id:
-        return _reject(
-            f"「{server.name}」还没有绑定身份，请先在智能体设定的「记忆」页选择身份"
-        )
-    if not server.enabled or not server.available:
-        return _reject(f"「{server.name}」已停用或不可用，请先在「MCP」页检查服务配置")
-    identity = await session.get(McpIdentity, link.identity_id)
-    if (
-        identity is None
-        or identity.deleted_at is not None
-        or not identity.enabled
-        or identity.mcp_server_id != server.id
-        or owner_key(identity.owner_id) != owner_key(profile.owner_id)
-    ):
-        return _reject(f"「{server.name}」绑定的身份不可用，请重新选择身份或关闭知识库")
-    credential = (
-        await session.execute(
-            select(McpIdentityCredential).where(
-                McpIdentityCredential.identity_id == identity.id,
-                McpIdentityCredential.status == "active",
-            )
-        )
-    ).scalars().first()
-    if credential is None:
-        return _reject(f"身份「{identity.name}」没有可用的凭据（待换钥）")
-    if credential.expires_at is not None and credential.expires_at <= datetime.now(timezone.utc):
-        return _reject(f"身份「{identity.name}」的凭据已过期（待换钥）")
-    if int(credential.verified_revision) != int(server.endpoint_revision or 1):
-        return _reject(f"「{server.name}」的地址已变更，请重新验证身份后再使用")
-    return knowledge_base.MemoryTurn(provider="memora", server_name=server.name)
-
-
-def mounted_memory_turn(
-    profile: AgentProfile | None,
+def mounted_prompt_notices(
+    selections: Sequence[McpSelection],
     mcp_servers: Sequence[Any],
-    memory_turn: knowledge_base.MemoryTurn | None = None,
-) -> knowledge_base.MemoryTurn | None:
-    """按**最终实际挂载**的 MCP 规格判定本轮知识库提示（R4，无外部副作用）。
+) -> tuple[str, ...]:
+    """按**最终实际挂载**的 MCP 规格收集服务声明（R4，无外部副作用）。
 
-    * Basic Memory：只有 ``basic-memory`` 规格确实在本轮上下文中才返回提示；
-    * Memora：元数据选择必须是 Memora 且对应服务器规格仍在最终挂载集合里。
+    只有 ``item.slug`` 确实出现在最终 ``ctx.mcp_servers`` 里的项才贡献文案：
+    准备失败、路由剔除或挂载审计去掉的项绝不提前承诺工具可用。
     """
-    if profile is None:
-        return None
-    if knowledge_base.uses_basic_memory(profile):
-        from .agent_memory import MEMORY_SERVER_SLUG
-
-        mounted = any(
-            getattr(spec, "slug", None) == MEMORY_SERVER_SLUG for spec in mcp_servers
-        )
-        return (
-            knowledge_base.MemoryTurn(provider="basic_memory") if mounted else None
-        )
-    if knowledge_base.uses_memora(profile):
-        if memory_turn is None or memory_turn.provider != "memora":
-            return None
-        name = memory_turn.server_name
-        if name:
-            mounted = any(
-                getattr(spec, "name", None) == name for spec in mcp_servers
-            )
-        else:
-            mounted = bool(mcp_servers)
-        return memory_turn if mounted else None
-    return None
+    mounted_slugs = {
+        str(getattr(spec, "slug", "") or "") for spec in (mcp_servers or ())
+    }
+    notices: list[str] = []
+    seen: set[str] = set()
+    for item in selections or ():
+        if item.slug not in mounted_slugs:
+            continue
+        if not item.builtin_key or item.builtin_key in seen:
+            continue
+        seen.add(item.builtin_key)
+        preset = builtin_by_key(item.builtin_key)
+        notice = (preset.prompt_notice or "").strip() if preset is not None else ""
+        if notice:
+            notices.append(notice)
+    return tuple(notices)
 
 
-async def estimate_memory_notice(
+async def estimate_mcp_notices(
     session: AsyncSession, profile: AgentProfile | None
-) -> tuple[str | None, bool]:
-    """估算点用的知识库提示：返回 ``(提示文本或 None, 是否近似)``。
+) -> tuple[tuple[str, ...], bool]:
+    """估算点用的服务说明文案：返回 ``(文案元组, 是否近似)``。
 
-    只读已授权元数据，不取密、不发 HTTP、不建目录；不可用时省略提示并标记近似，
-    绝不让单个未就绪服务拖垮整个上下文概览。
+    只读已授权元数据，不取密、不发 HTTP、不建目录；按「归属 → 可用 → 启用 →
+    身份 / 凭据就绪」逐项校验，任一项不可用就跳过并标记 ``approximate=True``，
+    绝不让单个未就绪服务拖垮整个上下文概览。异常时脱敏记日志并按近似返回。
     """
     if profile is None:
-        return None, False
+        return (), False
+    approximate = False
     try:
-        if knowledge_base.uses_basic_memory(profile):
-            definition = None
-            try:
-                from ..agents import get_agent
-
-                definition = get_agent(profile.type_id)
-            except Exception:  # noqa: BLE001 - 内核已下线时沿用旧提示口径
-                definition = None
-            if definition is not None:
-                from . import agent_memory
-
-                if not agent_memory.memory_transport_candidates(profile, definition):
-                    return None, False
-            return knowledge_base.notice(profile), False
-        if not knowledge_base.uses_memora(profile):
-            return None, False
-        turn = await memory_turn_for_metadata(
-            session, profile, scenario=McpScenario.CHAT, strict=False
+        if session is None:
+            return (), True
+        links = list(
+            (
+                await session.execute(
+                    select(AgentMcpServer)
+                    .where(AgentMcpServer.agent_profile_id == profile.id)
+                    .order_by(AgentMcpServer.position)
+                )
+            )
+            .scalars()
+            .all()
         )
-        text = knowledge_base.turn_notice(profile, turn)
-        return text, text is None
+        server_ids = [link.mcp_server_id for link in links]
+        if not server_ids:
+            return (), False
+        rows = {
+            row.id: row
+            for row in (
+                await session.execute(select(McpServer).where(McpServer.id.in_(server_ids)))
+            )
+            .scalars()
+            .all()
+        }
+        notices: list[str] = []
+        seen: set[str] = set()
+        for link in links:
+            server = rows.get(link.mcp_server_id)
+            if server is None or server.deleted_at is not None:
+                continue
+            preset = builtin_by_key(server.builtin_key)
+            if preset is None or not (preset.prompt_notice or "").strip():
+                continue
+            if server.builtin_key in seen:
+                continue
+            seen.add(server.builtin_key)
+            if profile.deleted_at is not None:
+                # 已软删智能体的绑定不能继续生效：跳过并注明估算为近似值。
+                approximate = True
+                continue
+            if owner_key(server.owner_id) != owner_key(profile.owner_id):
+                approximate = True
+                continue
+            if not server.available or not server.enabled:
+                approximate = True
+                continue
+            if preset.auth_mode == AUTH_IDENTITY:
+                expected_exclusive = (
+                    str(server.binding_policy or "reusable").lower() == "exclusive"
+                )
+                if bool(link.exclusive) != expected_exclusive:
+                    approximate = True
+                    continue
+                identity = None
+                if link.identity_id:
+                    identity = await session.get(McpIdentity, link.identity_id)
+                if (
+                    identity is None
+                    or identity.deleted_at is not None
+                    or not identity.enabled
+                    or identity.mcp_server_id != server.id
+                    or owner_key(identity.owner_id) != owner_key(profile.owner_id)
+                ):
+                    approximate = True
+                    continue
+                credential = (
+                    await session.execute(
+                        select(McpIdentityCredential).where(
+                            McpIdentityCredential.identity_id == identity.id,
+                            McpIdentityCredential.status == "active",
+                        )
+                    )
+                ).scalars().first()
+                if (
+                    credential is None
+                    or (
+                        credential.expires_at is not None
+                        and credential.expires_at <= datetime.now(timezone.utc)
+                    )
+                    or int(credential.verified_revision) != int(server.endpoint_revision or 1)
+                ):
+                    approximate = True
+                    continue
+            notices.append(preset.prompt_notice)
+        return tuple(notices), approximate
     except Exception as exc:  # noqa: BLE001 - 估算辅助降级不能拖垮概览
-        logger.warning("知识库提示估算降级：%s", type(exc).__name__)
-        return None, True
+        logger.warning("MCP 服务说明估算降级：%s", type(exc).__name__)
+        return (), True
 
 
 # --- 连接准备 -----------------------------------------------------------------
@@ -850,10 +771,13 @@ __all__ = [
     "build_scope",
     "check_prepared_spec",
     "check_selections",
+    "estimate_mcp_notices",
+    "mounted_prompt_notices",
     "prepare_connections",
     "prepare_connection_batch",
     "prepare_connection_batch_plan",
     "PreparedConnectionBatch",
     "prepare_native",
+    "prompt_notices_from_selections",
     "resolve_bindings",
 ]

@@ -51,10 +51,9 @@ SERVICE_URL = "https://tools.example.test/mcp"
 
 
 async def _mk_profile(
-    *, pid: str, owner: str | None, memory_provider: str = "basic_memory",
+    *, pid: str, owner: str | None,
     type_id: str = "openai-harness",
 ) -> None:
-    memory_enabled = memory_provider == "memora"
     async with SessionLocal() as session:
         session.add(
             AgentProfile(
@@ -62,8 +61,6 @@ async def _mk_profile(
                 name=pid,
                 type_id=type_id,
                 owner_id=owner,
-                memory_provider=memory_provider,
-                memory_enabled=memory_enabled,
             )
         )
         await session.commit()
@@ -223,7 +220,7 @@ async def test_collab_step_mounts_identity_and_keeps_token_off_disk(
 ):
     """协作步骤按节点智能体的身份绑定取身份；清单不含 Token。"""
     owner = "u-collab"
-    await _mk_profile(pid="p-collab", owner=owner, memory_provider="memora")
+    await _mk_profile(pid="p-collab", owner=owner)
     server = await _mk_memora_service(owner=owner)
     identity_id = await _mk_identity(owner=owner, server_id=server)
     await _bind(profile_id="p-collab", server_id=server, identity_id=identity_id, exclusive=True)
@@ -255,7 +252,7 @@ async def test_collab_step_mounts_identity_and_keeps_token_off_disk(
 async def test_collab_node_can_exclude_all_mcp(client: httpx.AsyncClient, tmp_path: Path):
     """节点 mcp_ids=[]：本轮不挂 M，也不追加 Memora 提示。"""
     owner = "u-exclude"
-    await _mk_profile(pid="p-exclude", owner=owner, memory_provider="memora")
+    await _mk_profile(pid="p-exclude", owner=owner)
     server = await _mk_memora_service(owner=owner)
     identity_id = await _mk_identity(owner=owner, server_id=server)
     await _bind(profile_id="p-exclude", server_id=server, identity_id=identity_id, exclusive=True)
@@ -274,7 +271,7 @@ async def test_collab_rejects_identity_when_run_owner_differs(
 ):
     """运行归属与智能体归属不一致：在取密前就拒绝独立身份（StepError）。"""
     owner = "u-real"
-    await _mk_profile(pid="p-real", owner=owner, memory_provider="memora")
+    await _mk_profile(pid="p-real", owner=owner)
     server = await _mk_memora_service(owner=owner)
     identity_id = await _mk_identity(owner=owner, server_id=server)
     await _bind(profile_id="p-real", server_id=server, identity_id=identity_id, exclusive=True)
@@ -321,7 +318,7 @@ async def test_collab_parallel_same_profile_gets_distinct_identity_homes(
 ):
     """同一 profile 同一通道并行、且带独立身份时，隔离「家」按本轮 execution_id 分开。"""
     owner = "u-par"
-    await _mk_profile(pid="p-par", owner=owner, memory_provider="memora")
+    await _mk_profile(pid="p-par", owner=owner)
     server = await _mk_memora_service(owner=owner)
     identity_id = await _mk_identity(owner=owner, server_id=server)
     await _bind(profile_id="p-par", server_id=server, identity_id=identity_id, exclusive=True)
@@ -603,7 +600,7 @@ async def test_collab_node_override_matrix(client: httpx.AsyncClient, tmp_path: 
     from app.models import McpServer
 
     owner = "u-matrix"
-    await _mk_profile(pid="p-matrix", owner=owner, memory_provider="memora")
+    await _mk_profile(pid="p-matrix", owner=owner)
     memora = await _mk_memora_service(owner=owner)
     identity_id = await _mk_identity(owner=owner, server_id=memora)
     await _bind(profile_id="p-matrix", server_id=memora, identity_id=identity_id, exclusive=True)
@@ -646,7 +643,7 @@ async def test_collab_saved_then_unbound_identity_is_rejected(
 ):
     """图里还引用 M，但运行前把身份解绑：拒绝且零取密。"""
     owner = "u-unbind"
-    await _mk_profile(pid="p-unbind", owner=owner, memory_provider="memora")
+    await _mk_profile(pid="p-unbind", owner=owner)
     memora = await _mk_memora_service(owner=owner)
     identity_id = await _mk_identity(owner=owner, server_id=memora)
     await _bind(profile_id="p-unbind", server_id=memora, identity_id=identity_id, exclusive=True)
@@ -673,7 +670,7 @@ async def test_collab_identity_switch_uses_new_key(client: httpx.AsyncClient, tm
     from app.runtime import mcp_identities as identities
 
     owner = "u-switch"
-    await _mk_profile(pid="p-switch", owner=owner, memory_provider="memora")
+    await _mk_profile(pid="p-switch", owner=owner)
     memora = await _mk_memora_service(owner=owner)
     id1 = await _mk_identity(owner=owner, server_id=memora, token=TOKEN_A)
     await _bind(profile_id="p-switch", server_id=memora, identity_id=id1, exclusive=True)
@@ -720,7 +717,7 @@ async def test_collab_parallel_nodes_one_identity_one_excluded(
 ):
     """同一 profile 同一通道并行、一个继承 M 一个排除 M：家目录不同，释放其中一个不影响另一个。"""
     owner = "u-par2"
-    await _mk_profile(pid="p-par2", owner=owner, memory_provider="memora")
+    await _mk_profile(pid="p-par2", owner=owner)
     memora = await _mk_memora_service(owner=owner)
     identity_id = await _mk_identity(owner=owner, server_id=memora)
     await _bind(profile_id="p-par2", server_id=memora, identity_id=identity_id, exclusive=True)
@@ -741,7 +738,7 @@ async def test_collab_parallel_nodes_one_identity_one_excluded(
 
 async def test_collab_prepare_chat_identity_and_cleanup(client: httpx.AsyncClient, tmp_path: Path):
     owner = "u-chatid"
-    await _mk_profile(pid="p-chatid", owner=owner, memory_provider="memora")
+    await _mk_profile(pid="p-chatid", owner=owner)
     memora = await _mk_memora_service(owner=owner)
     identity_id = await _mk_identity(owner=owner, server_id=memora)
     await _bind(profile_id="p-chatid", server_id=memora, identity_id=identity_id, exclusive=True)
@@ -772,7 +769,7 @@ async def test_collab_mcp_error_becomes_step_error(
 ):
     """prepare_mcp_home 抛 McpError 时必须转成带节点名的 StepError（不能穿透到 engine）。"""
     owner = "u-mcperr"
-    await _mk_profile(pid="p-mcperr", owner=owner, memory_provider="memora")
+    await _mk_profile(pid="p-mcperr", owner=owner)
     memora = await _mk_memora_service(owner=owner)
     identity_id = await _mk_identity(owner=owner, server_id=memora)
     await _bind(profile_id="p-mcperr", server_id=memora, identity_id=identity_id, exclusive=True)
@@ -869,7 +866,7 @@ async def test_device_executor_uses_target_identity(client: httpx.AsyncClient):
 
     owner = "u-dev-target"
     await _mk_profile(pid="p-target-p", owner=owner)
-    await _mk_profile(pid="p-target-q", owner=owner, memory_provider="memora")
+    await _mk_profile(pid="p-target-q", owner=owner)
     memora = await _mk_memora_service(owner=owner)
     id_q = await _mk_identity(owner=owner, server_id=memora)
     await _bind(profile_id="p-target-q", server_id=memora, identity_id=id_q, exclusive=True)

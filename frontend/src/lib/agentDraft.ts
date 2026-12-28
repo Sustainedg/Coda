@@ -5,8 +5,6 @@ import type {
   AgentType,
   Credential,
   CredentialDraft,
-  KnowledgeBaseMode,
-  KnowledgeBaseProvider,
 } from './types'
 
 /**
@@ -52,24 +50,8 @@ export interface AgentDraft {
   coreMemory: string
   /** 用户偏好 */
   userPreferences: string
-  /** 是否挂载平台知识库 */
-  memoryEnabled: boolean
-  /** 知识库归属：共享 / 独立 */
-  memoryMode: KnowledgeBaseMode
-  /** 知识库提供方：Basic Memory（旧库）/ Memora */
-  memoryProvider: KnowledgeBaseProvider
-  /** Memora 身份选择（保存时作为 memory_binding 提交；只存选择，不存任何秘密） */
-  memoryBinding: MemoryBindingDraft | null
-  /** 草稿基于的 MCP / 知识库分配版本（并发检测与版本过期提示） */
-  memoryRevision: number
   /** 凭据草稿行 */
   credentialDrafts: CredentialDraft[]
-}
-
-/** 草稿里选中的 Memora 绑定（服务 + 身份）。 */
-export interface MemoryBindingDraft {
-  mcpServerId: string
-  identityId: string | null
 }
 
 /** 设定页的四个可保存分区。 */
@@ -94,23 +76,6 @@ export interface AgentDraftApi {
   savedScope: AgentDraftScope | null
   /** 每个分区相对已保存值有没有改动 */
   dirty: Record<AgentDraftScope, boolean>
-  /** 外部更新让某个分区的草稿版本过期（草稿被保留，保存时服务端会拒绝并要求刷新） */
-  stale: Record<AgentDraftScope, boolean>
-  /** 丢弃记忆区草稿并加载服务端最新配置（版本过期 / 保存冲突后的显式出口） */
-  reloadMemory: () => Promise<void>
-}
-
-/** 从智能体的读模型里取出当前生效的 Memora 绑定（只认内置声明，不猜名字）。 */
-export function memoryBindingFromAgent(agent: AgentProfile | null): MemoryBindingDraft | null {
-  const brief = (agent?.mcp_servers ?? []).find(
-    (item) => item.memory_provider === 'memora' && item.identity_id,
-  )
-  if (!brief || !brief.identity_id) return null
-  return { mcpServerId: brief.id, identityId: brief.identity_id }
-}
-
-function memoryBindingKey(binding: MemoryBindingDraft | null): string {
-  return binding ? `${binding.mcpServerId}:${binding.identityId ?? ''}` : ''
 }
 
 /** 由已保存的智能体造一份草稿（还没有数据时给一份空草稿）。 */
@@ -129,68 +94,12 @@ export function draftFromAgent(agent: AgentProfile | null): AgentDraft {
     options: agent?.options ?? {},
     coreMemory: agent?.core_memory ?? '',
     userPreferences: agent?.user_preferences ?? '',
-    memoryEnabled: Boolean(agent?.memory_enabled),
-    memoryMode: agent?.memory_mode ?? 'shared',
-    memoryProvider: agent?.memory_provider === 'memora' ? 'memora' : 'basic_memory',
-    memoryBinding: memoryBindingFromAgent(agent),
-    memoryRevision: agent?.mcp_revision ?? 0,
     credentialDrafts: (agent?.credentials ?? []).map((item) => ({
       id: item.id,
       name: item.name,
       value: '',
     })),
   }
-}
-
-/**
- * 切换知识库提供方 / 身份 / 关闭时的前端影响说明。
- *
- * 选择前就展示「会停用哪个旧库」并明确「不会迁移已有笔记」；真正跨提供方或换
- * 身份保存时，还会弹一次确认，确认后才带 ``confirm_memory_switch=true``。
- */
-export function memorySwitchNotice(draft: AgentDraft, agent: AgentProfile | null): string | null {
-  if (!agent) return null
-  const oldProvider: KnowledgeBaseProvider =
-    agent.memory_provider === 'memora' ? 'memora' : 'basic_memory'
-  const oldEnabled = Boolean(agent.memory_enabled)
-  const oldBinding = memoryBindingFromAgent(agent)
-  const switchingProvider = draft.memoryProvider !== oldProvider
-  const identityChanged =
-    oldProvider === 'memora' &&
-    draft.memoryProvider === 'memora' &&
-    oldEnabled &&
-    draft.memoryEnabled &&
-    memoryBindingKey(oldBinding) !== memoryBindingKey(draft.memoryBinding)
-  const disabling = oldEnabled && !draft.memoryEnabled
-  if (!switchingProvider && !identityChanged && !disabling) return null
-  const parts: string[] = []
-  if (switchingProvider) {
-    if (oldEnabled && oldProvider === 'basic_memory') {
-      parts.push('保存后会停用当前的 Basic Memory 知识库并切换到 Memora。')
-    } else if (oldEnabled && oldProvider === 'memora') {
-      parts.push('保存后会停用当前的 Memora 知识库并切换到 Basic Memory。')
-    } else if (draft.memoryProvider === 'memora') {
-      parts.push('将启用 Memora 知识库。')
-    } else {
-      parts.push('将切换到 Basic Memory 知识库。')
-    }
-  }
-  if (identityChanged) parts.push('保存后会更换当前使用的 Memora 身份。')
-  if (disabling) parts.push('保存后会暂时停用当前知识库并解除知识库绑定。')
-  parts.push('不会迁移已有笔记，原知识库中的内容保持不动。')
-  return parts.join('')
-}
-
-function memorySwitchNeedsConfirm(draft: AgentDraft, agent: AgentProfile | null): boolean {
-  if (!agent || !agent.memory_enabled) return false
-  const oldProvider: KnowledgeBaseProvider =
-    agent.memory_provider === 'memora' ? 'memora' : 'basic_memory'
-  if (draft.memoryProvider !== oldProvider) return true
-  return (
-    oldProvider === 'memora' &&
-    draft.memoryEnabled &&
-    memoryBindingKey(memoryBindingFromAgent(agent)) !== memoryBindingKey(draft.memoryBinding)
-  )
 }
 
 /** 服务端当前的值（路由与选项）：保存别分区时照抄它，免得顺手改掉别的分区。 */
@@ -264,12 +173,6 @@ export function useAgentDraft(
   const [busy, setBusy] = useState<AgentDraftScope | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [savedScope, setSavedScope] = useState<AgentDraftScope | null>(null)
-  const [stale, setStale] = useState<Record<AgentDraftScope, boolean>>({
-    profile: false,
-    model: false,
-    memory: false,
-    env: false,
-  })
   // 每个内核各自的适配器选项：来回切内核不丢上一次那套。
   const optionCache = useRef<Record<string, Record<string, unknown>>>({})
   // 服务端当前的值：保存某个分区时，别分区的字段照抄它（后端把没交的字段当「不改」，
@@ -290,41 +193,19 @@ export function useAgentDraft(
     const nextId = agent?.id ?? null
     if (nextId === draftAgentId.current) {
       if (agent && previous && previous.id === agent.id) {
-        const revisionChanged = (previous.mcp_revision ?? 0) !== (agent.mcp_revision ?? 0)
-        const previousBinding = memoryBindingKey(memoryBindingFromAgent(previous))
-        const nextBinding = memoryBindingKey(memoryBindingFromAgent(agent))
+        // 外部更新了记忆字段（例如另一端改了核心记忆）：草稿没有未保存改动时同步过来。
         const memoryChanged =
-          Boolean(previous.memory_enabled) !== Boolean(agent.memory_enabled) ||
-          (previous.memory_provider ?? 'basic_memory') !==
-            (agent.memory_provider ?? 'basic_memory') ||
-          (previous.memory_mode ?? 'shared') !== (agent.memory_mode ?? 'shared') ||
           (previous.core_memory ?? '') !== (agent.core_memory ?? '') ||
-          (previous.user_preferences ?? '') !== (agent.user_preferences ?? '') ||
-          previousBinding !== nextBinding
-        if (revisionChanged || memoryChanged) {
-          const memoryDirty = isMemoryDirty(draftRef.current, previous)
-          if (!memoryDirty) {
-            const fresh = draftFromAgent(agent)
-            const synced: AgentDraft = {
-              ...draftRef.current,
-              coreMemory: fresh.coreMemory,
-              userPreferences: fresh.userPreferences,
-              memoryEnabled: fresh.memoryEnabled,
-              memoryMode: fresh.memoryMode,
-              memoryProvider: fresh.memoryProvider,
-              memoryBinding: fresh.memoryBinding,
-              memoryRevision: fresh.memoryRevision,
-            }
-            draftRef.current = synced
-            setDraft(synced)
-            setStale((current) =>
-              current.memory ? { ...current, memory: false } : current,
-            )
-          } else {
-            setStale((current) =>
-              current.memory ? current : { ...current, memory: true },
-            )
+          (previous.user_preferences ?? '') !== (agent.user_preferences ?? '')
+        if (memoryChanged && !isMemoryDirty(draftRef.current, previous)) {
+          const fresh = draftFromAgent(agent)
+          const synced: AgentDraft = {
+            ...draftRef.current,
+            coreMemory: fresh.coreMemory,
+            userPreferences: fresh.userPreferences,
           }
+          draftRef.current = synced
+          setDraft(synced)
         }
       }
       agentRef.current = agent
@@ -336,7 +217,6 @@ export function useAgentDraft(
     const fresh = draftFromAgent(agent)
     draftRef.current = fresh
     setDraft(fresh)
-    setStale({ profile: false, model: false, memory: false, env: false })
   }, [agent])
 
   const envKeys = useMemo(() => envKeysOf(types, draft.typeId), [types, draft.typeId])
@@ -364,35 +244,6 @@ export function useAgentDraft(
     },
     [draft.typeId, draft.options, patch],
   )
-
-  const syncMemoryFromAgent = useCallback(
-    (freshAgent: AgentProfile) => {
-      server.current = serverTruthOf(freshAgent)
-      const aligned = alignScope(draftRef.current, freshAgent, 'memory', envKeys)
-      draftRef.current = aligned
-      agentRef.current = freshAgent
-      setDraft(aligned)
-      setStale((current) =>
-        current.memory ? { ...current, memory: false } : current,
-      )
-      onSaved?.(freshAgent)
-    },
-    [envKeys, onSaved],
-  )
-
-  const reloadMemory = useCallback(async () => {
-    if (!agent) return
-    setBusy('memory')
-    setError(null)
-    try {
-      const freshAgent = await api.getAgent(agent.id)
-      syncMemoryFromAgent(freshAgent)
-    } catch (e) {
-      setError(e instanceof ApiError ? `${e.status} · ${e.message}` : String(e))
-    } finally {
-      setBusy(null)
-    }
-  }, [agent, syncMemoryFromAgent])
 
   const save = useCallback(
     async (scope: AgentDraftScope) => {
@@ -427,46 +278,8 @@ export function useAgentDraft(
             ...omit(draft.options, envKeys),
           }
         } else if (scope === 'memory') {
-          // 身份摘要可能对管理员隐藏（读模型不返回他人身份 id）：如果当前已启用
-          // Memora 且用户没有改绑定选择，允许不提交 memory_binding，由后端复用原绑定。
-          const reuseHiddenBinding =
-            !draft.memoryBinding &&
-            !memoryBindingFromAgent(agent) &&
-            draft.memoryProvider === 'memora' &&
-            draft.memoryEnabled &&
-            agent.memory_provider === 'memora' &&
-            Boolean(agent.memory_enabled)
-          if (
-            draft.memoryProvider === 'memora' &&
-            draft.memoryEnabled &&
-            !draft.memoryBinding?.identityId &&
-            !reuseHiddenBinding
-          ) {
-            setError('请先选择 Memora 身份，再启用知识库')
-            return false
-          }
           body.core_memory = draft.coreMemory
           body.user_preferences = draft.userPreferences
-          body.memory_enabled = draft.memoryEnabled
-          body.memory_provider = draft.memoryProvider
-          body.memory_mode = draft.memoryMode
-          body.expected_revision = draft.memoryRevision
-          if (
-            draft.memoryProvider === 'memora' &&
-            draft.memoryEnabled &&
-            draft.memoryBinding
-          ) {
-            body.memory_binding = {
-              mcp_server_id: draft.memoryBinding.mcpServerId,
-              identity_id: draft.memoryBinding.identityId,
-            }
-          }
-          if (memorySwitchNeedsConfirm(draft, agent)) {
-            const notice =
-              memorySwitchNotice(draft, agent) ?? '切换知识库会影响当前知识库。'
-            if (!window.confirm(`确认切换知识库？\n${notice}`)) return false
-            body.confirm_memory_switch = true
-          }
           keepRouting()
         } else {
           body.credentials = credentialPayload(draft.credentialDrafts)
@@ -483,35 +296,18 @@ export function useAgentDraft(
         draftRef.current = aligned
         agentRef.current = saved
         setDraft(aligned)
-        setStale((current) =>
-          current[scope] ? { ...current, [scope]: false } : current,
-        )
         setSavedScope(scope)
         window.setTimeout(() => setSavedScope((current) => (current === scope ? null : current)), 2000)
         onSaved?.(saved)
         return true
       } catch (e) {
-        if (e instanceof ApiError && e.status === 409 && scope === 'memory') {
-          try {
-            const freshAgent = await api.getAgent(agent.id)
-            syncMemoryFromAgent(freshAgent)
-            setError(`${e.status} · ${e.message} · 已加载最新配置，请重新核对后再保存`)
-          } catch (reloadError) {
-            const detail =
-              reloadError instanceof ApiError
-                ? reloadError.message
-                : String(reloadError)
-            setError(`${e.status} · ${e.message} · 刷新最新配置失败：${detail}`)
-          }
-          return false
-        }
         setError(e instanceof ApiError ? `${e.status} · ${e.message}` : String(e))
         return false
       } finally {
         setBusy(null)
       }
     },
-    [agent, draft, envKeys, onSaved, syncMemoryFromAgent],
+    [agent, draft, envKeys, onSaved],
   )
 
   const dirty = useMemo(
@@ -529,13 +325,11 @@ export function useAgentDraft(
     patch,
     changeType,
     save,
-    reloadMemory,
     busy,
     error,
     setError,
     savedScope,
     dirty,
-    stale,
   }
 }
 
@@ -571,14 +365,9 @@ function isModelDirty(
 
 function isMemoryDirty(draft: AgentDraft, agent: AgentProfile | null): boolean {
   if (!agent) return false
-  const savedBinding = memoryBindingKey(memoryBindingFromAgent(agent))
   return (
     draft.coreMemory !== (agent.core_memory ?? '') ||
-    draft.userPreferences !== (agent.user_preferences ?? '') ||
-    draft.memoryEnabled !== Boolean(agent.memory_enabled) ||
-    draft.memoryMode !== (agent.memory_mode ?? 'shared') ||
-    draft.memoryProvider !== (agent.memory_provider === 'memora' ? 'memora' : 'basic_memory') ||
-    memoryBindingKey(draft.memoryBinding) !== savedBinding
+    draft.userPreferences !== (agent.user_preferences ?? '')
   )
 }
 
@@ -628,11 +417,6 @@ function alignScope(
         ...prev,
         coreMemory: fresh.coreMemory,
         userPreferences: fresh.userPreferences,
-        memoryEnabled: fresh.memoryEnabled,
-        memoryMode: fresh.memoryMode,
-        memoryProvider: fresh.memoryProvider,
-        memoryBinding: fresh.memoryBinding,
-        memoryRevision: fresh.memoryRevision,
       }
     case 'env':
       return {

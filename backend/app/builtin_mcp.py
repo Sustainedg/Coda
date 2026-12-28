@@ -104,8 +104,10 @@ class BuiltinServer:
     endpoint_path: str = ""
     #: 主体核验方式的稳定标识；后端只认代码里写死的已知名字，不从数据库动态导入模块。
     verification_kind: str = ""
-    #: 这一项声明的知识库提供方（basic_memory / memora）；普通服务为空。
-    memory_provider: str | None = None
+    #: 这一项要求拼进 system prompt 的说明文案（内置项才有；普通服务为空）。
+    #: 运行层与上下文估算层只认「声明了 prompt_notice 的内置服务」：
+    #: 服务确实挂载进本轮才注入，绝不特判具体 builtin_key。
+    prompt_notice: str | None = None
 
     def __post_init__(self) -> None:
         if self.transport not in ("stdio", "http", "sse"):
@@ -304,7 +306,19 @@ MEMORA = BuiltinServer(
     ),
     endpoint_path="/mcp/agent",
     verification_kind="memora_projects",
-    memory_provider="memora",
+    prompt_notice=(
+        "【知识库】\n"
+        "你已启用平台知识库（Memora 外部知识库）。\n"
+        "- 只能通过已挂载的 Memora MCP 工具访问；不要用 Glob / ls / find 在本机文件系统里找笔记。\n"
+        "- 先调用 list_projects 获取当前身份可见的项目，再以返回的 project_id 调用 search_notes 检索、"
+        "read_note 读正文、create_note 写新笔记。\n"
+        "- 默认只在你的私有项目里读写；需要写入共享项目时，必须由用户明确指出目标项目，"
+        "且该项目授予 write 或 delete 权限。\n"
+        "- 更新笔记前先读取并保存它的 sha256，写入时使用 expected_sha256 做冲突校验；"
+        "发生冲突时重新读取最新内容后再决定，不要直接覆盖。\n"
+        "- 权限不足时如实报告，不要改走其他项目或其他途径；不要编造工具名或项目 ID，"
+        "以工具返回的实际结果为准。"
+    ),
 )
 
 

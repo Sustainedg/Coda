@@ -4,7 +4,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,16 +13,17 @@ import pytest
 import helpers
 import test_mcp_routing_special as special
 from app.agents import AgentContext, get_agent
-from app.agents.base import Capabilities, Runtime
-from app.agents.mcp import McpMount, McpServerSpec
+from app.agents.base import Capabilities
+from app.agents.mcp import McpMount
 from app.agents.skills import SkillMount, SkillSpec
 from app.collab import execution as collab_execution
 from app.collab.schemas import NodeSpec
 from app.db import SessionLocal
-from app.models import AgentProfile, Conversation, McpServer, Message
-from app.runtime import agent_memory
+from app import builtin_mcp
+from app.models import AgentMcpServer, AgentProfile, Conversation, McpServer, Message
 from app.runtime import mcp as mcp_service
-from app.runtime import mcp_execution, memory_settings, service as runtime_service, skills
+from app.runtime import service as runtime_service, skills
+from app.runtime.mcp_execution import McpScenario, build_scope
 from app.runtime.mcp_bridge_protocol import BridgeProtocolState
 
 
@@ -80,23 +80,73 @@ def _skill_spec(root: Path) -> SkillSpec:
     )
 
 
+DEMO_NOTICE = "【演示服务】\n请使用演示工具完成检索。"
+
+
+def _install_demo_builtin(monkeypatch: pytest.MonkeyPatch) -> str:
+    """虚构一个声明了 prompt_notice 的内置 MCP 服务（框架层零硬编码即可注入）。"""
+    preset = builtin_mcp.BuiltinServer(
+        key="demo-notice",
+        name="演示内置",
+        slug="demo-slug",
+        description="演示用途",
+        transport="http",
+        auth_mode="none",
+        prompt_notice=DEMO_NOTICE,
+    )
+    monkeypatch.setitem(builtin_mcp._BY_KEY, preset.key, preset)
+    return preset.key
+
+
+async def _bind_demo_server(
+    profile_id: str, owner_id: str | None, *, enabled: bool = True
+) -> None:
+    async with SessionLocal() as session:
+        session.add(
+            McpServer(
+                id="demo-notice-server",
+                name="演示内置",
+                slug="demo-slug",
+                source_kind="manual",
+                transport="http",
+                url="http://127.0.0.1:9/mcp",
+                builtin_key="demo-notice",
+                auth_mode="none",
+                binding_policy="reusable",
+                enabled=enabled,
+                available=enabled,
+                owner_id=owner_id,
+            )
+        )
+        await session.flush()
+        session.add(
+            AgentMcpServer(
+                agent_profile_id=profile_id,
+                mcp_server_id="demo-notice-server",
+                position=0,
+            )
+        )
+        await session.commit()
+
+
 async def _run_service_prepare(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     *,
-    memory_state: str,
+    notice_state: str,
 ):
-    """用真实 prepare_run 跑一轮，注入技能分配与知识库状态。"""
+    """用真实 prepare_run 跑一轮，注入技能分配与声明了 prompt_notice 的内置服务。"""
     agent = await helpers.make_agent(client, type_id="openai-harness", options={})
     async with SessionLocal() as session:
         profile = await session.get(AgentProfile, agent["id"])
         assert profile is not None
-        profile.memory_enabled = memory_state != "off"
-        profile.memory_provider = "basic_memory"
-        profile.memory_mode = "shared"
-        session.add(profile)
-        await session.commit()
+        owner_id = profile.owner_id
+    if notice_state != "off":
+        _install_demo_builtin(monkeypatch)
+        await _bind_demo_server(
+            agent["id"], owner_id, enabled=notice_state == "mounted"
+        )
     workspace = tmp_path / "ws"
     workspace.mkdir()
     conversation = await client.post(
@@ -116,33 +166,8 @@ async def _run_service_prepare(
         assert row is not None
         return row, None, definition
 
-    async def fake_memory_spec(_profile, **_kwargs):
-        if memory_state == "success":
-            return McpServerSpec(
-                name="记忆知识库",
-                slug="basic-memory",
-                transport="http",
-                url="http://127.0.0.1:9/mcp",
-            )
-        if memory_state == "fallback":
-            return McpServerSpec(
-                name="记忆知识库",
-                slug="basic-memory",
-                transport="stdio",
-                command="/fake/bm",
-                args=["mcp"],
-            )
-        if memory_state == "failure":
-            raise memory_settings.MemorySettingsError("模拟共享服务失败")
-        raise AssertionError(memory_state)
-
-    async def ensure_project(_profile):
-        return "agent-shared"
-
     monkeypatch.setattr(skills, "skills_for_agent", fake_skills)
     monkeypatch.setattr(runtime_service, "load_profile", fake_load)
-    monkeypatch.setattr(agent_memory, "ensure_project", ensure_project)
-    monkeypatch.setattr(agent_memory, "memory_spec", fake_memory_spec)
     payload = SimpleNamespace(
         content="你好", attachments=None, workspace_dir=None, reset_session=False
     )
@@ -152,27 +177,25 @@ async def _run_service_prepare(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("memory_state", ["off", "success", "fallback", "failure"])
-async def test_r4a_skill_index_survives_knowledge_notice_rebuild(
+@pytest.mark.parametrize("notice_state", ["off", "mounted", "disabled"])
+async def test_r4a_skill_index_survives_prompt_notice_rebuild(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    memory_state: str,
+    notice_state: str,
 ):
     prepared = await _run_service_prepare(
-        client, monkeypatch, tmp_path, memory_state=memory_state
+        client, monkeypatch, tmp_path, notice_state=notice_state
     )
     try:
         prompt = prepared.ctx.system_prompt or ""
         assert prompt.count("<available_skills>") == 1, prompt
         assert "audit-demo" in prompt
-        if memory_state in ("success", "fallback"):
-            assert "bm_search" in prompt
+        if notice_state == "mounted":
+            assert DEMO_NOTICE in prompt
         else:
-            assert "bm_search" not in prompt
+            assert DEMO_NOTICE not in prompt
     finally:
-        from app.runtime.manager import registry
-
         await runtime_service.abort_prepared(prepared)
 
 
@@ -201,41 +224,36 @@ async def test_r4a_auxiliary_run_has_no_skill_index(tmp_path: Path, monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("excluded", [False, True])
 async def test_r4a_collab_build_context_keeps_skill_index(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    excluded: bool,
 ):
     agent = await helpers.make_agent(client, type_id="openai-harness", options={})
     async with SessionLocal() as session:
         profile = await session.get(AgentProfile, agent["id"])
         assert profile is not None
-        profile.memory_enabled = True
-        profile.memory_provider = "basic_memory"
-        profile.memory_mode = "shared"
-        session.add(profile)
-        await session.commit()
+        owner_id = profile.owner_id
+    _install_demo_builtin(monkeypatch)
+    await _bind_demo_server(agent["id"], owner_id)
     skill = _skill_spec(tmp_path / "collab-skill")
 
     async def fake_skills(*_args, **_kwargs):
         return [skill]
 
-    async def fake_memory_spec(_profile, **_kwargs):
-        return McpServerSpec(
-            name="记忆知识库",
-            slug="basic-memory",
-            transport="http",
-            url="http://127.0.0.1:9/mcp",
-        )
-
-    async def ensure_project(_profile):
-        return "agent-shared"
-
     monkeypatch.setattr(skills, "skills_for_agent", fake_skills)
-    monkeypatch.setattr(agent_memory, "ensure_project", ensure_project)
-    monkeypatch.setattr(agent_memory, "memory_spec", fake_memory_spec)
     definition = _SkillDefinition({"http", "stdio"})
     async with SessionLocal() as session:
         profile = await session.get(AgentProfile, agent["id"])
         assert profile is not None
+        scope = build_scope(
+            owner_id=profile.owner_id,
+            profile_id=profile.id,
+            scenario=McpScenario.COLLAB_STEP,
+            collab_run_id="run-1",
+        )
         ctx, _warnings = await collab_execution._build_context(
             session,
             resolved=collab_execution.ResolvedProfile(
@@ -250,15 +268,23 @@ async def test_r4a_collab_build_context_keeps_skill_index(
                 credentials={},
                 cwd=str(tmp_path / "cwd"),
                 scope=collab_execution.WorkspaceScope.WRITE,
+                mcp_scope=scope,
             ),
             home_scope=str(tmp_path / "collab-home"),
             prompt="干活",
-            node=NodeSpec(key="worker", agent_profile_id=profile.id, mcp_ids=[]),
+            node=NodeSpec(
+                key="worker",
+                agent_profile_id=profile.id,
+                mcp_ids=[] if excluded else None,
+            ),
         )
     prompt = ctx.system_prompt or ""
     assert prompt.count("<available_skills>") == 1, prompt
     assert "audit-demo" in prompt
-    assert "bm_search" in prompt
+    if excluded:
+        assert DEMO_NOTICE not in prompt
+    else:
+        assert DEMO_NOTICE in prompt
 
 
 # ---------------------------------------------------------------------------

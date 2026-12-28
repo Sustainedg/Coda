@@ -34,7 +34,7 @@
 | [`collab-mechanism.md`](功能文档/collab-mechanism.md) | 多智能体协作：概念、工单协议、运行生命周期、API 与前端 |
 | [`collab-parallel.md`](功能文档/collab-parallel.md) | 协作波次并行：调度规则、并发安全、失败恢复 |
 | [`collab-guide.html`](功能文档/collab-guide.html) | 协作机制图文版（浏览器直接打开） |
-| [`记忆系统.md`](功能文档/记忆系统.md) | Basic Memory 的设置面板、配置项、安装引导与分层边界 |
+| [`记忆系统.md`](功能文档/记忆系统.md) | 核心记忆 / 用户偏好、内置 Memora MCP 与声明式 `prompt_notice`、旧数据兼容 |
 | [`device-entry.md`](功能文档/device-entry.md) | 设备入口（执行端）：新建对话先选设备、绑定与转移、配对、远程执行与审计 |
 | [`external-mcp-server.md`](功能文档/external-mcp-server.md) | 对外 MCP Server：Streamable HTTP `/api/mcp`、独立 `cmcp_` 令牌、五视图可观测排障、只读 Resources、协作编排与前端令牌管理 |
 
@@ -88,8 +88,8 @@
 | [`cli-mcp-identity-plan.md`](计划任务/cli-mcp-identity-plan.md) | Claude Code / Codex / DeepSeek Harness / CodeBuddy 四个 CLI 内核补齐 MCP 独立身份（全平台环境变量零落盘方案），已实施：单测通过（`tests/test_mcp_cli_identity.py`），真机端到端冒烟待逐内核实测 |
 | [`agent-centric-memory-plan.md`](计划任务/agent-centric-memory-plan.md) | 智能体为核心的记忆方案（记忆目录按智能体切 + 跨内核），待决策 / 实施 |
 | [`claude-native-memory-plan.md`](计划任务/claude-native-memory-plan.md) | Claude Code 原生记忆跨会话共享方案，待实施 |
-| [`basic-memory-embedding-plan.md`](计划任务/basic-memory-embedding-plan.md) | Basic Memory 中文语义检索失效，切换多语言 / API embedding，待选服务商 |
-| [`basic-memory-layering-plan.md`](计划任务/basic-memory-layering-plan.md) | Basic Memory 用户 / 智能体 / 项目三层隔离：P0–P3 已落地，剩余收尾项见文内 |
+| [`basic-memory-embedding-plan.md`](计划任务/basic-memory-embedding-plan.md) | 历史方案（Basic Memory 捆绑功能已移除，仅作记录）：中文语义检索失效与切换 embedding |
+| [`basic-memory-layering-plan.md`](计划任务/basic-memory-layering-plan.md) | 历史方案（Basic Memory 捆绑功能已移除，仅作记录）：用户 / 智能体 / 项目三层隔离 |
 | [`collaboration-design.md`](计划任务/collaboration-design.md) | 协作域设计基线；主体已实现，仍有少量打磨项 |
 | [`conversation-members.md`](计划任务/conversation-members.md) | 对话成员（多用户共聊 + 成员智能体）方案，待开工 |
 | [`desktop-remote-device.md`](计划任务/desktop-remote-device.md) | 桌面端免登录 + 连接远程设备方案：M1（本机免登录、数据目录可迁移）已实现，远程设备待开工 |

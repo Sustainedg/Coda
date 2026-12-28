@@ -41,7 +41,7 @@ async def _make_agent(owner_id: str | None, name: str = "绑定智能体") -> st
     """
     async with SessionLocal() as session:
         profile = AgentProfile(
-            name=name, type_id="openai-harness", owner_id=owner_id, memory_provider="basic_memory"
+            name=name, type_id="openai-harness", owner_id=owner_id
         )
         session.add(profile)
         await session.commit()

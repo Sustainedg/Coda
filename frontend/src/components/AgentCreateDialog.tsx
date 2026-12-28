@@ -122,10 +122,6 @@ export function AgentCreateDialog({
         system_prompt: systemPrompt,
         user_preferences: '',
         core_memory: '',
-        memory_enabled: false,
-        memory_mode: 'shared',
-        // 新建时只保留 Basic Memory 默认值；Memora 需要在创建后到「记忆」页选择身份。
-        memory_provider: 'basic_memory',
         // 空串 = 官方默认（平台不接管路由）；自建内核自带网关时默认选上它。
         gateway_id: gatewayId || null,
         // 账号槽位只属于官方链路；选了自建网关就不再带。

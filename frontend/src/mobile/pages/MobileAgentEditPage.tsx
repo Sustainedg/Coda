@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { CredentialEditor } from '../../components/CredentialEditor'
 import { DynamicForm } from '../../components/DynamicForm'
-import { KnowledgeBaseFields, MemoryField } from '../../components/MemoryFields'
+import { MemoryField } from '../../components/MemoryFields'
 import { ModelPicker } from '../../components/ModelPicker'
 import { AgentAccountField } from '../../components/AgentAccountField'
 import { AgentAvatar } from '../../components/AgentAvatar'
@@ -27,8 +27,6 @@ import {
 import { api } from '../../lib/api'
 import { gatewaysFor } from '../../lib/agentGateways'
 import {
-  memoryBindingFromAgent,
-  memorySwitchNotice,
   useAgentDraft,
   validateCredentialDrafts,
   type AgentDraftApi,
@@ -48,8 +46,8 @@ import { describeError } from '../util'
 /**
  * 页内标签：**一块信息一个标签**（与桌面端 `pages/AgentEditPage` 同一组）。
  *
- * 基础信息（身份 / 人格）· 模型与网关（内核 / 路由 / 适配器选项）· 记忆（长期记忆 /
- * 偏好 / 知识库）· 环境变量（凭据 + 内核附加变量）· 技能 · MCP · IM · 统计。
+ * 基础信息（身份 / 人格）· 模型与网关（内核 / 路由 / 适配器选项）· 记忆（核心记忆 /
+ * 用户偏好）· 环境变量（凭据 + 内核附加变量）· 技能 · MCP · IM · 统计。
  */
 const EDIT_TABS = [
   { id: 'basic', label: '基础信息', icon: ProfileIcon },
@@ -192,7 +190,7 @@ export function MobileAgentEditPage() {
         {tab === 'basic' && <AgentProfilePanel agent={agent} draft={draftApi} />}
         {tab === 'model' && <AgentModelPanel agent={agent} types={types} draft={draftApi} />}
         {tab === 'memory' && (
-          <AgentMemoryPanel agent={agent} types={types} draft={draftApi} />
+          <AgentMemoryPanel draft={draftApi} />
         )}
         {tab === 'env' && <AgentEnvPanel types={types} draft={draftApi} />}
         {tab === 'skills' && <AgentSkillsPanel agent={agent} onSaved={load} />}
@@ -533,41 +531,18 @@ function AgentModelPanel({
   )
 }
 
-/* ---------- 记忆（长期记忆 / 偏好 / 知识库） ---------- */
+/* ---------- 记忆（核心记忆 + 用户偏好） ---------- */
 
 function AgentMemoryPanel({
-  agent,
-  types,
   draft: draftApi,
 }: {
-  agent: AgentProfile
-  types: AgentType[]
   draft: AgentDraftApi
 }) {
-  const { draft, patch, save, reloadMemory, busy, error, savedScope, dirty, stale } =
-    draftApi
-
-  const selected = types.find((type) => type.id === draft.typeId) ?? null
-  const mcpSupported = selected?.capabilities.mcp ?? false
-  const savedBinding = memoryBindingFromAgent(agent)
-  const switchNotice = memorySwitchNotice(draft, agent)
+  const { draft, patch, save, busy, error, savedScope, dirty } = draftApi
 
   return (
     <div className="stack">
       {error && <div className="banner err">{error}</div>}
-      {stale.memory && (
-        <div className="banner warn">
-          知识库配置已在别处更新（版本已过期），当前草稿已保留；保存会被拒绝并要求刷新，请先核对后再操作。
-          <button
-            type="button"
-            className="btn sm"
-            disabled={busy === 'memory'}
-            onClick={() => void reloadMemory()}
-          >
-            加载最新配置
-          </button>
-        </div>
-      )}
 
       <AgentSettingsSection
         title="长期记忆"
@@ -588,31 +563,6 @@ function AgentMemoryPanel({
           placeholder="跨对话记住的用户习惯与喜好：比如称呼、语言偏好、输出风格…"
           onChange={(value) => patch({ userPreferences: value })}
           hint={null}
-          flat
-        />
-      </AgentSettingsSection>
-
-      <AgentSettingsSection
-        title="知识库"
-        hint="平台知识库：可选 Basic Memory 或 Memora；开启后平台自动把对应 MCP 工具挂到这个智能体。"
-        icon={<MemoryIcon size={15} />}
-      >
-        <KnowledgeBaseFields
-          enabled={draft.memoryEnabled}
-          mode={draft.memoryMode}
-          provider={draft.memoryProvider}
-          onProviderChange={(value) => patch({ memoryProvider: value })}
-          onEnabledChange={(value) => patch({ memoryEnabled: value })}
-          onModeChange={(value) => patch({ memoryMode: value })}
-          memoryBinding={draft.memoryBinding}
-          onMemoryBindingChange={(value) => patch({ memoryBinding: value })}
-          mcpSupported={mcpSupported}
-          agentId={agent.id}
-          agentIdentitySupport={agent.mcp_identity_support}
-          agentIdentityReason={agent.mcp_identity_reason}
-          savedIdentityId={savedBinding?.identityId ?? null}
-          switchNotice={switchNotice}
-          label={null}
           flat
         />
       </AgentSettingsSection>

@@ -21,12 +21,6 @@ export interface ConfigField {
   entryPlaceholders?: Record<string, string | null> | null
 }
 
-/** 平台知识库（Basic Memory）的两种归属方式。 */
-export type KnowledgeBaseMode = 'shared' | 'private'
-
-/** 知识库提供方：Basic Memory（旧库）或 Memora（外部知识库）。 */
-export type KnowledgeBaseProvider = 'basic_memory' | 'memora'
-
 /**
  * 凭据编辑器里的一行草稿。
  *
@@ -324,8 +318,6 @@ export interface AgentMcpBrief {
   identity_name?: string | null
   /** 身份状态：endpoint_changed / disabled / needs_key / unverified / ready */
   identity_state?: string | null
-  /** 这个服务声明的知识库提供方（Memora 为 memora；普通服务为空） */
-  memory_provider?: string | null
   /** 按该智能体当前内核计算的静态路由预览（只读、无密；旧后端可能没有该字段） */
   route_preview?: McpRoutePreviewItem | null
 }
@@ -340,7 +332,6 @@ export interface AgentMcpBinding {
 export interface AgentMcpBindingsPut {
   expected_revision: number
   bindings: AgentMcpBinding[]
-  confirm_memory_switch: boolean
   /** 当前已保存的内核标识：后端事务中核对，防止另一页面换核后仍按旧内核落库（旧客户端可省略） */
   expected_type_id?: string
 }
@@ -447,12 +438,6 @@ export interface AgentProfile {
   user_preferences: string
   /** 核心记忆：跨对话记住的重要事实（空串 = 没有；注入见后端 app.persona） */
   core_memory: string
-  /** 是否启用平台知识库（Basic Memory MCP）：关闭 = 不挂载 */
-  memory_enabled: boolean
-  /** 知识库模式：shared = 共享项目；private = 本智能体独立项目 */
-  memory_mode: 'shared' | 'private'
-  /** 知识库提供方：默认 basic_memory；切到 memora 才使用外部知识库 */
-  memory_provider?: KnowledgeBaseProvider
   type_id: string
   gateway_id?: string | null
   /** 指定的内核账号槽位（多账号内核、官方链路）；空 = 跟随内核当前登录的账号 */
@@ -651,8 +636,6 @@ export interface McpServer {
   endpoint_hint?: string
   /** 这个服务能不能核验外部主体（普通手建服务为 false） */
   supports_verification: boolean
-  /** 这一项声明的知识库提供方；普通服务为空 */
-  memory_provider?: string | null
 }
 
 export interface McpServerDetail extends McpServer {
@@ -754,115 +737,6 @@ export interface McpIdentityProject {
 export interface McpIdentityVerifyResult {
   identity: McpIdentity
   projects: McpIdentityProject[]
-}
-
-/** 记忆系统（Basic Memory）的一条配置（`bm config list` 的外壳视图）。 */
-export interface MemoryConfigItem {
-  key: string
-  /** 敏感键只回掩码；null＝未设置 */
-  value: string | null
-  /** file＝可编辑；env＝由环境变量控制（只读）；default＝未设置 */
-  source: string
-}
-
-/** 记忆系统健康检查 + 存储概览。bm 未安装时只回 installed/message/install_command。 */
-export interface MemoryHealth {
-  installed: boolean
-  /** 本次是否跑了完整的 bm doctor（false = 轻量检查，doctor 字段为空） */
-  deep?: boolean
-  doctor?: string
-  database_path?: string | null
-  database_size?: number
-  project_count?: number | null
-  /** 未安装时的说明与安装命令 */
-  message?: string
-  install_command?: string
-}
-
-/** 知识库笔记存储位置：当前根目录 + 已有项目实际路径。 */
-export interface MemoryStorageInfo {
-  /** 当前生效的根目录（设置值或默认值） */
-  notes_root: string
-  /** 默认根目录（点「恢复默认」会回到这里） */
-  default_notes_root: string
-  /** 是否设置过自定义根目录 */
-  customized: boolean
-  /** 本体目录（config.json / memory.db / 模型缓存）当前生效位置 */
-  state_root: string
-  /** 默认本体目录（bm HOME 下的 .basic-memory） */
-  default_state_root: string
-  /** 是否设置过自定义本体目录 */
-  state_customized: boolean
-  /** 全部项目（保存笔记根目录时会整体迁移进布局内） */
-  projects: { name: string; path: string; inside_root: boolean }[]
-  /** 游离在根目录外的项目数（>0 时前端兜底展示） */
-  outside_root_count: number
-}
-
-/** 向量模型当前配置（密钥只给掩码预览）。 */
-export interface MemoryEmbeddingConfig {
-  provider?: string | null
-  model?: string | null
-  /** 提供商不是 fastembed/openai/litellm 时的可读错误 */
-  error?: string | null
-  api_base?: string | null
-  api_key_preview?: string | null
-  api_key_set: boolean
-  dimensions?: number | null
-  document_prefix_set?: boolean
-  query_prefix_set?: boolean
-  batch_size?: number | null
-  request_concurrency?: number | null
-}
-
-/** 某个项目当前的向量索引状态。 */
-export interface MemoryEmbeddingProject {
-  name: string
-  provider?: string | null
-  model?: string | null
-  dimensions?: number | null
-  total_embeddings?: number | null
-  total_chunks?: number | null
-  /** true = 当前配置与已存向量不一致，需要重建索引 */
-  reindex_recommended?: boolean
-  reindex_reason?: string | null
-  semantic_search_enabled?: boolean
-  vector_runtime_available?: boolean
-  error?: string
-}
-
-export interface MemoryEmbeddingStatus {
-  config: MemoryEmbeddingConfig
-  projects: MemoryEmbeddingProject[]
-}
-
-/** 真实向量化探测结果。 */
-export interface MemoryEmbeddingTest {
-  ok: boolean
-  provider?: string
-  model?: string
-  dimensions?: number
-  identity?: string
-  api_base?: string | null
-  /** 实际请求的 embeddings 地址（已去掉 query / 凭据信息） */
-  endpoint?: string | null
-  elapsed_ms?: number
-  error?: string
-  /** 针对常见错误（如 404）给出的排查提示 */
-  hint?: string
-}
-
-/** 一键安装 Basic Memory 的流式事件（output=安装输出一行，finished=收尾成败）。 */
-export interface MemoryInstallEvent {
-  type: 'output' | 'finished'
-  /** output 事件的输出行 */
-  text?: string
-  /** 输出行的级别：error 时界面标红 */
-  level?: string
-  /** finished 事件：是否成功 */
-  ok?: boolean
-  /** finished 事件的失败原因 */
-  error?: string
 }
 
 /** MCP 服务器的「新建 / 编辑」载荷（与后端 McpServerCreate/Update 字段一致）。 */

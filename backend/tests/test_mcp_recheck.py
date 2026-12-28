@@ -4,7 +4,6 @@
 Node 正式测试与 review.cjs 中。本文件覆盖：
 * R2 服务端：期望内核标识核对与旧 PUT 兼容；
 * R3：可选项剔除后的重渲染失败/空配置/正常路径；
-* R4：Basic Memory 最终挂载决定提示与压缩估算；
 * R6–R9 的桥接/生命周期/执行端事实用例（见各小节）。
 """
 from __future__ import annotations
@@ -22,7 +21,6 @@ from app.agents.base import Capabilities
 from app.agents.mcp import McpMount, McpServerSpec
 from app.db import SessionLocal
 from app.models import AgentProfile, Gateway
-from app.runtime import agent_memory
 from app.runtime import mcp as mcp_service
 from app.runtime import mcp_execution
 from app.runtime import service as runtime_service
@@ -63,7 +61,7 @@ async def test_r3_rerender_none_with_existing_files_blocks_startup(
     monkeypatch.setattr(mcp_service, "mcp_servers_for_agent", get)
     with pytest.raises(McpError):
         await mcp_service.prepare_mcp_home(
-            None, Def({"stdio"}), None, None, ctx, include_memory=False
+            None, Def({"stdio"}), None, None, ctx,
         )
     assert [spec.slug for spec in ctx.mcp_servers] != ["keep"]
     assert (home / "mcp.json").read_text(encoding="utf-8") == "old"
@@ -94,7 +92,7 @@ async def test_r3_normal_rerender_prunes_and_writes_consistent_files(
     monkeypatch.setattr(mcp_service, "mcp_servers_for_agent", get)
     ctx = AgentContext("a", "n", home_dir=str(tmp_path / "home"))
     await mcp_service.prepare_mcp_home(
-        None, Def({"stdio"}), None, None, ctx, include_memory=False
+        None, Def({"stdio"}), None, None, ctx,
     )
     assert inputs == [["keep", "omit"], ["keep"]]
     assert [spec.slug for spec in ctx.mcp_servers] == ["keep"]
@@ -124,7 +122,7 @@ async def test_r3_all_optional_pruned_writes_empty_config(
     ctx = AgentContext("a", "n", home_dir=str(home))
     monkeypatch.setattr(mcp_service, "mcp_servers_for_agent", get)
     await mcp_service.prepare_mcp_home(
-        None, Def({"stdio"}), None, None, ctx, include_memory=False
+        None, Def({"stdio"}), None, None, ctx,
     )
     assert ctx.mcp_servers == []
     assert (home / "mcp.json").read_text(encoding="utf-8") == "{}"
@@ -191,151 +189,6 @@ async def test_r2_expected_type_id_checked_and_legacy_put_still_works(
         },
     )
     assert legacy.status_code == 200, legacy.text
-
-
-# ---------------------------------------------------------------------------
-# R4：Basic Memory 最终挂载决定提示与压缩估算
-# ---------------------------------------------------------------------------
-
-
-class _SessionTransportDefinition(special._TransportDefinition):
-    """带会话能力的测试替身，避免 service 在收尾清掉 system_prompt。"""
-
-    capabilities = Capabilities(mcp=True, sessions=True, native_system_prompt=True)
-
-
-def _patch_memory(monkeypatch: pytest.MonkeyPatch) -> None:
-    special._patch_memory_settings(monkeypatch)
-
-    async def ensure(_profile):
-        return "agent-shared"
-
-    monkeypatch.setattr(agent_memory, "ensure_project", ensure)
-
-
-async def _run_with_fake_definition(
-    client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    definition,
-):
-    """用真实 prepare_run 路径跑一轮，返回 (prepared, captured_system_prompt)。"""
-    agent = await helpers.make_agent(client, type_id="openai-harness", options={})
-    async with SessionLocal() as session:
-        profile = await session.get(AgentProfile, agent["id"])
-        assert profile is not None
-        profile.memory_enabled = True
-        profile.memory_provider = "basic_memory"
-        profile.memory_mode = "shared"
-        session.add(profile)
-        await session.commit()
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
-    conversation = await client.post(
-        "/api/conversations",
-        json={"agent_profile_id": agent["id"], "workspace_dir": str(workspace)},
-    )
-    assert conversation.status_code == 201, conversation.text
-    conversation_id = conversation.json()["id"]
-
-    async def fake_load(session, profile_id, *, conversation=None):
-        row = await session.get(AgentProfile, profile_id)
-        assert row is not None
-        gateway = await session.get(Gateway, row.gateway_id) if row.gateway_id else None
-        return row, gateway, definition
-
-    async def fake_skill(session, definition, profile, conversation, ctx, **_kwargs):
-        ctx.home_dir = str(tmp_path / "home")
-        return []
-
-    async def shared_url():
-        return None
-
-    monkeypatch.setattr(runtime_service, "load_profile", fake_load)
-    monkeypatch.setattr(runtime_service, "prepare_skill_home", fake_skill)
-    monkeypatch.setattr(agent_memory.memory_http, "shared_url", shared_url)
-    captured: dict[str, str | None] = {}
-
-    async def spy_compact(conversation_row, rows, *, system_prompt, prompt, settings):
-        captured["system_prompt"] = system_prompt
-        return []
-
-    monkeypatch.setattr(runtime_service, "_auto_compact_context", spy_compact)
-    payload = SimpleNamespace(
-        content="你好", attachments=None, workspace_dir=None, reset_session=False
-    )
-    async with SessionLocal() as session:
-        prepared = await runtime_service.prepare_run(session, conversation_id, payload)
-    return prepared, captured
-
-
-@pytest.mark.asyncio
-async def test_r4_http_only_shared_memory_down_no_notice_and_estimation_matches(
-    client: httpx.AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    _patch_memory(monkeypatch)
-    definition = _SessionTransportDefinition({"http"})
-    prepared, captured = await _run_with_fake_definition(
-        client, monkeypatch, tmp_path, definition
-    )
-    try:
-        prompt = prepared.ctx.system_prompt or ""
-        assert "basic-memory" not in [s.slug for s in prepared.ctx.mcp_servers]
-        assert "bm_search" not in prompt
-        assert captured["system_prompt"] == prepared.ctx.system_prompt
-        assert any("知识库" in w and "未挂载" in w for w in prepared.mcp_warnings)
-    finally:
-        from app.runtime.manager import registry
-
-        registry.finish(prepared.run)
-
-
-@pytest.mark.asyncio
-async def test_r4_shared_http_down_falls_back_to_stdio_and_notice_matches(
-    client: httpx.AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    _patch_memory(monkeypatch)
-    definition = _SessionTransportDefinition({"http", "stdio"})
-    prepared, captured = await _run_with_fake_definition(
-        client, monkeypatch, tmp_path, definition
-    )
-    try:
-        prompt = prepared.ctx.system_prompt or ""
-        assert [s.slug for s in prepared.ctx.mcp_servers] == ["basic-memory"]
-        assert "bm_search" in prompt
-        assert captured["system_prompt"] == prepared.ctx.system_prompt
-    finally:
-        from app.runtime.manager import registry
-
-        registry.finish(prepared.run)
-
-
-@pytest.mark.asyncio
-async def test_r4_mount_audit_drop_removes_memory_notice(
-    client: httpx.AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """挂载审计剔除 Basic Memory 后，提示与估算也不能再声称它有工具。"""
-    _patch_memory(monkeypatch)
-    definition = _SessionTransportDefinition({"http", "stdio"})
-    monkeypatch.setattr(
-        definition,
-        "mcp_mount",
-        lambda ctx: McpMount(
-            home_name="fake-home", files={"mcp.json": "{}"}, mounted_names={}
-        ),
-    )
-    prepared, captured = await _run_with_fake_definition(
-        client, monkeypatch, tmp_path, definition
-    )
-    try:
-        prompt = prepared.ctx.system_prompt or ""
-        assert prepared.ctx.mcp_servers == []
-        assert "bm_search" not in prompt
-        assert captured["system_prompt"] == prepared.ctx.system_prompt
-    finally:
-        from app.runtime.manager import registry
-
-        registry.finish(prepared.run)
 
 
 # ---------------------------------------------------------------------------
@@ -507,7 +360,7 @@ def test_r9_bridge_failure_reason_never_echoes_raw_exception(
     spec = McpServerSpec(
         name="搜索", slug="search", transport="sse", url="https://up.test/sse"
     )
-    selection = special.mcp_execution.McpSelection(
+    selection = mcp_execution.McpSelection(
         scope=scope,
         service_id="svc-1",
         slug="search",
@@ -665,7 +518,7 @@ async def test_r9_optional_bridge_only_still_requires_managed_location(
     ctx = AgentContext("a", "n", home_dir=str(tmp_path / "home"))
     with pytest.raises(McpError):
         await mcp_service.prepare_mcp_home(
-            None, CliDef({"http"}), None, None, ctx, include_memory=False
+            None, CliDef({"http"}), None, None, ctx,
         )
 
     class SafeCliDef(CliDef):
@@ -679,7 +532,7 @@ async def test_r9_optional_bridge_only_still_requires_managed_location(
 
     ctx2 = AgentContext("a", "n", home_dir=str(tmp_path / "home2"))
     warnings = await mcp_service.prepare_mcp_home(
-        None, SafeCliDef({"http"}), None, None, ctx2, include_memory=False
+        None, SafeCliDef({"http"}), None, None, ctx2,
     )
     assert not any("受管配置" in w for w in warnings)
     assert (tmp_path / "home2" / "mcp.json").exists()

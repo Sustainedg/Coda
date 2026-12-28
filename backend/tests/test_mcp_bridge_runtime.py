@@ -183,7 +183,6 @@ async def _make_world(
             type_id="bridge-fake",
             owner_id=None,
             mcp_revision=0,
-            memory_provider="basic_memory",
         )
         server = McpServer(
             id=service_id,
@@ -746,7 +745,6 @@ async def test_same_round_identity_two_bridges_and_plain_service_order_swapped(
                     type_id="bridge-fake",
                     owner_id=None,
                     mcp_revision=0,
-                    memory_provider="basic_memory",
                 )
             )
             session.add_all(

@@ -70,7 +70,6 @@ async def _identity_service_and_binding(
         name="安全智能体",
         type_id="openai-harness",
         owner_id=owner_id,
-        memory_provider="basic_memory",
     )
     async with SessionLocal() as session:
         session.add(profile)
@@ -209,7 +208,6 @@ async def test_legacy_path_still_allows_shared_scanned_items(
         name="扫描项智能体",
         type_id="codex",
         owner_id=owner_id,
-        memory_provider="basic_memory",
     )
     async with SessionLocal() as session:
         session.add(profile)
@@ -337,7 +335,6 @@ async def test_assignment_refuses_an_incompatible_kernel(auth_client: httpx.Asyn
         name="豆包智能体",
         type_id="doubao-cli",  # capabilities.mcp = False
         owner_id=owner_id,
-        memory_provider="basic_memory",
     )
     async with SessionLocal() as session:
         session.add(profile)
@@ -604,7 +601,6 @@ async def test_internal_task_card_cannot_shadow_a_required_item(
         name="同名智能体",
         type_id="openai-harness",
         owner_id=owner_id,
-        memory_provider="basic_memory",
     )
     async with SessionLocal() as session:
         session.add(profile)
@@ -681,10 +677,10 @@ async def test_real_selection_preserves_shared_rules(client, case, tmp_path):
     assert [s.url for s in ctx.mcp_servers] == ([] if case == "other-manual" else [server.url])
 
 
-@pytest.mark.parametrize("slug", ["basic-memory", "Basic-Memory-Shared", mcp_service.INTERNAL_TASK_CARD_SLUG])
+@pytest.mark.parametrize("slug", [mcp_service.INTERNAL_TASK_CARD_SLUG])
 async def test_reserved_slug_rejected_before_reading_secrets(slug, monkeypatch):
     """必需连接与内置服务冲突，在取密或启动旧库前阻止。"""
-    profile = AgentProfile(id="p", name="测试", type_id="openai-harness", memory_enabled=True)
+    profile = AgentProfile(id="p", name="测试", type_id="openai-harness")
     scope = mcp_execution.build_scope(
         owner_id=None, profile_id=profile.id, scenario=mcp_execution.McpScenario.CHAT,
     )
@@ -697,7 +693,6 @@ async def test_reserved_slug_rejected_before_reading_secrets(slug, monkeypatch):
         pytest.fail("内置标识冲突必须在取密前被拒绝")
 
     monkeypatch.setattr(mcp_service, "_selection_reader", forbidden)
-    monkeypatch.setattr(mcp_service.agent_memory, "ensure_project", forbidden)
     with pytest.raises(McpError) as exc:
         await mcp_service.prepare_mcp_home(
             None, _StubDefinition(McpMount(home_name="test")), profile, None,

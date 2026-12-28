@@ -16,7 +16,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlmodel import select
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__, collab
@@ -24,10 +23,8 @@ from . import backup as backup_service
 from .agents import all_agents
 from .im import im_manager
 from .api import api_router
-from .models import AgentProfile
 from .bootstrap import (
     active_admin,
-    backfill_agent_memory,
     backfill_ownership,
     ensure_default_agent,
     ensure_desktop_owner,
@@ -40,11 +37,9 @@ from . import model_catalog
 from .db import SessionLocal, init_db
 from .devices import service as device_service
 from .lan_guard import LanGuardMiddleware
-from .runtime import agent_memory
 from .runtime import availability as availability_service
 from .runtime import custom_kernels
 from .runtime import mcp as mcp_service
-from .runtime import memory_settings
 from .runtime import skills as skill_service
 from .settings import get_settings
 from .transport.gzip import SSEExemptGZipMiddleware
@@ -214,26 +209,9 @@ async def lifespan(app: FastAPI):
         if admin is not None:
             await backfill_ownership(session, admin)
         mark("backfill_ownership")
-        # 老部署把「知识库」藏在手工 MCP 分配里：升级后迁到智能体字段，只跑一次。
-        await backfill_agent_memory(session)
-        mark("backfill_agent_memory")
         # 本机设备（执行端）：对话默认绑在它上面，界面上「本机」那一行永远在。
         await ensure_local_device(session, [definition.id for definition in all_agents()])
         mark("ensure_local_device")
-        # 共享知识库用常驻 HTTP MCP：有智能体启用就先在后台预热，第一轮也不用等冷启动。
-        shared_memory_enabled = (
-            await session.execute(
-                select(AgentProfile.id)
-                .where(
-                    AgentProfile.memory_enabled == True,  # noqa: E712
-                    AgentProfile.memory_mode == "shared",
-                    AgentProfile.memory_provider == "basic_memory",
-                    AgentProfile.deleted_at.is_(None),
-                )
-                .limit(1)
-            )
-        ).first() is not None
-        mark("shared_memory_probe")
     logger.info(
         "%s %s 已就绪 — 数据目录 %s（yield 前初始化合计 %.2fs）",
         settings.app_name, __version__, settings.data_dir, time.monotonic() - step_anchor,
@@ -247,19 +225,10 @@ async def lifespan(app: FastAPI):
     detector = asyncio.create_task(availability_service.scheduler())
     # 模型目录（参考价）：后台拉一次；失败保留磁盘快照，不影响任何请求。
     catalog_task = asyncio.create_task(model_catalog.refresh_from_network())
-    # 记忆系统配置缓存预热：`bm config list` 要起一次 Python 解释器（~1.5s），
-    # 启动时先跑一遍，第一次打开设置面板也能秒开。
-    memory_config_task = asyncio.create_task(memory_settings.warm_config_cache())
     # IM 连接：只连「启用了、凭据齐全」的那些；连不上不影响服务启动（状态显示在设置页）。
     im_task = asyncio.create_task(_start_im())
     # WebDAV 定时备份：每分钟醒一次查到期，到点在后台执行；没配置时只是空转检查。
     backup_task = asyncio.create_task(backup_service.scheduler())
-    # 共享知识库 HTTP MCP 预热：不阻塞启动，失败静默（用到时会重试 / 回落 stdio）。
-    memory_task = (
-        asyncio.create_task(agent_memory.warm_shared()) if shared_memory_enabled else None
-    )
-    # 启用知识库的智能体项目补登记：修早期漏登记 / config 有但索引层没有的项目。
-    memory_projects_task = asyncio.create_task(agent_memory.ensure_enabled_projects())
     # 设备探活：定期探远程设备（在线 / 离线是探出来的），并刷新本机能力清单。
     device_task = asyncio.create_task(
         device_service.scheduler(lambda: sorted(definition.id for definition in all_agents()))
@@ -278,20 +247,6 @@ async def lifespan(app: FastAPI):
             catalog_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await catalog_task
-        if memory_config_task is not None and not memory_config_task.done():
-            memory_config_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await memory_config_task
-        if memory_projects_task is not None and not memory_projects_task.done():
-            memory_projects_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await memory_projects_task
-        if memory_task is not None and not memory_task.done():
-            memory_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await memory_task
-        with contextlib.suppress(Exception):
-            await agent_memory.shutdown()
         with contextlib.suppress(Exception):
             from .runtime import mcp_bridge
 

@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { CredentialEditor } from '../components/CredentialEditor'
 import { DynamicForm } from '../components/DynamicForm'
-import { KnowledgeBaseFields, MemoryField } from '../components/MemoryFields'
+import { MemoryField } from '../components/MemoryFields'
 import { ModelPicker } from '../components/ModelPicker'
 import { AgentAccountField } from '../components/AgentAccountField'
 import { AgentAvatar } from '../components/AgentAvatar'
@@ -27,8 +27,6 @@ import {
 import { api, ApiError } from '../lib/api'
 import { gatewaysFor } from '../lib/agentGateways'
 import {
-  memoryBindingFromAgent,
-  memorySwitchNotice,
   useAgentDraft,
   validateCredentialDrafts,
   type AgentDraftApi,
@@ -47,8 +45,8 @@ import type {
 /**
  * 页内标签：**一块信息一个标签**，各标签自己保存自己的那部分设定。
  *
- * 基础信息（身份与提示词）· 模型与网关（内核 / 路由 / 适配器选项）· 记忆（长期记忆 /
- * 偏好 / 知识库）· 环境变量（凭据 + 内核附加变量）· 技能 · MCP · IM · 统计。
+ * 基础信息（身份与提示词）· 模型与网关（内核 / 路由 / 适配器选项）· 记忆（核心记忆 /
+ * 用户偏好）· 环境变量（凭据 + 内核附加变量）· 技能 · MCP · IM · 统计。
  *
  * 分开的理由：这几组设定的**保存口径不同** —— 记忆是每轮都注入的长期内容，
  * 环境变量是运行时才用的密钥与变量，技能 / MCP 是「分配关系」而不是表单字段。
@@ -79,7 +77,7 @@ const TAB_SCOPE: Partial<Record<EditTab, AgentDraftScope>> = {
  * 智能体设定页：点「编辑」跳进来的**整页**（不再是弹窗）。
  *
  * 一个智能体的全部设定按标签分组：基础信息（身份 / 人格）、模型与网关（内核 / 路由 /
- * 适配器选项）、记忆（长期记忆 / 偏好 / 知识库）、环境变量（凭据 / 内核附加变量）、
+ * 适配器选项）、记忆（核心记忆 / 用户偏好）、环境变量（凭据 / 内核附加变量）、
  * 技能、MCP、IM（绑定聊天软件）、统计（这个智能体的 token 用量）。
  * IM 与统计都只作用于**这一个**智能体，所以入口收在这里，而不是平台设置页。
  * 「新建智能体」走列表页的弹窗（`components/AgentCreateDialog`），不在这页：
@@ -184,13 +182,8 @@ export function AgentEditPage() {
     { label: '模型', value: agent.model ?? '内核默认' },
     {
       label: '记忆',
-      value: agent.memory_enabled
-        ? agent.memory_provider === 'memora'
-          ? 'Memora 知识库'
-          : agent.memory_mode === 'private'
-            ? '独立知识库'
-            : '共享知识库'
-        : '未启用',
+      value:
+        agent.core_memory?.trim() || agent.user_preferences?.trim() ? '已设置' : '未设置',
     },
     { label: '技能', value: `${agent.skills.length} 项` },
     { label: 'MCP', value: `${agent.mcp_servers.length} 个` },
@@ -273,7 +266,7 @@ export function AgentEditPage() {
           )}
           {tab === 'model' && <AgentModelPanel agent={agent} types={types} draft={draftApi} />}
           {tab === 'memory' && (
-            <AgentMemoryPanel agent={agent} types={types} draft={draftApi} />
+            <AgentMemoryPanel draft={draftApi} />
           )}
           {tab === 'env' && <AgentEnvPanel types={types} draft={draftApi} />}
           {tab === 'skills' && <AgentSkillsPanel agent={agent} onSaved={load} />}
@@ -650,41 +643,18 @@ function AgentModelPanel({
   )
 }
 
-/* ---------- 记忆（长期记忆 / 偏好 / 知识库） ---------- */
+/* ---------- 记忆（核心记忆 + 用户偏好） ---------- */
 
 function AgentMemoryPanel({
-  agent,
-  types,
   draft: draftApi,
 }: {
-  agent: AgentProfile
-  types: AgentType[]
   draft: AgentDraftApi
 }) {
-  const { draft, patch, save, reloadMemory, busy, error, savedScope, dirty, stale } =
-    draftApi
-
-  const selected = types.find((type) => type.id === draft.typeId) ?? null
-  const mcpSupported = selected?.capabilities.mcp ?? false
-  const savedBinding = memoryBindingFromAgent(agent)
-  const switchNotice = memorySwitchNotice(draft, agent)
+  const { draft, patch, save, busy, error, savedScope, dirty } = draftApi
 
   return (
     <section className="stack">
       {error && <div className="banner err">{error}</div>}
-      {stale.memory && (
-        <div className="banner warn">
-          知识库配置已在别处更新（版本已过期），当前草稿已保留；保存会被拒绝并要求刷新，请先核对后再操作。
-          <button
-            type="button"
-            className="btn sm"
-            disabled={busy === 'memory'}
-            onClick={() => void reloadMemory()}
-          >
-            加载最新配置
-          </button>
-        </div>
-      )}
 
       <AgentSettingsSection
         title="长期记忆"
@@ -705,32 +675,6 @@ function AgentMemoryPanel({
             placeholder="跨对话记住的用户习惯与喜好：比如称呼、语言偏好、输出风格…"
             onChange={(value) => patch({ userPreferences: value })}
             hint={null}
-          />
-        </div>
-      </AgentSettingsSection>
-
-      <AgentSettingsSection
-        title="知识库"
-        hint="平台知识库：可选 Basic Memory 或 Memora；开启后平台自动把对应 MCP 工具挂到这个智能体。"
-        icon={<MemoryIcon size={15} />}
-      >
-        <div className="form-grid">
-          <KnowledgeBaseFields
-            enabled={draft.memoryEnabled}
-            mode={draft.memoryMode}
-            provider={draft.memoryProvider}
-            onProviderChange={(value) => patch({ memoryProvider: value })}
-            onEnabledChange={(value) => patch({ memoryEnabled: value })}
-            onModeChange={(value) => patch({ memoryMode: value })}
-            memoryBinding={draft.memoryBinding}
-            onMemoryBindingChange={(value) => patch({ memoryBinding: value })}
-            mcpSupported={mcpSupported}
-            agentId={agent.id}
-            agentIdentitySupport={agent.mcp_identity_support}
-            agentIdentityReason={agent.mcp_identity_reason}
-            savedIdentityId={savedBinding?.identityId ?? null}
-            switchNotice={switchNotice}
-            label={null}
           />
         </div>
       </AgentSettingsSection>

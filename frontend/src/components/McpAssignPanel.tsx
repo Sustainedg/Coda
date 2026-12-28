@@ -8,7 +8,6 @@ import {
   identityChoiceReason,
   identityOptionLabel,
   mcpRouteStatus,
-  memorySwitchConfirmation,
   removeBinding,
   setBinding,
   toAgentBindingsPayload,
@@ -203,7 +202,6 @@ export function McpAssignPanel({
         agent.id,
         toAgentBindingsPayload(next),
         fresh.mcp_revision ?? 0,
-        false,
         fresh.type_id,
       )
       if (!assignmentConsistent(result)) {
@@ -308,13 +306,10 @@ export function McpAssignPanel({
         await onChanged()
         return
       }
-      const confirmation = memorySwitchConfirmation(fresh, base, next, [server])
-      if (confirmation && !window.confirm(confirmation)) return
       const result = await api.setAgentMcpBindings(
         agent.id,
         toAgentBindingsPayload(next),
         fresh.mcp_revision ?? 0,
-        Boolean(confirmation),
         fresh.type_id,
       )
       if (!assignmentConsistent(result)) {
@@ -391,13 +386,10 @@ export function McpAssignPanel({
         return
       }
       const next = removeBinding(base, server.id)
-      const confirmation = memorySwitchConfirmation(fresh, base, next, [server])
-      if (confirmation && !window.confirm(confirmation)) return
       const result = await api.setAgentMcpBindings(
         agent.id,
         toAgentBindingsPayload(next),
         fresh.mcp_revision ?? 0,
-        Boolean(confirmation),
         fresh.type_id,
       )
       if (!assignmentConsistent(result)) {

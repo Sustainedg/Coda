@@ -604,7 +604,6 @@ export interface AgentMcpBindingsSaveRequest {
   agentId: string
   bindings: AgentMcpBinding[]
   expectedRevision: number
-  confirmMemorySwitch: boolean
   /** 当前已保存的内核标识：后端事务中核对，避免换核草稿按旧内核落库 */
   expectedTypeId: string
 }
@@ -615,13 +614,11 @@ export function buildAgentMcpBindingsSaveRequest(params: {
   draft: McpBindingDraft[]
   expectedRevision: number
   expectedTypeId: string
-  confirmMemorySwitch?: boolean
 }): AgentMcpBindingsSaveRequest {
   return {
     agentId: params.agentId,
     bindings: toAgentBindingsPayload(params.draft),
     expectedRevision: params.expectedRevision,
-    confirmMemorySwitch: Boolean(params.confirmMemorySwitch),
     expectedTypeId: params.expectedTypeId,
   }
 }
@@ -1012,50 +1009,6 @@ export function validateDraft(
   }
 }
 
-/**
- * 从 MCP 页改绑 / 解除 Memora 时的确认文案（空串表示无需确认）。
- *
- * 与智能体设定页共用同一判断：跨提供方、换身份、关闭 Memora 都会停用旧知识库并
- * 移除绑定，确认后才带 ``confirm_memory_switch=true``。
- */
-export function memorySwitchConfirmation(
-  agent: AgentProfile,
-  baseline: McpBindingDraft[],
-  draft: McpBindingDraft[],
-  servers: McpServer[],
-): string | null {
-  const memoraIds = new Set<string>()
-  for (const server of servers) {
-    if (server.memory_provider === 'memora') memoraIds.add(server.id)
-  }
-  for (const brief of agent.mcp_servers ?? []) {
-    if (brief.memory_provider === 'memora') memoraIds.add(brief.id)
-  }
-  const baselineMemora = baseline.find((item) => memoraIds.has(item.mcpServerId))
-  const draftMemora = draft.find((item) => memoraIds.has(item.mcpServerId))
-  const oldEnabled = Boolean(agent.memory_enabled)
-  const oldProvider = agent.memory_provider === 'memora' ? 'memora' : 'basic_memory'
-  const switchingProvider =
-    Boolean(draftMemora) && oldEnabled && oldProvider !== 'memora'
-  const closingMemora = oldEnabled && oldProvider === 'memora' && !draftMemora
-  const identityChanged =
-    oldEnabled &&
-    oldProvider === 'memora' &&
-    Boolean(draftMemora) &&
-    (baselineMemora?.identityId ?? null) !== (draftMemora?.identityId ?? null)
-  if (!switchingProvider && !closingMemora && !identityChanged) return null
-  const parts: string[] = []
-  if (switchingProvider) {
-    parts.push('保存后会停用当前的 Basic Memory 知识库并切换到 Memora。')
-  }
-  if (closingMemora) {
-    parts.push('保存后会停用当前的 Memora 知识库并移除绑定。')
-  }
-  if (identityChanged) parts.push('保存后会更换当前使用的 Memora 身份。')
-  parts.push('不会迁移已有笔记，原知识库中的内容保持不动。确定继续吗？')
-  return parts.join('')
-}
-
 function describeError(error: unknown): string {
   if (error instanceof ApiError) return `${error.status} · ${error.message}`
   return error instanceof Error ? error.message : String(error)
@@ -1246,7 +1199,7 @@ export function useAgentMcpAssignment(
       return
     }
     if (sameAgent && !bindingsEqual(draftRef.current, baselineRef.current)) {
-      // 同一智能体在别处保存（例如知识库切换改了绑定与版本）：保留本地草稿与旧版本号，
+      // 同一智能体在别处保存（例如另一端改了 MCP 分配与版本）：保留本地草稿与旧版本号，
       // 明确提示版本过期；保存时由服务端 409 拒绝，确认后再刷新最新分配。
       appliedKeyRef.current = key
       wasConsistentRef.current = true
@@ -1524,24 +1477,16 @@ export function useAgentMcpAssignment(
     setError(null)
     setNotice(null)
     try {
-      let confirmMemory = false
-      const confirmation = memorySwitchConfirmation(agent, baseline, draft, servers)
-      if (confirmation) {
-        if (!window.confirm(confirmation)) return
-        confirmMemory = true
-      }
       const request = buildAgentMcpBindingsSaveRequest({
         agentId: agent.id,
         draft,
         expectedRevision: baseRevision,
         expectedTypeId: agent.type_id,
-        confirmMemorySwitch: confirmMemory,
       })
       const result = await api.setAgentMcpBindings(
         request.agentId,
         request.bindings,
         request.expectedRevision,
-        request.confirmMemorySwitch,
         request.expectedTypeId,
       )
       if (!assignmentConsistent(result)) {

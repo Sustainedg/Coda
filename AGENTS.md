@@ -29,7 +29,7 @@
 | 真实数据 | `backend/data/`（SQLite + 工作目录 + 内核隔离配置目录）**含用户真实对话**，受 `.gitignore` 忽略 |
 | 多用户 | `users` 表 + 资产表 `owner_id`；`CODA_AUTH_ENABLED` 默认开启，按 `owner_id` 隔离，口令只存 PBKDF2 哈希；长效程序化凭据是 PAT（`pat_` 前缀，库里只存 sha256） |
 | 技能 | 各内核自带技能（`SKILL.md` 目录）由适配器只读扫描，统一编目进 `skills` 表，**只能通过智能体分配生效**（`agent_skills`） |
-| MCP | MCP 服务器（stdio/http/sse）统一编目进 `mcp_servers` 表：平台可新建「通用」服务器，各内核配置里的只读收录；**只能通过智能体分配生效**（`agent_mcp_servers`）。平台内置服务器（`builtin_key` 非空，声明在 `app/builtin_mcp.py`：图片生成 / 系统管理 / 任务进度卡 / Memora）启动时逐用户播种、连接方式由平台维护（详见 `docs/架构/architecture.md` §6） |
+| MCP | MCP 服务器（stdio/http/sse）统一编目进 `mcp_servers` 表：平台可新建「通用」服务器，各内核配置里的只读收录；**只能通过智能体分配生效**（`agent_mcp_servers`）。平台内置服务器（`builtin_key` 非空，声明在 `app/builtin_mcp.py`：图片生成 / 系统管理 / 任务进度卡 / Memora）启动时逐用户播种、连接方式由平台维护；内置声明可带 `prompt_notice`，仅在实际挂载后注入 system prompt（详见 `docs/架构/architecture.md` §6） |
 | 协作域 | `backend/app/collab/` —— 多智能体「工单」协作（可视化编排 + 波次并行引擎，默认串行），独立于对话域，见 `docs/计划任务/collaboration-design.md` |
 | IM 域 | `backend/app/im/` —— 把智能体连到聊天软件（Telegram / 飞书 / 钉钉 / 企业微信 / QQ / Discord / Slack / 微信个人号）；入口在每个智能体设定页的「IM」标签，见 `docs/功能文档/im.md` |
 | 设备域 | `backend/app/devices/` —— **执行端**（设备）：对话与它强绑定，新建对话先选设备；本机 + 经配对登记的远程 Coda。**叶子层**（与 `egress`/`credentials` 同级），见 `docs/功能文档/device-entry.md` |
@@ -246,6 +246,12 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 ### 3.6 领域模型不变量（`models.py`）
 - `Gateway`（网关，API 密钥的唯一来源）→ `AgentProfile`（智能体：内核 + 网关 + 模型 + 人格 + 技能）
   → `Conversation`（对话绑定一个智能体）。原「角色」与「智能体实例」已合并为 `AgentProfile`。
+- `AgentProfile` 的 `core_memory` / `user_preferences` 是平台侧「核心记忆 / 用户偏好」，由
+  `app.persona.compose_system_prompt` 拼进 system prompt 最前方。⚠️ `memory_enabled` /
+  `memory_mode` / `memory_provider` 是**已废弃的历史兼容列**（旧库 `create_all` 建表时 `NOT NULL`
+  且无 SQL 默认值）：Basic Memory 捆绑功能已移除、新逻辑不再读写，但**严禁**从 ORM 类删除这 3 列
+  映射与 Python 默认值（`False` / `"shared"` / `"basic_memory"`），否则旧库新建智能体 `INSERT`
+  会报 `NOT NULL constraint failed`。
 - **Conversation 的 `agent_profile_id` 是归属引用**。编辑智能体内核、网关或模型之前，由
   `runtime/profile_snapshot.py` 在同一事务为旧对话冻结 `route_snapshot`。显式换智能体清空旧快照。
   人格、技能、MCP 与凭据授权实时读取。
@@ -348,6 +354,16 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
   （`public_base_url` / `platform_token`），`runtime/mcp.py` 只按声明执行，**不得**在框架层判断
   具体 `builtin_key` 或硬编码参数名。内置项按用户各一份：列表、详情与分配都只能看到 / 使用自己的
   那份（管理员也不跨用户查看）。
+- **声明式 `prompt_notice`（知识库提示的唯一机制）**：`BuiltinServer.prompt_notice: str | None`
+  声明该内置服务拼进 system prompt 的说明文案（Memora 的文案在 `MEMORA.prompt_notice`）。
+  运行层与上下文估算层**只认「声明了 `prompt_notice` 的内置 MCP 服务」**，禁止特判 `memora` 或
+  任何具体 `type_id` / `builtin_key`；`agent_mcp_servers` 是 Memora 绑定的唯一权威（不保留旧
+  `memory_provider` / `memory_enabled` / `memory_binding` 或 Basic Memory ↔ Memora 双写逻辑）。
+  提示只在**最终实际挂载**后由 `mcp_execution.mounted_prompt_notices` 注入；辅助运行与协作节点
+  `node.mcp_ids` 排除不注入；预算估算用 `estimate_mcp_notices`（只读元数据、不可用降级近似）。
+  换内核丢弃不兼容 MCP 时在 `api/agents.py:update_agent` 显式递增 `mcp_revision`；跨用户换核且
+  涉及独立身份绑定返回 404。Basic Memory 捆绑已彻底移除（旧 `/api/system/memory/*` 已删），
+  但**绝不删除**用户磁盘上的 `.basic-memory` 或历史笔记，也**绝不删库重建**。
 - 三类来源、编辑语义、任务进度卡内置项的完整机制见 `docs/架构/architecture.md` §6。
 
 ## 4. 扩展手册（照着做，别自创路径）

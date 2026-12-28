@@ -36,6 +36,7 @@ from ..runtime import titles
 from ..runtime.mcp_execution import McpScenario
 from ..runtime.service import (
     ConfigurationError,
+    abort_prepared,
     new_conversation,
     pick_default_profile,
     prepare_run,
@@ -262,7 +263,13 @@ async def start_agent_turn(
             )
         except ConfigurationError as exc:
             raise ToolError(str(exc)) from None
-        start_run(prepared)
+        try:
+            start_run(prepared)
+        except BaseException as exc:
+            await abort_prepared(
+                prepared, cancelled=isinstance(exc, asyncio.CancelledError)
+            )
+            raise
         if prepared.title_pending:
             titles.schedule(
                 prepared.conversation.id,

@@ -31,9 +31,11 @@ from ..base import (
     ConfigField,
     FieldType,
     Invocation,
+    McpBridgeContext,
     McpCompatibility,
     Runtime,
     RuntimeProvisioner,
+    declared_mcp_compatibility,
 )
 from ..events import (
     AgentEvent,
@@ -346,6 +348,7 @@ class DeepSeekHarnessAgent(AgentDefinition):
         rows: list[str] = []
         notes: list[str] = []
         used: set[str] = set()
+        mounted: dict[str, str] = {}
         plan = plan_required_http_env(ctx.mcp_servers)
         for index, server in enumerate(ctx.mcp_servers):
             if server.required and (server.transport != "http" or not server.url):
@@ -362,6 +365,7 @@ class DeepSeekHarnessAgent(AgentDefinition):
                 notes.append(f"MCP「{server.name}」缺少启动命令，已跳过")
                 continue
             name = _server_name(server.slug, index, used)
+            mounted[server.slug] = name
             rows += [
                 f"    - id: {_scalar(f'coda-mcp-{name}')}",
                 "      name: '@deepseek-ai/dsh-mcp-client'",
@@ -408,19 +412,39 @@ class DeepSeekHarnessAgent(AgentDefinition):
             home_name="dsh-home",
             files={_MCP_FILE: content},
             notes=notes,
-            secret_free_files=any(spec.required for spec in ctx.mcp_servers),
+            secret_free_files=any(spec.required or spec.managed_bridge for spec in ctx.mcp_servers),
+            mounted_names=mounted,
         )
 
-    def mcp_compatibility(self, transport: str, auth_mode: str) -> McpCompatibility:
+    def mcp_compatibility(
+        self,
+        transport: str,
+        auth_mode: str,
+        *,
+        bridge_context: McpBridgeContext | None = None,
+    ) -> McpCompatibility:
         """DeepSeek Harness 支持 HTTP + Bearer 独立身份（!!js 引用环境变量，磁盘零明文）。"""
         base = super().mcp_compatibility(transport, auth_mode)
-        if base.status == "unsupported" or auth_mode in ("shared", "none"):
+        if base.status == "unsupported":
             return base
-        if transport == "http":
-            return McpCompatibility("supported")
-        return McpCompatibility(
-            "unknown",
-            f"DeepSeek Harness 还没有验证过「{transport} + 独立身份」的组合",
+        if bridge_context is not None:
+            return McpCompatibility(
+                "unknown",
+                "DeepSeek Harness 尚未验证本机受管 HTTP 入口",
+            )
+        return declared_mcp_compatibility(
+            self.name,
+            transport,
+            auth_mode,
+            shared_supported=("stdio", "http"),
+            shared_unsupported=("sse",),
+            identity_supported=("http",),
+            shared_unsupported_reason=(
+                "DeepSeek Harness 不支持旧 SSE 传输，可改用服务商提供的 Streamable HTTP 地址。"
+            ),
+            identity_reason=(
+                f"DeepSeek Harness 还没有验证过「{transport} + 独立身份」的组合"
+            ),
         )
 
     # -- 构造启动命令 --------------------------------------------------------

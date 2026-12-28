@@ -765,20 +765,29 @@ async def prepare_skill_home(
         # 上一轮（或另一段物化）已经定过目录：以它为准，避免技能与 MCP 各写一个家。
         home = Path(ctx.home_dir)
     first_run = not home.exists()
-    warnings = materialize(home, mount, ctx.skills)
+    # 先确定本轮家目录并记录「新家使旧会话物理失效」，再做可能失败的物化：
+    # 否则物化中途抛错时，目录已创建却没有失效记录，回滚后会错误续接旧会话（R4d）。
     ctx.home_dir = str(home)
-    warnings += note_fresh_home(ctx, first_run=first_run)
+    fresh_warnings = note_fresh_home(ctx, first_run=first_run)
+    warnings = materialize(home, mount, ctx.skills)
+    warnings += fresh_warnings
     # 进程内内核没有原生技能机制：由适配器把技能索引渲染成提示词块。
-    # 辅助运行（平台内部一次性调用）不注入，避免白白消耗 token。
+    # 只保存到专用字段，由运行层在拿到最终知识库提示后统一组合（R4a：直接改
+    # system_prompt 会被后续重建知识库提示覆盖）。辅助运行不注入，省 token。
     if not ctx.auxiliary:
         block = definition.skill_prompt(
             ctx, skills_root=home / mount.skills_subdir
         )
-        if block:
-            ctx.system_prompt = "\n\n".join(
-                part for part in (ctx.system_prompt, block) if part
-            )
+        ctx.skill_index_prompt = block or None
     return [*mount.notes, *warnings]
+
+
+def system_prompt_with_skill_index(
+    base_prompt: str | None, skill_index_prompt: str | None
+) -> str | None:
+    """把基础系统提示与适配器渲染的技能索引统一组合（A 原文 + B 索引，仅一次）。"""
+    parts = [part for part in (base_prompt, skill_index_prompt) if part]
+    return "\n\n".join(parts) if parts else None
 
 
 def materialize(home: Path, mount: SkillMount, specs: Iterable[SkillSpec]) -> list[str]:

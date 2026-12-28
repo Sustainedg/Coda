@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -25,6 +26,7 @@ from sqlmodel import select
 
 from .. import knowledge_base
 from ..agents import AgentContext, AgentDefinition, Runtime, all_agents
+from ..agents.base import McpBridgeContext
 from ..agents.mcp import (
     MCP_TRANSPORTS,
     PLATFORM_SOURCE,
@@ -65,6 +67,7 @@ from .mcp_common import (
     normalize_endpoint,
     owner_key,
 )
+from . import mcp_routing
 from . import mcp_secrets
 from .mcp_execution import (
     AUTH_IDENTITY, AUTH_NONE, AUTH_SHARED,
@@ -72,7 +75,7 @@ from .mcp_execution import (
     memory_turn_for_metadata,
     memory_turn_from_selections,
     McpScenario, McpScope, McpSelection, PrepareOne, PrepareReader, prepare_connections,
-    prepare_native, resolve_bindings,
+    prepare_connection_batch_plan, prepare_native, resolve_bindings,
 )
 
 logger = logging.getLogger("coda")
@@ -1331,6 +1334,8 @@ async def _resolve_bindings(
     seen_slugs: dict[str, str] = {}
     seen_servers: set[str] = set()
     resolved: list[Binding] = []
+    route_requests: list[mcp_routing.RouteRequest] = []
+    route_meta: list[tuple[str, bool]] = []
     for binding in bindings:
         mcp_id = binding.mcp_server_id
         if mcp_id in seen_servers:
@@ -1405,7 +1410,44 @@ async def _resolve_bindings(
                     f"「{row.name}」是独立身份服务，请选择要使用的身份", status_code=422
                 )
             identity_id = link.identity_id
+        route_requests.append(
+            mcp_routing.RouteRequest(
+                ref=f"binding:{len(route_requests)}:{mcp_id}",
+                slug=row.slug,
+                source_kind=row.source_kind,
+                transport=row.transport,
+                auth_mode=str(row.auth_mode or AUTH_SHARED),
+                required=bool(identity_id),
+                capabilities=("tools",) if identity_id else (),
+                source_type_id=row.type_id,
+            )
+        )
+        existing_same = link is not None and (
+            not identity_id or link.identity_id == identity_id
+        )
+        route_meta.append((row.name, existing_same))
         resolved.append(Binding(mcp_id, identity_id))
+    if route_requests:
+        from ..agents import get_agent
+
+        try:
+            definition = get_agent(profile.type_id)
+        except KeyError:
+            raise McpError(
+                f"内核「{profile.type_id}」已下线，不能分配 MCP 服务器", status_code=422
+            ) from None
+        decisions = mcp_routing.plan_connections(definition, route_requests)
+        for (name, existing_same), decision in zip(route_meta, decisions):
+            action = mcp_routing.route_action(
+                decision,
+                operation=mcp_routing.OP_SAVE,
+                existing=existing_same,
+            )
+            if action == mcp_routing.ACTION_REJECT:
+                raise McpError(
+                    f"「{name}」{decision.reason or '这个内核不支持它'}",
+                    status_code=422,
+                )
     return resolved
 
 
@@ -1417,6 +1459,7 @@ async def replace_bindings(
     owner_id: str | None = None,
     builtin_owner_id: str | None = None,
     expected_revision: int | None = None,
+    expected_type_id: str | None = None,
     allow_deleted: bool = False,
     profile_updates: Mapping[str, Any] | None = None,
     force_revision: bool = False,
@@ -1436,6 +1479,8 @@ async def replace_bindings(
     current_revision = int(profile.mcp_revision or 0)
     if expected_revision is not None and current_revision != int(expected_revision):
         raise McpError("这个智能体的 MCP 分配已被修改，请刷新后重试", status_code=409)
+    if expected_type_id is not None and profile.type_id != expected_type_id:
+        raise McpError("这个智能体的内核已变更，请刷新后重试", status_code=409)
 
     resolved = await _resolve_bindings(
         session,
@@ -1463,23 +1508,47 @@ async def replace_bindings(
         if getattr(profile, key, None) != value
     }
     if current == target and not effective_profile_updates and not force_revision:
+        if expected_type_id is not None:
+            # 即使绑定无变化，也要在同一条条件 UPDATE 里核对内核没有被并发换掉，
+            # 避免前置 ORM 检查通过后、请求返回前内核已变更却仍宣称保存成功。
+            checked = await session.execute(
+                update(AgentProfile)
+                .where(
+                    AgentProfile.id == profile.id,
+                    AgentProfile.owner_id == profile.owner_id,
+                    AgentProfile.mcp_revision == current_revision,
+                    AgentProfile.type_id == expected_type_id,
+                    AgentProfile.deleted_at.is_not(None)
+                    if allow_deleted
+                    else AgentProfile.deleted_at.is_(None),
+                )
+                .values(type_id=expected_type_id)
+            )
+            if checked.rowcount != 1:
+                raise McpError("这个智能体的内核已变更，请刷新后重试", status_code=409)
         return resolved
 
-    # 先用分配版本抢占写入权，避免两个请求先插入相同行才发现版本冲突。
+    # 先用分配版本抢占写入权，避免两个请求先插入相同行才发现版本冲突；
+    # 带期望内核时把 type_id 也放进同一条件，覆盖「前置校验后、写入前被换核」的竞态。
     updated_at = datetime.now(timezone.utc)
     values: dict[str, Any] = {
         "mcp_revision": current_revision + 1,
         "updated_at": updated_at,
         **effective_profile_updates,
     }
+    conditions = [
+        AgentProfile.id == profile.id,
+        AgentProfile.owner_id == profile.owner_id,
+        AgentProfile.mcp_revision == current_revision,
+        AgentProfile.deleted_at.is_not(None)
+        if allow_deleted
+        else AgentProfile.deleted_at.is_(None),
+    ]
+    if expected_type_id is not None:
+        conditions.append(AgentProfile.type_id == expected_type_id)
     result = await session.execute(
         update(AgentProfile)
-        .where(
-            AgentProfile.id == profile.id,
-            AgentProfile.owner_id == profile.owner_id,
-            AgentProfile.mcp_revision == current_revision,
-            AgentProfile.deleted_at.is_not(None) if allow_deleted else AgentProfile.deleted_at.is_(None),
-        )
+        .where(*conditions)
         .values(**values)
     )
     if result.rowcount != 1:
@@ -1684,6 +1753,7 @@ async def save_agent_mcp_assignment(
     owner_id: str | None = None,
     builtin_owner_id: str | None = None,
     expected_revision: int | None = None,
+    expected_type_id: str | None = None,
     confirm_memory_switch: bool = False,
     allow_deleted: bool = False,
 ) -> list[Binding]:
@@ -1791,6 +1861,7 @@ async def save_agent_mcp_assignment(
         owner_id=owner_id,
         builtin_owner_id=builtin_owner_id,
         expected_revision=expected_revision,
+        expected_type_id=expected_type_id,
         allow_deleted=allow_deleted,
         profile_updates=profile_updates,
     )
@@ -2033,6 +2104,7 @@ async def set_agent_mcp_servers(
     owner_id: str | None = None,
     builtin_owner_id: str | None = None,
     expected_revision: int | None = None,
+    expected_type_id: str | None = None,
 ) -> list[str]:
     """（兼容）整表替换智能体的 MCP 分配；返回实际写入的 id 列表。
 
@@ -2083,6 +2155,7 @@ async def set_agent_mcp_servers(
         owner_id=owner_id,
         builtin_owner_id=builtin_owner_id,
         expected_revision=expected_revision,
+        expected_type_id=expected_type_id,
     )
     return wanted
 
@@ -2095,6 +2168,7 @@ async def set_agent_mcp_bindings(
     owner_id: str | None = None,
     builtin_owner_id: str | None = None,
     expected_revision: int | None = None,
+    expected_type_id: str | None = None,
     confirm_memory_switch: bool = False,
     allow_deleted: bool = False,
 ) -> list[Binding]:
@@ -2116,6 +2190,7 @@ async def set_agent_mcp_bindings(
         owner_id=owner_id,
         builtin_owner_id=builtin_owner_id,
         expected_revision=expected_revision,
+        expected_type_id=expected_type_id,
         confirm_memory_switch=confirm_memory_switch,
         allow_deleted=allow_deleted,
     )
@@ -2293,6 +2368,84 @@ def read_view(row: McpServer, *, used_by: int = 0, type_name: str | None = None)
     }
 
 
+def _bridge_context(
+    definition: AgentDefinition | Any = None,
+    scope: Any = None,
+) -> McpBridgeContext:
+    """按执行端**已有验证记录**生成无密上下文；无证据保持保守 unknown。
+
+    * 不再把本机隔离 / 凭据交付 / 回环可达 / 续接刷新直接写成 True；
+    * 执行端事实按设备、可执行文件指纹、启动模式与平台核对（见
+      ``runtime/mcp_bridge_evidence.py``），失效即退回保守值；
+    * 兼容旧的 ``_bridge_context(scope)`` 调用：首个参数不是适配器定义时按范围处理。
+    """
+    if scope is None and definition is not None and not isinstance(
+        definition, AgentDefinition
+    ):
+        scope = definition
+        definition = None
+    from . import mcp_bridge_evidence
+
+    return mcp_bridge_evidence.resolve_bridge_context(definition, scope)
+
+
+def route_preview_for_row(
+    row: McpServer,
+    type_id: str,
+    *,
+    definition: AgentDefinition | None = None,
+) -> dict[str, Any]:
+    """把一行服务与一个内核投影成静态路由预览（只读、无密、不触发探测）。
+
+    批量预览接口与 ``AgentMcpBrief.route_preview`` 共用这一份输出投影；
+    不读凭据、不调用 ``availability()``、不启动任何子进程。
+    """
+    if definition is None:
+        try:
+            from ..agents import get_agent
+
+            definition = get_agent(type_id)
+        except KeyError:
+            definition = None
+    auth_mode = str(row.auth_mode or AUTH_SHARED)
+    is_identity = auth_mode == AUTH_IDENTITY
+    request = mcp_routing.RouteRequest(
+        ref=f"preview:{type_id}:{row.id}",
+        slug=row.slug,
+        source_kind=row.source_kind,
+        transport=row.transport,
+        auth_mode=auth_mode,
+        required=is_identity,
+        capabilities=("tools",) if is_identity else (),
+        source_type_id=row.type_id,
+        available=bool(row.available),
+        enabled=bool(row.enabled),
+        builtin=row.builtin_key is not None,
+    )
+    preset = builtin_by_key(row.builtin_key)
+    assignable = True if preset is None else bool(preset.assignable)
+    preview = mcp_routing.route_preview(
+        definition,
+        request,
+        available=bool(row.available),
+        enabled=bool(row.enabled),
+        assignable=assignable,
+        source_ok=(row.type_id is None or row.type_id == type_id),
+        sse_bridge_enabled=bool(get_settings().mcp_sse_bridge),
+        bridge_context=_bridge_context(definition) if get_settings().mcp_sse_bridge else None,
+    )
+    return {
+        "type_id": type_id,
+        "mcp_server_id": row.id,
+        "native_status": preview.native_status,
+        "route": preview.route,
+        "target_transport": preview.target_transport,
+        "reason_code": preview.reason_code,
+        "reason": preview.reason,
+        "can_add": preview.can_add,
+    }
+
+
 # --- 物化 -------------------------------------------------------------------
 
 
@@ -2437,6 +2590,344 @@ def _reader_factory(scope: McpScope) -> Callable[[McpSelection], PrepareReader]:
     return _for
 
 
+def _task_card_request() -> mcp_routing.RouteRequest:
+    return mcp_routing.RouteRequest(
+        ref="internal:task-card",
+        slug=INTERNAL_TASK_CARD_SLUG,
+        source_kind="internal",
+        transport="stdio",
+        auth_mode=AUTH_NONE,
+        required=False,
+        capabilities=("tools",),
+    )
+
+
+def task_card_route_allowed(definition: AgentDefinition) -> bool:
+    """内部任务进度卡（stdio）在本内核上是否有一条可走的路径。"""
+    if not definition.capabilities.mcp:
+        return False
+    decision = mcp_routing.plan_connections(definition, [_task_card_request()])[0]
+    return decision.route == mcp_routing.ROUTE_DIRECT
+
+
+async def _prepare_legacy_specs(
+    session: AsyncSession,
+    definition: AgentDefinition,
+    profile: AgentProfile,
+    *,
+    override_ids: list[str] | None,
+) -> tuple[list[McpServerSpec], list[str]]:
+    """旧路径（没有 scope / selections）的无密先选：只对有效项取密并构造规格。
+
+    旧路径不开放独立身份或桥接：遇到身份服务明确拒绝；共享 / 无鉴权项先按
+    元数据走同一套路由决策，再逐项解密。
+    """
+    ids = (
+        list(dict.fromkeys(str(item) for item in override_ids))
+        if override_ids is not None
+        else await agent_mcp_ids(session, profile.id)
+    )
+    if not ids:
+        return [], []
+    rows = (
+        await session.execute(select(McpServer).where(McpServer.id.in_(ids)))
+    ).scalars().all()
+    if any(str(row.auth_mode or AUTH_SHARED) == AUTH_IDENTITY for row in rows):
+        raise McpError("独立身份服务必须走新的连接准备流程", status_code=409)
+    by_id = {row.id: row for row in rows}
+    candidates: list[McpServer] = []
+    for mcp_id in ids:
+        row = by_id.get(mcp_id)
+        if row is None or row.deleted_at is not None or not row.available or not row.enabled:
+            continue
+        preset = builtin_by_key(row.builtin_key)
+        if preset is not None and not preset.assignable:
+            continue
+        if row.type_id is not None and row.type_id != profile.type_id:
+            continue
+        if profile.owner_id is not None:
+            if row.type_id is None and row.owner_id != profile.owner_id:
+                continue
+            if row.builtin_key is not None and row.owner_id != profile.owner_id:
+                continue
+        candidates.append(row)
+    if not candidates:
+        return [], []
+    requests = [
+        mcp_routing.RouteRequest(
+            ref=f"legacy:{index}:{row.id}",
+            slug=row.slug,
+            source_kind=row.source_kind,
+            transport=row.transport,
+            auth_mode=str(row.auth_mode or AUTH_SHARED),
+            required=False,
+            source_type_id=row.type_id,
+            available=bool(row.available),
+            enabled=bool(row.enabled),
+            builtin=row.builtin_key is not None,
+        )
+        for index, row in enumerate(candidates)
+    ]
+    decisions = mcp_routing.plan_connections(definition, requests)
+    warnings: list[str] = []
+    seen_warnings: set[str] = set()
+    specs: list[McpServerSpec] = []
+    for row, decision in zip(candidates, decisions):
+        action = mcp_routing.route_action(decision, operation=mcp_routing.OP_RUN)
+        if action == mcp_routing.ACTION_REJECT:
+            raise McpError(
+                f"「{row.name}」{decision.reason or '这个内核不支持它'}",
+                status_code=422,
+            )
+        if action == mcp_routing.ACTION_SKIP:
+            message = f"已跳过 MCP「{row.name}」：{decision.reason or '此内核无法使用它'}"
+            if message not in seen_warnings:
+                seen_warnings.add(message)
+                warnings.append(message)
+            continue
+        if action == mcp_routing.ACTION_WARN and decision.reason:
+            message = f"MCP「{row.name}」：{decision.reason}"
+            if message not in seen_warnings:
+                seen_warnings.add(message)
+                warnings.append(message)
+        spec = spec_from_row(row)
+        spec.required = False
+        specs.append(spec)
+    return specs, warnings
+
+
+def _audit_mount(
+    expected: Sequence[McpServerSpec],
+    mount: McpMount,
+    *,
+    label: str,
+    must_mount: frozenset[str] = frozenset(),
+) -> tuple[list[str], list[McpServerSpec]]:
+    """对照计划核实适配器上报的挂载结果。
+
+    返回 ``(告警, 被遗漏的可选项)``；必需项遗漏、多出服务、重复键或名称覆盖
+    直接抛错。``mounted_names is None`` 表示适配器尚未上报，按过渡期兼容处理
+    （不标成已核实，也不据此失败）。
+    """
+    names = mount.mounted_names
+    if names is None:
+        return [], []
+    expected_by_slug: dict[str, McpServerSpec] = {}
+    for spec in expected:
+        if spec.slug in expected_by_slug:
+            raise McpError(
+                f"{label}里有两个同名的 MCP 服务「{spec.slug}」，请只保留一个",
+                status_code=409,
+            )
+        expected_by_slug[spec.slug] = spec
+    actual_keys: dict[str, str] = {}
+    for slug, key in names.items():
+        if key in actual_keys and actual_keys[key] != slug:
+            raise McpError(
+                f"{label}里「{actual_keys[key]}」与「{slug}」写成了同一个配置键「{key}」，"
+                "请修改其中一个服务的标识",
+                status_code=409,
+            )
+        actual_keys[key] = slug
+    unexpected = [slug for slug in names if slug not in expected_by_slug]
+    if unexpected:
+        raise McpError(
+            f"{label}多出了未分配的 MCP 服务：{'、'.join(unexpected[:5])}",
+            status_code=409,
+        )
+    warnings: list[str] = []
+    missing_optional: list[McpServerSpec] = []
+    for spec in expected:
+        if spec.slug in names:
+            continue
+        if spec.required or spec.slug in must_mount:
+            raise McpError(
+                f"{label}缺少必需的 MCP 服务「{spec.name}」（{spec.slug}）",
+                status_code=409,
+            )
+        missing_optional.append(spec)
+        warnings.append(
+            f"内核没有写入可选的 MCP 服务「{spec.name}」（{spec.slug}），已从本轮剔除"
+        )
+    return warnings, missing_optional
+
+
+def _audit_mount_and_rerender(
+    expected: Sequence[McpServerSpec],
+    mount: McpMount,
+    *,
+    label: str,
+    render_mount: Callable[[Sequence[McpServerSpec]], McpMount | None],
+    must_mount: frozenset[str] = frozenset(),
+    has_old_files: bool = False,
+) -> tuple[McpMount | None, list[McpServerSpec], list[str]]:
+    """首轮核实；可选项遗漏时剔除后重渲染一次，仍不一致就停止。"""
+    warnings, missing = _audit_mount(
+        expected, mount, label=label, must_mount=must_mount
+    )
+    if not missing:
+        return mount, list(expected), warnings
+    missing_slugs = {spec.slug for spec in missing}
+    remaining = [spec for spec in expected if spec.slug not in missing_slugs]
+    # 关键：必须用**剔除后的剩余项**重渲染，而不是拿原 ctx.mcp_servers 再渲染一遍。
+    refreshed = render_mount(remaining)
+    if refreshed is None:
+        if any(spec.required for spec in remaining) or must_mount:
+            raise McpError(
+                f"{label}重新生成失败，必需服务无法挂载", status_code=409
+            )
+        if has_old_files:
+            # 第二次渲染失败但隔离目录里已有旧配置：不能假装剩余项已挂载并让内核
+            # 读到上一轮的旧文件，否则清单与实际配置分叉（R3）。
+            raise McpError(
+                f"{label}重新生成失败且旧配置可能残留，已拒绝启动，请检查隔离目录",
+                status_code=409,
+            )
+        # 没有旧文件可残留时也不把剩余项当成已挂载。
+        return None, [], warnings
+    second_warnings, still_missing = _audit_mount(
+        remaining, refreshed, label=label, must_mount=must_mount
+    )
+    if still_missing:
+        names = "、".join(spec.slug for spec in still_missing[:5])
+        raise McpError(
+            f"{label}重新生成后仍与挂载计划不一致（缺少：{names}），已停止启动",
+            status_code=409,
+        )
+    return refreshed, remaining, [*warnings, *second_warnings]
+
+
+def _check_bridge_kernel_spec(
+    item: McpSelection,
+    upstream: McpServerSpec,
+    kernel: McpServerSpec,
+    lease: Any,
+) -> None:
+    """第二次核对：计划引用、原始 slug、必需性、局部端点、租约与 scope。"""
+    if (
+        not isinstance(kernel, McpServerSpec)
+        or kernel.slug != item.slug
+        or kernel.slug != upstream.slug
+        or kernel.required != bool(item.required)
+        or kernel.required
+        or kernel.transport != "http"
+        or not kernel.managed_bridge
+    ):
+        raise McpError("本机桥接内核规格与计划不一致，已拒绝启动", status_code=409)
+    if (
+        lease.service_id != item.service_id
+        or lease.slug != item.slug
+        or not lease.scope.same_run(item.scope)
+        or lease.profile_id != item.scope.profile_id
+        or lease.owner_id != item.scope.owner_id
+    ):
+        raise McpError("本机桥接租约与执行范围不一致，已拒绝启动", status_code=409)
+    base_url = "http://127.0.0.1:"
+    if (
+        not (kernel.url or "").startswith(base_url)
+        or not (kernel.url or "").endswith("/mcp")
+        or kernel.url == upstream.url
+    ):
+        raise McpError("本机桥接端点不合法，已拒绝启动", status_code=409)
+    auth = (kernel.headers or {}).get("Authorization")
+    if auth != f"Bearer {lease.ticket}":
+        raise McpError("本机桥接票据与租约不一致，已拒绝启动", status_code=409)
+    if upstream.url and upstream.url in (kernel.description or ""):
+        raise McpError("本机桥接规格暴露了上游地址，已拒绝启动", status_code=409)
+
+
+def _reject_bridge_secrets_in_files(
+    specs: Sequence[McpServerSpec], mount: McpMount, *, label: str
+) -> None:
+    """桥接票据只允许经环境变量交付：任何落盘文件（含含密受管文件）都不许出现。"""
+    values = [
+        value
+        for spec in specs
+        if spec.managed_bridge
+        for value in mcp_secret_values(spec.env, spec.headers, spec.url)
+    ]
+    if not values:
+        return
+    for content in (
+        *(mount.files or {}).values(),
+        *(mount.workspace_files or {}).values(),
+    ):
+        if any(value in content for value in values):
+            raise McpError(
+                f"{label}把本机桥接票据写进了配置文件，票据只能经环境变量交付，已阻止启动",
+                status_code=409,
+            )
+
+
+def _bridge_failure_reason(exc: Exception) -> str:
+    """把桥接初始化异常归类成可公开的短原因，绝不拼接任意异常原文（R9）。"""
+    from . import mcp_bridge
+
+    if isinstance(exc, mcp_bridge.BridgeError):
+        # BridgeError 文案由框架固定生成，不含地址 / 令牌；仍做长度上限保护。
+        return (str(exc) or "桥接初始化失败")[:160]
+    return f"桥接初始化失败（{type(exc).__name__}）"
+
+
+async def _apply_bridge_plan(
+    batch: Any,
+    *,
+    scope: McpScope,
+    ctx: AgentContext,
+    cleanup: mcp_secrets.CleanupRecord | None,
+    warnings: list[str],
+) -> list[McpServerSpec]:
+    """把桥接决策转换成内核侧规格与受管租约；失败的可选项告警并剔除。"""
+    if not any(
+        decision.route == mcp_routing.ROUTE_BRIDGE for decision in batch.decisions
+    ):
+        return list(batch.specs)
+    from . import mcp_bridge
+
+    if cleanup is None:
+        raise McpError("本机桥接缺少本轮清理记录，已拒绝启动", status_code=409)
+    timeout = getattr(ctx, "mcp_bridge_timeout_seconds", None)
+    if timeout is None:
+        timeout = get_settings().run_timeout_seconds
+    operation_timeout = float(timeout) if timeout and timeout > 0 else None
+    specs: list[McpServerSpec] = []
+    created: list[str] = []
+    try:
+        for item, upstream, decision in zip(
+            batch.selections, batch.specs, batch.decisions
+        ):
+            if decision.route != mcp_routing.ROUTE_BRIDGE:
+                specs.append(upstream)
+                continue
+            try:
+                lease = await mcp_bridge.create_lease(
+                    upstream_spec=upstream,
+                    selection=item,
+                    scope=scope,
+                    operation_timeout=operation_timeout,
+                    network_mode=str(getattr(ctx, "network_mode", "inherit") or "inherit"),
+                    network_proxy=getattr(ctx, "network_proxy", None),
+                )
+            except Exception as exc:  # noqa: BLE001 - 可选桥接失败只告警并剔除
+                warnings.append(
+                    f"本机桥接不可用，已跳过 MCP「{item.name}」："
+                    f"{_bridge_failure_reason(exc)}"
+                )
+                continue
+            created.append(lease.lease_id)
+            cleanup.bridge_lease_ids.append(lease.lease_id)
+            kernel = mcp_bridge.manager.kernel_spec(lease, upstream)
+            _check_bridge_kernel_spec(item, upstream, kernel, lease)
+            specs.append(kernel)
+    except BaseException:
+        await mcp_bridge.release_leases(created)
+        for lease_id in created:
+            with contextlib.suppress(ValueError):
+                cleanup.bridge_lease_ids.remove(lease_id)
+        raise
+    return specs
+
+
 async def prepare_mcp_home(
     session: AsyncSession,
     definition: AgentDefinition,
@@ -2503,8 +2994,19 @@ async def prepare_mcp_home(
                 scenario=scope.scenario if scope is not None else McpScenario.CHAT,
                 strict=True,
             )
-    internal_task_card = bool(task_card_context_id) and definition.capabilities.mcp
+    warnings: list[str] = []
+    task_card_allowed = task_card_route_allowed(definition)
+    internal_task_card = bool(task_card_context_id) and task_card_allowed
+    if task_card_context_id and definition.capabilities.mcp and not task_card_allowed:
+        warnings.append(
+            f"内核「{definition.name}」没有可用的任务进度卡 MCP 路径，本轮使用围栏协议"
+        )
     add_memory = include_memory and profile is not None and knowledge_base.uses_basic_memory(profile)
+    memory_candidates = (
+        agent_memory.memory_transport_candidates(profile, definition)
+        if add_memory and profile is not None
+        else []
+    )
     if selections is not None:
         # 传入的选择必须属于本轮：**每一项**都要核对范围（只看第一条不够）。
         for item in selections:
@@ -2520,40 +3022,67 @@ async def prepare_mcp_home(
                 raise McpError("必需服务与 Basic Memory 同名，请修改标识", status_code=409)
         if selections:
             assert scope is not None
-            ctx.mcp_servers = await prepare_connections(
+            bridge_enabled = bool(get_settings().mcp_sse_bridge)
+            batch = await prepare_connection_batch_plan(
                 selections,
                 definition=definition,
                 reader_for=_reader_factory(scope),
                 prepare_one=prepare_one or prepare_native,
+                sse_bridge_enabled=bridge_enabled,
+                bridge_context=_bridge_context(definition, scope) if bridge_enabled else None,
+            )
+            warnings.extend(batch.warnings)
+            ctx.mcp_servers = await _apply_bridge_plan(
+                batch, scope=scope, ctx=ctx, cleanup=cleanup, warnings=warnings
             )
         else:
             ctx.mcp_servers = []
     else:
         # 旧路径：共享服务照旧处理，但**独立身份服务必须走新的受限读取**。
         # 否则它会被当成没有鉴权材料的普通服务连出去（等于匿名访问）。
-        ctx.mcp_servers = await mcp_servers_for_agent(session, profile, override_ids=override_ids)
-    warnings: list[str] = []
+        if scope is None and session is not None and profile is not None:
+            ctx.mcp_servers, legacy_warnings = await _prepare_legacy_specs(
+                session, definition, profile, override_ids=override_ids
+            )
+            warnings.extend(legacy_warnings)
+        else:
+            # 不传 profile/session 的挂载单测：仍允许通过测试替身直接提供规格。
+            ctx.mcp_servers = await mcp_servers_for_agent(
+                session, profile, override_ids=override_ids
+            )
     # 平台知识库：智能体开了就按模式自动挂一条 Basic Memory MCP，无需在 MCP 页分配。
     if add_memory:
+        # 读取后才能识别的旧式手工 Basic Memory 形状也要在挂载前二次核对。
+        if any(s.required and agent_memory.is_memory_spec(s) for s in ctx.mcp_servers):
+            raise McpError("必需服务与 Basic Memory 冲突，请重新分配", status_code=409)
+        # 旧部署可能手工分配过 Basic Memory；平台知识库启用时以平台这份为准，
+        # 按 is_memory_spec（slug 或真实命令特征）过滤，不只按名字删除。
+        ctx.mcp_servers = [
+            spec for spec in ctx.mcp_servers if not agent_memory.is_memory_spec(spec)
+        ]
         if not definition.capabilities.mcp:
             warnings.append(
                 f"「{profile.name}」启用了知识库，但内核 {definition.name} 不支持 MCP，本轮未挂载。"
             )
+        elif not memory_candidates:
+            warnings.append(
+                f"知识库未挂载：内核「{definition.name}」不支持 Basic Memory 所需的 MCP 传输方式。"
+            )
         else:
             try:
                 await agent_memory.ensure_project(profile)
-                memory = await agent_memory.memory_spec(profile)
+                memory = await agent_memory.memory_spec(
+                    profile, allowed_transports=memory_candidates
+                )
             except memory_settings.MemoryNotInstalledError as exc:
                 warnings.append(f"知识库未挂载：{exc}")
             except memory_settings.MemorySettingsError as exc:
                 warnings.append(f"知识库项目准备失败，本轮未挂载：{exc}")
             else:
-                # 旧部署可能手工分配过 Basic Memory；平台知识库启用时以平台这份为准。
-                if any(s.required and agent_memory.is_memory_spec(s) for s in ctx.mcp_servers):
-                    raise McpError("必需服务与 Basic Memory 冲突，请重新分配", status_code=409)
-                ctx.mcp_servers = [
-                    spec for spec in ctx.mcp_servers if not agent_memory.is_memory_spec(spec)
-                ]
+                if memory.transport not in memory_candidates:
+                    raise McpError(
+                        "知识库返回的 MCP 协议不在本轮允许的候选范围内", status_code=409
+                    )
                 ctx.mcp_servers.append(memory)
     if internal_task_card:
         # 用户若恰好建了同名服务器，内部能力优先（配置里的键会互相覆盖）。
@@ -2568,19 +3097,42 @@ async def prepare_mcp_home(
             spec for spec in ctx.mcp_servers if spec.slug != INTERNAL_TASK_CARD_SLUG
         ]
         ctx.mcp_servers.append(_task_card_spec())
-    def render_mount() -> McpMount | None:
+    def render_mount(specs: Sequence[McpServerSpec] | None = None) -> McpMount | None:
+        # 剔除可选项后重渲染时，先按剩余项更新本轮清单，保证写入与计划一致；
+        # 渲染返回 None 时清空清单，不能把剩余项当成已挂载。
+        if specs is not None:
+            ctx.mcp_servers = list(specs)
         try:
-            return definition.mcp_mount(ctx)
+            result = definition.mcp_mount(ctx)
         except Exception:
             # 配置渲染可能在异常中携带整份含密配置，不能直接传给接口。
             raise McpError("生成内核 MCP 配置失败，请检查服务配置", status_code=409) from None
+        if result is None and specs is not None:
+            ctx.mcp_servers = []
+        return result
+
+    def home_may_hold_old_files(home_name: str) -> bool:
+        """隔离目录里是否可能残留上一轮配置（无法安全读取时按可能残留处理）。"""
+        if ctx.home_dir:
+            candidate = Path(ctx.home_dir)
+        else:
+            previous_scope = scope_id or getattr(conversation, "id", None)
+            if not previous_scope:
+                return False
+            candidate = home_for(previous_scope, home_name)
+        try:
+            if not candidate.exists() or candidate.is_symlink():
+                return False
+            return any(candidate.iterdir())
+        except OSError:
+            return True
 
     mount = render_mount()
     if mount is None:
         if internal_task_card:
-            ctx.mcp_servers = [
-                spec for spec in ctx.mcp_servers if spec.slug != INTERNAL_TASK_CARD_SLUG
-            ]
+            raise McpError(
+                "内核没有可写入的 MCP 配置位置，任务进度卡无法挂载", status_code=409
+            )
         if any(spec.required for spec in ctx.mcp_servers):
             # 必需项没有落点 = 这一轮的必用服务起不来：明确失败，不降级成告警。
             raise McpError(
@@ -2592,6 +3144,18 @@ async def prepare_mcp_home(
         elif ctx.mcp_servers:
             warnings.append(f"内核「{definition.name}」没有 MCP 配置位置，本轮未挂载共享服务。")
         return warnings
+    mount, ctx.mcp_servers, mount_warnings = _audit_mount_and_rerender(
+        ctx.mcp_servers,
+        mount,
+        label="内核 MCP 配置",
+        render_mount=render_mount,
+        must_mount=frozenset({INTERNAL_TASK_CARD_SLUG}) if internal_task_card else frozenset(),
+        has_old_files=home_may_hold_old_files(mount.home_name),
+    )
+    warnings.extend(mount_warnings)
+    if mount is None:
+        return warnings
+    _reject_bridge_secrets_in_files(ctx.mcp_servers, mount, label="内核 MCP 配置")
     # 内置服务器已分配但参数没填：提前提示，别等模型调用工具时才撞墙。
     # 只有真的分配了服务器才查库（没分配时不必多一次 SELECT，运行链路保持轻）；
     # 单测会以 ``None`` 会话 / 资料直接调这个函数（只验证物化计划），这里也跳过提示。
@@ -2603,8 +3167,12 @@ async def prepare_mcp_home(
     # 技能物化（prepare_skill_home）已经定过目录时以它为准。只写工作目录的内核
     # （例如 Gemini CLI）不需要这个目录，凭空建一个空目录会被 note_fresh_home
     # 误判成「新家」而清掉会话。
-    required_cli = definition.runtime == Runtime.CLI and any(s.required for s in ctx.mcp_servers)
-    if required_cli and (
+    # 受管凭据包含必需独立身份与可选的本机桥接票据：即便本轮全是可选桥，
+    # 也必须有隔离目录内的受管落点与写入保护（required 语义本身不变）。
+    managed_cli = definition.runtime == Runtime.CLI and any(
+        s.required or s.managed_bridge for s in ctx.mcp_servers
+    )
+    if managed_cli and (
         not mount.files
         or (not mount.sensitive_files and not mount.secret_free_files)
         or mount.workspace_files
@@ -2633,12 +3201,29 @@ async def prepare_mcp_home(
                     spec.env["CODA_TASK_CARD_HOME"] = str(home)
             # 上面改了 env，配置内容需要按新值重新渲染一次。
             refreshed = render_mount()
-            if refreshed is None and any(s.required for s in ctx.mcp_servers):
-                raise McpError("任务卡配置更新后必需服务无法挂载", status_code=409)
-            mount = refreshed or mount
+            if refreshed is None:
+                raise McpError("任务卡配置更新后无法重新生成配置", status_code=409)
+            mount, ctx.mcp_servers, refresh_warnings = _audit_mount_and_rerender(
+                ctx.mcp_servers,
+                refreshed,
+                label="任务进度卡配置",
+                render_mount=render_mount,
+                must_mount=frozenset({INTERNAL_TASK_CARD_SLUG}),
+                has_old_files=home_may_hold_old_files(refreshed.home_name),
+            )
+            warnings.extend(refresh_warnings)
+            if mount is None:
+                raise McpError("任务卡配置更新后无法挂载", status_code=409)
+            _reject_bridge_secrets_in_files(
+                ctx.mcp_servers, mount, label="任务进度卡配置"
+            )
         first_run = not home.exists()
         if home.is_symlink():
             raise McpError("隔离目录不能是软链接，请检查运行配置", status_code=409)
+        # 与技能物化一致：在写入（可能失败）之前先记录新家导致的会话失效并落持久标记，
+        # 确保物化中途失败、回滚或取消时不会恢复已经物理失效的旧会话（R4d）。
+        ctx.home_dir = str(home)
+        fresh_warnings = note_fresh_home(ctx, first_run=first_run)
         warnings += ensure_home(home)
         # 含密产物走**受管写入**：私有临时文件 + 校验 + 原子替换，并登记进本轮清理记录。
         # 普通配置照旧（写完改权限、失败只告警）。
@@ -2649,7 +3234,7 @@ async def prepare_mcp_home(
         secret_files = {
             rel: content for rel, content in mount.files.items() if rel in sensitive
         }
-        if required_cli and (
+        if managed_cli and (
             not mount.files
             or (not sensitive and not mount.secret_free_files)
             or mount.workspace_files
@@ -2657,7 +3242,7 @@ async def prepare_mcp_home(
             raise McpError("重渲染后缺少安全的身份配置落点，拒绝启动", status_code=409)
         if plain_files and any(
             value in content
-            for spec in ctx.mcp_servers if spec.required
+            for spec in ctx.mcp_servers if spec.required or spec.managed_bridge
             for value in mcp_secret_values(spec.env, spec.headers, spec.url)
             for content in plain_files.values()
         ):
@@ -2674,24 +3259,28 @@ async def prepare_mcp_home(
                 home,
                 plain_files,
                 label="内核配置",
-                strict=bool(required_cli and mount.secret_free_files),
+                strict=bool(managed_cli and mount.secret_free_files),
+                guard_existing=True,
             )
             if secret_files:
                 assert cleanup is not None
                 warnings += mcp_secrets.write_managed_files(
                     home, secret_files, record=cleanup
                 )
-        ctx.home_dir = str(home)
-        warnings += note_fresh_home(ctx, first_run=first_run)
+        warnings += fresh_warnings
     elif internal_task_card:
-        # 该内核只把 MCP 配置写进工作目录、没有隔离家目录：内部 server 无处安放。
-        ctx.mcp_servers = [
-            spec for spec in ctx.mcp_servers if spec.slug != INTERNAL_TASK_CARD_SLUG
-        ]
+        # 该内核只把 MCP 配置写进工作目录、没有隔离家目录：任务卡令牌无处安放。
+        raise McpError(
+            "任务进度卡需要内核隔离家目录，但当前内核没有可用的隔离配置目录",
+            status_code=409,
+        )
     if mount.workspace_files:
         if ctx.workspace_dir:
             warnings += _write_files(
-                Path(ctx.workspace_dir), mount.workspace_files, label="项目配置"
+                Path(ctx.workspace_dir),
+                mount.workspace_files,
+                label="项目配置",
+                guard_existing=True,
             )
         else:
             warnings.append("这个内核的 MCP 配置要写进工作目录，但本轮没有工作目录，已跳过")
@@ -2704,12 +3293,15 @@ def _write_files(
     *,
     label: str,
     strict: bool = False,
+    guard_existing: bool = False,
 ) -> list[str]:
     """把「相对路径 → 内容」写进某个目录（内容可能含密钥，一律收紧权限）。
 
     ``strict=True`` 用于「落盘文件承载必需独立身份配置」的场景：路径不安全、任一级
     包含软链接或写入失败时**直接抛错**（409 / 500），绝不静默降级成告警后带着缺失或
     旧配置启动。普通配置保持默认 ``strict=False``：写完改权限、失败只告警。
+    ``guard_existing=True``：普通配置写失败时如果目标文件本来存在（可能残留旧服务配置），
+    同样阻止启动，避免内核加载上一轮的旧 MCP 配置。
     """
     warnings: list[str] = []
     for relative, content in (files or {}).items():
@@ -2720,6 +3312,9 @@ def _write_files(
             warnings.append(f"{label}的写入路径不安全，已跳过：{relative}")
             continue
         target = base / target_rel
+        # 先记录「写入前是否已存在」，不要放进 try 里靠 locals() 取：那样多文件循环时
+        # 前一个文件的 existed=True 会串到后一个文件，把「新文件首写失败」误判成「旧配置残留」。
+        existed = target.exists() or target.is_symlink()
         if strict:
             # 检查 base 到目标路径各级及目标文件本身是否存在软链接。
             current = base
@@ -2739,6 +3334,13 @@ def _write_files(
             if strict:
                 raise McpError(
                     f"写入{label}失败，请检查隔离目录权限与磁盘空间", status_code=500
+                ) from None
+            if guard_existing and (
+                existed or target.exists() or target.is_symlink()
+            ):
+                raise McpError(
+                    f"写入{label}失败且旧配置可能残留，已阻止启动，请检查隔离目录权限与磁盘空间",
+                    status_code=500,
                 ) from None
             warnings.append(f"写入{label} {relative} 失败：{exc}")
     return warnings

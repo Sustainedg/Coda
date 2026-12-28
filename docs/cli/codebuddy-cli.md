@@ -104,6 +104,9 @@ codebuddy -p "提示词" \
   项目级：`<workspace>/.mcp.json`。
 - 严格仅分配：`--mcp-config <file> --strict-mcp-config`，与 Claude Code 同名同义，
   `mcp_mount()` 照抄 claude 适配器的写法。
+- 能力声明：共享 / 无鉴权支持三种传输，独立身份仅 HTTP + Bearer `supported`
+  （磁盘零明文环境变量占位符）；本机受管桥入口尚无真机证据，保持 `unknown`；
+  `mounted_names` 从生成的配置对象上报。
 
 ### 2.6 鉴权与模型路由（平台适配的核心差异点）
 

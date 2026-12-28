@@ -146,6 +146,9 @@ qwen -p "" -o stream-json --approval-mode yolo
   工具也不会注册。
 - `--disable-mcp-server <name>` 实测**不生效**（init 列表里仍显示）——不要用它做隔离。
 - `qwen mcp add/remove/list` 子命令存在（管理本机配置），平台不用它，直接物化文件。
+- 能力声明：目前只有配置写入证据，共享 / 无鉴权与独立身份组合均标 `unknown`
+  （保留原生兼容尝试并提示未验证；独立身份仍被拒绝）；`mounted_names` 从生成的 JSON
+  配置对象上报。本机受管桥入口未验证，保持 `unknown`。
 
 ### 2.6 鉴权与模型路由（本方案的核心差异点）
 

@@ -5,16 +5,22 @@
  * 它绑定的智能体决定 —— 但**技能与 MCP** 支持协作专属的临时分配（`skill_ids` / `mcp_ids`）：
  * 方便某个协作任务临时给岗位增减技能，而不动智能体页面的常规配置。
  */
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { CollabSelection } from './CollabCanvas'
 import { AgentAvatar } from './AgentAvatar'
 import { SettingsIcon } from './Icons'
 import { SkillPicker } from './SkillPicker'
-import { McpPicker } from './McpPicker'
+import { McpPicker, McpRoutePreviewNotice } from './McpPicker'
 import { Modal } from './Modal'
 import { ACTIONS, DUTIES, EDGE_KINDS, SCOPES, isWarningIssue, type TeamDraft } from '../lib/collabDraft'
-import { assignableCollabMcp, invalidCollabMcpIds } from '../lib/mcpBindings'
+import {
+  assignableCollabMcp,
+  invalidCollabMcpIds,
+  mcpRouteStatus,
+  routePreviewServerState,
+  useMcpRoutePreview,
+} from '../lib/mcpBindings'
 import type {
   CollabBudget, CollabEdge, CollabEdgeKind, CollabIssue, CollabNode,
   CollabWorkspaceScope, CollabDuty as Duty, AgentProfile, AgentType, Skill, McpServer,
@@ -344,6 +350,49 @@ function NodeOverridesSection({
   const skillIds = node.skill_ids ?? null
   const mcpIds = node.mcp_ids ?? null
   const invalidMcp = invalidCollabMcpIds(mcpIds, mcpServers, agent)
+  // 选择器里保留已选但当前不可选的服务器，便于用户取消；不自动改写为别的身份。
+  const pickerServers = useMemo(() => {
+    if (!agent) return []
+    const ids = new Set(assignableMcp.map((server) => server.id))
+    const byId = new Map(mcpServers.map((server) => [server.id, server]))
+    for (const id of mcpIds ?? []) {
+      if (byId.has(id)) ids.add(id)
+    }
+    return mcpServers.filter((server) => ids.has(server.id))
+  }, [agent, assignableMcp, mcpIds, mcpServers])
+  const previewPairs = useMemo(() => {
+    if (!agent) return []
+    const ids = new Set<string>()
+    for (const server of pickerServers) ids.add(server.id)
+    const known = new Set(mcpServers.map((server) => server.id))
+    for (const id of mcpIds ?? []) {
+      if (known.has(id)) ids.add(id)
+    }
+    return [...ids].map((id) => ({ type_id: agent.type_id, mcp_server_id: id }))
+  }, [agent, mcpIds, mcpServers, pickerServers])
+  const serversFingerprint = useMemo(
+    () =>
+      mcpServers
+        .map(
+          (server) =>
+            `${server.id}:${server.enabled ? 1 : 0}:${server.available ? 1 : 0}:` +
+            `${server.transport}:${server.auth_mode}:${server.endpoint_revision}:` +
+            `${server.type_id ?? ''}`,
+        )
+        .join('|'),
+    [mcpServers],
+  )
+  const routePreview = useMcpRoutePreview(previewPairs, {
+    enabled: Boolean(agent),
+    refreshKey:
+      `${agent?.id ?? ''}|${agent?.type_id ?? ''}|${agent?.mcp_revision ?? 0}|` +
+      `${serversFingerprint}`,
+  })
+  const routePreviewState = routePreviewServerState(
+    routePreview,
+    agent?.type_id,
+    pickerServers.map((server) => server.id),
+  )
   const nameOf = (id: string) =>
     matchingSkills.find((skill) => skill.id === id)?.name
     ?? mcpServers.find((server) => server.id === id)?.name
@@ -461,10 +510,59 @@ function NodeOverridesSection({
                 </div>
               )}
               {mcpIds !== null && mcpIds.length > 0 && (
+                <div className="stack" style={{ gap: 4, marginTop: 4 }}>
+                  {mcpIds
+                    .map((id) => {
+                      const item = agent?.type_id
+                        ? routePreview.get(agent.type_id, id)
+                        : null
+                      return { id, status: mcpRouteStatus(item) }
+                    })
+                    .filter((entry) => entry.status && !entry.status.canAdd)
+                    .map(({ id, status }) => (
+                      <span
+                        key={`route-${id}`}
+                        className={`mcp-bind-issue ${status?.blocked ? 'err' : 'warn'}`}
+                      >
+                        「{nameOf(id)}」{status?.label}：{status?.reason}（可移除，不会自动改写）
+                      </span>
+                    ))}
+                </div>
+              )}
+              <McpRoutePreviewNotice
+                loading={routePreview.loading}
+                error={routePreview.error}
+                retry={routePreview.retry}
+              />
+              {mcpIds !== null && mcpIds.length > 0 && (
                 <div className="row wrap" style={{ gap: 5, marginTop: 6 }}>
-                  {mcpIds.map((id) => (
-                    <span className="pill" key={id}>
-                      🔌 {nameOf(id)}
+                  {mcpIds.map((id) => {
+                    const item = agent?.type_id
+                      ? routePreview.get(agent.type_id, id)
+                      : null
+                    const status = mcpRouteStatus(item)
+                    const routeLabel = status
+                      ? status.label !== '预计直连'
+                        ? ` · ${status.label}`
+                        : ''
+                      : routePreview.loading
+                        ? ' · 正在检查'
+                        : routePreview.error
+                          ? ' · 未能检查'
+                          : ''
+                    return (
+                    <span
+                      className={`pill${
+                        status && !status.canAdd
+                          ? ' err'
+                          : status?.unverified || routePreview.error
+                            ? ' warn'
+                            : ''
+                      }`}
+                      key={id}
+                      title={status?.reason ?? (routePreview.error ?? undefined)}
+                    >
+                      🔌 {nameOf(id)}{routeLabel}
                       <button
                         type="button"
                         className="btn ghost sm"
@@ -474,7 +572,8 @@ function NodeOverridesSection({
                         ✕
                       </button>
                     </span>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
             </div>
@@ -516,9 +615,10 @@ function NodeOverridesSection({
           }
         >
           <McpPicker
-            servers={assignableMcp}
+            servers={pickerServers}
             selected={mcpIds ?? []}
             onChange={(next) => onPatch({ mcp_ids: next })}
+            routePreview={routePreviewState}
           />
         </Modal>
       )}

@@ -71,6 +71,9 @@ class McpServerSpec:
     #: 不能降级成「模型正常回答但没有工具」。身份级连接一律是必需项。
     #: **不**序列化进内核协议（它只是平台内部的语义）。
     required: bool = False
+    #: 这是本轮由本机受管桥生成的**内核侧规格**（可选旧 SSE 服务的转换入口）：
+    #: 只写进内核配置与子进程环境变量，不代表服务表里的原始传输方式。
+    managed_bridge: bool = False
 
     @property
     def source_id(self) -> str | None:
@@ -109,6 +112,10 @@ class McpMount:
     #: 声明为 ``True`` 后框架仍会对全部落盘文件做逐字节明文密钥扫描，
     #: 一旦发现泄露立刻 409 阻断写入（零信任兜底不降级）。
     secret_free_files: bool = False
+    #: 原始 slug → 实际写进内核配置的键名（或等价标识）。
+    #: 空字典表示本轮没有写入任何服务；``None`` 表示适配器尚未上报（过渡期，
+    #: 框架无法据此核实挂载结果，不能当成「已核实」）。
+    mounted_names: dict[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,14 +144,30 @@ def plan_required_http_env(specs: Iterable[McpServerSpec]) -> RequiredHttpEnvPla
 
     仅按 ``required=True`` 且 ``transport == "http"`` 的服务器顺序编号，
     不受可选服务（任务进度卡、Basic Memory、共享服务）增删的影响；
+    由本机受管桥生成的**可选**内核侧规格（``managed_bridge=True``）使用独立
+    命名空间 ``CODA_MCP_BRIDGE_<idx>`` / ``CODA_MCP_BRIDGE_HEADER_<idx>_<hidx>``，
+    不与身份凭据编号互相影响；
     ``mcp_mount`` 与 ``build_invocation`` 各自调用本函数可得到完全一致的变量名。
     """
     bearer_vars: dict[str, str] = {}
     header_vars: dict[str, dict[str, str]] = {}
     env_values: dict[str, str] = {}
     required_index = 0
+    bridge_index = 0
     for spec in specs or ():
-        if not spec.required or spec.transport != "http":
+        if spec.transport != "http":
+            continue
+        if spec.required:
+            prefix = "CODA_MCP_BEARER"
+            header_prefix = "CODA_MCP_HEADER"
+            index = required_index
+            required_index += 1
+        elif getattr(spec, "managed_bridge", False):
+            prefix = "CODA_MCP_BRIDGE"
+            header_prefix = "CODA_MCP_BRIDGE_HEADER"
+            index = bridge_index
+            bridge_index += 1
+        else:
             continue
         header_index = 0
         for key, raw_value in (spec.headers or {}).items():
@@ -154,17 +177,16 @@ def plan_required_http_env(specs: Iterable[McpServerSpec]) -> RequiredHttpEnvPla
             if key.lower() == "authorization":
                 scheme, sep, rest = value.partition(" ")
                 if sep and scheme.lower() == "bearer" and rest.strip():
-                    var = f"CODA_MCP_BEARER_{required_index}"
+                    var = f"{prefix}_{index}"
                     bearer_vars[spec.slug] = var
                     # 内核拿环境变量自己拼 ``Bearer `` 前缀：这里必须存**裸令牌**，
                     # 否则请求头会变成 ``Bearer Bearer <token>`` 导致 401。
                     env_values[var] = rest.strip()
                     continue
-            var = f"CODA_MCP_HEADER_{required_index}_{header_index}"
+            var = f"{header_prefix}_{index}_{header_index}"
             header_vars.setdefault(spec.slug, {})[key] = var
             env_values[var] = value
             header_index += 1
-        required_index += 1
     return RequiredHttpEnvPlan(
         bearer_vars=bearer_vars,
         header_vars=header_vars,
@@ -292,6 +314,22 @@ def to_json_servers(
     return {spec.slug: to_json_entry(spec, env_plan=env_plan) for spec in specs}
 
 
+def to_json_servers_with_names(
+    specs: Iterable[McpServerSpec], *, env_plan: RequiredHttpEnvPlan | None = None
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """与 :func:`to_json_servers` 同源，同时返回「原始 slug → 实际配置键」映射。
+
+    适配器从**同一个生成循环**里得到挂载映射，避免事后照抄输入列表。
+    """
+    servers: dict[str, dict[str, Any]] = {}
+    names: dict[str, str] = {}
+    for spec in specs:
+        key = spec.slug
+        servers[key] = to_json_entry(spec, env_plan=env_plan)
+        names[spec.slug] = key
+    return servers, names
+
+
 def to_json_entry(
     spec: McpServerSpec, *, env_plan: RequiredHttpEnvPlan | None = None
 ) -> dict[str, Any]:
@@ -328,6 +366,18 @@ def to_json_config(
         json.dumps({key: to_json_servers(specs, env_plan=env_plan)}, ensure_ascii=False, indent=2)
         + "\n"
     )
+
+
+def to_json_config_with_names(
+    specs: Iterable[McpServerSpec],
+    *,
+    key: str = "mcpServers",
+    env_plan: RequiredHttpEnvPlan | None = None,
+) -> tuple[str, dict[str, str]]:
+    """生成 JSON 配置文本，并返回原始 slug → 实际配置键的映射。"""
+    servers, names = to_json_servers_with_names(specs, env_plan=env_plan)
+    text = json.dumps({key: servers}, ensure_ascii=False, indent=2) + "\n"
+    return text, names
 
 
 def render_toml_servers(

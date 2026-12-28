@@ -38,10 +38,12 @@ from ..base import (
     ConfigField,
     FieldType,
     Invocation,
+    McpBridgeContext,
     McpCompatibility,
     Runtime,
     RuntimeAccount,
     RuntimeProvisioner,
+    declared_mcp_compatibility,
 )
 from ..events import (
     AgentEvent,
@@ -63,6 +65,7 @@ from ..mcp import (
     parse_json_servers,
     plan_required_http_env,
     to_json_config,
+    to_json_config_with_names,
 )
 from ..registry import register_agent
 from ..skills import (
@@ -687,23 +690,40 @@ class CodeBuddyCliAgent(AgentDefinition):
         # 必需 HTTP 服务器的身份令牌只以 ``${CODA_MCP_BEARER_n}`` 占位符出现在配置文件里，
         # 明文由 build_invocation 注入子进程环境变量：磁盘上不留一个令牌字符。
         plan = plan_required_http_env(ctx.mcp_servers)
+        content, mounted = to_json_config_with_names(ctx.mcp_servers, env_plan=plan)
         return McpMount(
             home_name="codebuddy-home",
-            files={_MCP_FILE: to_json_config(ctx.mcp_servers, env_plan=plan)},
+            files={_MCP_FILE: content},
             notes=notes,
-            secret_free_files=any(spec.required for spec in ctx.mcp_servers),
+            secret_free_files=any(spec.required or spec.managed_bridge for spec in ctx.mcp_servers),
+            mounted_names=mounted,
         )
 
-    def mcp_compatibility(self, transport: str, auth_mode: str) -> McpCompatibility:
+    def mcp_compatibility(
+        self,
+        transport: str,
+        auth_mode: str,
+        *,
+        bridge_context: McpBridgeContext | None = None,
+    ) -> McpCompatibility:
         """CodeBuddy CLI 支持 HTTP + Bearer 独立身份（环境变量展开，磁盘零明文）。"""
         base = super().mcp_compatibility(transport, auth_mode)
-        if base.status == "unsupported" or auth_mode in ("shared", "none"):
+        if base.status == "unsupported":
             return base
-        if transport == "http":
-            return McpCompatibility("supported")
-        return McpCompatibility(
-            "unknown",
-            f"CodeBuddy CLI 还没有验证过「{transport} + 独立身份」的组合",
+        if bridge_context is not None:
+            return McpCompatibility(
+                "unknown",
+                "CodeBuddy CLI 尚未验证本机受管 HTTP 入口",
+            )
+        return declared_mcp_compatibility(
+            self.name,
+            transport,
+            auth_mode,
+            shared_supported=("stdio", "http", "sse"),
+            identity_supported=("http",),
+            identity_reason=(
+                f"CodeBuddy CLI 还没有验证过「{transport} + 独立身份」的组合"
+            ),
         )
 
     # -- 构造启动命令 --------------------------------------------------------

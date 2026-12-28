@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,6 +39,7 @@ from ..runtime.profile_snapshot import conversation_profile
 from ..runtime.service import (
     DEFAULT_TITLE,
     ConfigurationError,
+    abort_prepared,
     new_conversation,
     pick_default_profile,
     prepare_run,
@@ -756,7 +758,13 @@ async def send_message(
         )
     except ConfigurationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    start_run(prepared)
+    try:
+        start_run(prepared)
+    except BaseException as exc:
+        await abort_prepared(
+            prepared, cancelled=isinstance(exc, asyncio.CancelledError)
+        )
+        raise
     # 这是这条对话的第一句话：丢一个后台任务用「设置」里指定的智能体把标题概括得更准
     # （临时标题已经在 prepare_run 里按首行写好，真跑不出来也不影响使用）。
     if prepared.title_pending:
@@ -777,7 +785,13 @@ async def regenerate(
         )
     except ConfigurationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    start_run(prepared)
+    try:
+        start_run(prepared)
+    except BaseException as exc:
+        await abort_prepared(
+            prepared, cancelled=isinstance(exc, asyncio.CancelledError)
+        )
+        raise
     return _stream_prepared(prepared)
 
 

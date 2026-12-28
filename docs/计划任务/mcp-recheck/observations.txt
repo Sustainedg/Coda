@@ -1,0 +1,29 @@
+—— mountcheck.py
+render inputs [['keep', 'omit'], ['keep']] final context ['keep'] written count 1
+—— reproduce.py
+instructs bm_search: True mounted: 0 warnings ['知识库项目准备失败，本轮未挂载：共享知识库 HTTP 服务未启动，且当前内核不支持 stdio 连接']
+after release during init 200 left sessions: 1 closed: False
+—— edges.py
+R8 建连超时设为 0.1 秒，已收 GET 并等 0.55 秒，任务是否结束 False
+R3b 上下文 ['keep'] 磁盘 old ['内核没有写入可选的 MCP 服务「omit」（omit），已从本轮剔除']
+补充检查 停用共享项经过 resolve_bindings 后的选择数 0 保留数 0 告警 []
+—— positive.py
+R6 对照组 {'jsonrpc': '2.0', 'id': 1, 'result': {'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'coda-mcp-bridge', 'version': '1'}}}
+notifications/initialized 202
+tools/list 200 {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"只读回显文本","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}
+tools/call 200 {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"echo:复审"}]}}
+DELETE 204 剩余会话 0
+codex-cli 0.180.0-alpha.5.1
+—— check.py
+tools: [('bridge', []), ('direct', ['echo'])]
+bridge: [('initialize', '2025-06-18', 200, '不支持的 MCP 协议版本')]
+mock upstream calls: []
+R1 pages/AgentEditPage.tsx { before: true, after: false, len: 0, canSave: true }
+R1 mobile/pages/MobileAgentEditPage.tsx { before: true, after: false, len: 0, canSave: true }
+R2 claude-code claude-code true
+R2 request ["p1",[{"mcp_server_id":"A","identity_id":null},{"mcp_server_id":"B","identity_id":null}],1,false]
+R5 409 [
+  { mcpServerId: 'A', identityId: null },
+  { mcpServerId: 'C', identityId: null }
+] [] true
+R5 requests [["p1",[],1,false],["p1",[],2,false]]

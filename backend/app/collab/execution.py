@@ -36,10 +36,11 @@ from ..runtime.mcp_execution import (
     McpScope,
     McpSelection,
     build_scope,
+    mounted_memory_turn,
     resolve_bindings,
 )
 from ..runtime.runner import stream_run
-from ..runtime.skills import prepare_skill_home
+from ..runtime.skills import prepare_skill_home, system_prompt_with_skill_index
 from ..settings import get_settings
 from .graph import budget_from_storable, effective_workspace_scope
 from .schemas import NodeSpec, WorkspaceScope
@@ -380,6 +381,7 @@ async def _build_context(
     node: NodeSpec | None = None,
     scope: McpScope | None = None,
     cleanup: mcp_secrets.CleanupRecord | None = None,
+    bridge_timeout_seconds: float | None = None,
 ) -> tuple[AgentContext, list[str]]:
     """组装一次运行的上下文，并把分配到的技能与 MCP 物化进该内核的隔离目录。
 
@@ -421,11 +423,16 @@ async def _build_context(
         )
     except McpError as exc:
         raise StepError(f"节点「{node_name}」的知识库配置无效：{exc}") from None
-    knowledge_notice = knowledge_base.turn_notice(profile, memory_turn)
+    # 知识库提示先只带已确认的 Memora；Basic Memory 等真实挂载完成后再决定（R4）。
+    provisional_notice = (
+        knowledge_base.turn_notice(profile, memory_turn)
+        if knowledge_base.uses_memora(profile)
+        else None
+    )
     # 统一拼装（核心记忆 + 用户偏好 + 人格 + 凭据说明，见 app.persona）：与对话域同一份，
     # 协作节点天然带着各自智能体的记忆（协作 C5「不共享记忆」指不共享对话历史，两者不冲突）。
     system_prompt = compose_system_prompt(
-        profile, resolved.credentials, knowledge_notice=knowledge_notice
+        profile, resolved.credentials, knowledge_notice=provisional_notice
     )
     if system_prompt and not definition.capabilities.native_system_prompt:
         # 适配器不接受独立人格参数时，把人格折进这一轮的输入（同对话链路的做法）
@@ -453,6 +460,7 @@ async def _build_context(
         history=list(history or []),
         prompt=text,
     )
+    ctx.mcp_bridge_timeout_seconds = bridge_timeout_seconds
     # 技能与 MCP 共用一个「家」：先物化技能定下 home_dir，MCP 再复用它（顺序不能反）。
     # 协作专属分配（node.skill_ids / node.mcp_ids 非 None）在这条路径上覆盖默认来源。
     # 独立身份可能写入按轮独立的凭据：同一 profile 同一通道并行时要追加本次准备的
@@ -474,6 +482,20 @@ async def _build_context(
         # 物化 / 受限读取 / 含密写入失败都要转成 StepError（带节点名与安全原因）；
         # 绝不能把原始 McpError 抛到 engine（那里只捕获 StepError，会把步骤卡死）。
         raise StepError(f"节点「{node_name}」的 MCP 连接准备失败：{exc}") from None
+    # 按最终实际挂载结果决定知识库提示，并同步到本轮系统提示 / 折叠文本。
+    final_memory = mounted_memory_turn(profile, ctx.mcp_servers, memory_turn)
+    knowledge_notice = knowledge_base.turn_notice(profile, final_memory)
+    system_prompt = system_prompt_with_skill_index(
+        compose_system_prompt(
+            profile, resolved.credentials, knowledge_notice=knowledge_notice
+        ),
+        ctx.skill_index_prompt,
+    )
+    if system_prompt and not definition.capabilities.native_system_prompt:
+        text = f"[system]\n{system_prompt}\n\n{prompt}"
+        system_prompt = None
+    ctx.system_prompt = system_prompt
+    ctx.prompt = text
     return ctx, warnings
 
 
@@ -505,6 +527,7 @@ async def prepare_step(
         scenario=McpScenario.COLLAB_STEP,
         step_id=step_id,
     )
+    budget = budget_from_storable(run.budget)
     # 范围只由后端构造（在 _resolve_profile 里已建好）：运行归属来自 CollabRun.owner_id，
     # 执行者取实际 profile；本次准备的 execution_id 与清理记录保持一致。
     scope = resolved.mcp_scope
@@ -519,6 +542,11 @@ async def prepare_step(
             node=node,
             scope=scope,
             cleanup=cleanup,
+            bridge_timeout_seconds=(
+                float(budget.step_timeout_seconds)
+                if budget.step_timeout_seconds > 0
+                else None
+            ),
         )
     except BaseException:
         await release_prepared_record(cleanup)
@@ -530,9 +558,7 @@ async def prepare_step(
         ctx=ctx,
         workspace=resolved.cwd,
         scope=resolved.scope,
-        step_timeout_seconds=_runner_step_timeout(
-            budget_from_storable(run.budget).step_timeout_seconds
-        ),
+        step_timeout_seconds=_runner_step_timeout(budget.step_timeout_seconds),
         warnings=warnings,
         cleanup=cleanup,
     )
@@ -558,6 +584,7 @@ async def prepare_chat(
     resolved = await _resolve_profile(
         session, run=run, node=node, scenario=McpScenario.COLLAB_CHAT
     )
+    budget = budget_from_storable(run.budget)
     scope = resolved.mcp_scope
     assert scope is not None
     cleanup = mcp_secrets.CleanupRecord(execution_id=scope.execution_id)
@@ -570,6 +597,11 @@ async def prepare_chat(
             node=node,
             scope=scope,
             cleanup=cleanup,
+            bridge_timeout_seconds=(
+                float(budget.step_timeout_seconds)
+                if budget.step_timeout_seconds > 0
+                else None
+            ),
         )
     except BaseException:
         await release_prepared_record(cleanup)
@@ -605,7 +637,14 @@ async def stream_step(prepared: PreparedStep, handle: ActiveRun) -> AsyncIterato
 
 async def release_prepared_record(record: mcp_secrets.CleanupRecord | None) -> None:
     """清理一份含密产物清理记录（幂等；失败只告警，不覆盖原异常或取消）。"""
-    if record is None or record.is_empty():
+    if record is None:
+        return
+    if record.bridge_lease_ids:
+        from ..runtime import mcp_bridge
+
+        await mcp_bridge.release_leases(record.bridge_lease_ids)
+        record.bridge_lease_ids.clear()
+    if record.is_empty():
         return
     if not record.home:
         record.files.clear()

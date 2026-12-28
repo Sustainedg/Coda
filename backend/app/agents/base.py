@@ -89,8 +89,9 @@ class McpCompatibility:
     * ``unsupported``：明确不支持（例如内核根本没有 MCP 能力）；
     * ``unknown``：还没验证过（例如尚未实测的 CLI 组合）。
 
-    ``unsupported`` 与 ``unknown`` **都**阻止新增绑定与运行，区别只在于
-    提示用户的话术。
+    三态只描述**原生能力**：独立身份或必需项遇到 ``unknown / unsupported``
+    仍拒绝新增绑定与运行；共享 / 无鉴权的 ``unknown`` 在适配器具备配置路径时
+    允许按升级前行为兼容尝试并给出未验证告警（见 ``runtime/mcp_routing.py``）。
     """
 
     status: str
@@ -102,6 +103,88 @@ class McpCompatibility:
 
     def to_dict(self) -> dict[str, Any]:
         return {"status": self.status, "reason": self.reason}
+
+
+@dataclass(frozen=True, slots=True)
+class McpBridgeContext:
+    """判定「本机受管 HTTP 入口」能力时的**无密**上下文。
+
+    只有适配器知道自己是否在某个系统 / 版本 / 启动模式下验证过：
+    * 配置能否隔离；
+    * 票据能否只经环境变量引用交付；
+    * 内核所在网络能否到达执行端回环监听；
+    * 续接会话时能否刷新端点。
+
+    平台不读取特定内核的 options 键，也不凭 ``http + identity`` 的结果推断；
+    缺少证据时适配器必须返回 ``unknown``。
+    """
+
+    os_name: str = ""
+    launch_mode: str | None = None
+    cli_version: str | None = None
+    capabilities: tuple[str, ...] = ("tools",)
+    #: 四个环境事实默认 False：没有证据一律按「无法保证」处理，适配器据此返回
+    #: unknown。平台只在能自证本机事实时（见 runtime/mcp.py:_bridge_context）才置 True。
+    isolation: bool = False
+    env_credential_delivery: bool = False
+    loopback_reachable: bool = False
+    resume_refresh: bool = False
+
+
+_MCP_TRANSPORT_LABELS = {
+    "stdio": "stdio",
+    "http": "Streamable HTTP",
+    "sse": "旧 SSE",
+}
+_MCP_AUTH_LABELS = {
+    "shared": "共享凭据",
+    "none": "无鉴权",
+    "identity": "独立身份",
+}
+
+
+def declared_mcp_compatibility(
+    name: str,
+    transport: str,
+    auth_mode: str,
+    *,
+    shared_supported: tuple[str, ...] = (),
+    shared_unsupported: tuple[str, ...] = (),
+    identity_supported: tuple[str, ...] = (),
+    shared_unsupported_reason: str | None = None,
+    identity_reason: str | None = None,
+) -> McpCompatibility:
+    """适配器显式声明组合能力的共享助手（叶子层纯函数）。
+
+    每个内核实际传哪些组合仍由适配器自己决定；框架层不维护内核名单。
+    """
+    transport_label = _MCP_TRANSPORT_LABELS.get(transport, transport)
+    auth_label = _MCP_AUTH_LABELS.get(auth_mode, auth_mode)
+    if auth_mode in ("shared", "none"):
+        if transport in shared_supported:
+            return McpCompatibility("supported")
+        if transport in shared_unsupported:
+            return McpCompatibility(
+                "unsupported",
+                shared_unsupported_reason
+                or f"内核「{name}」不支持「{transport_label} + {auth_label}」组合。",
+            )
+        return McpCompatibility(
+            "unknown",
+            f"内核「{name}」尚未验证「{transport_label} + {auth_label}」组合。",
+        )
+    if auth_mode == "identity":
+        if transport in identity_supported:
+            return McpCompatibility("supported")
+        return McpCompatibility(
+            "unknown",
+            identity_reason
+            or f"内核「{name}」尚未验证「{transport_label} + 独立身份」的组合。",
+        )
+    return McpCompatibility(
+        "unknown",
+        f"内核「{name}」尚未验证「{transport_label} + {auth_label}」组合。",
+    )
 
 
 @dataclass(slots=True)
@@ -362,11 +445,22 @@ class AgentContext:
     workspace_dir: str | None = None
     #: 多轮会话支持
     session_id: str | None = None
+    #: 本轮准备前对话持久化的主场会话 ID（仅对话主场运行填写）。用于区分
+    #: 「本轮主动要求新会话（重生成 / 重置）」与「隔离目录新建导致旧会话物理失效」；
+    #: 一次性召唤与协作运行保持 None，避免失效判断外溢。
+    persisted_session_id: str | None = None
+    #: 本轮是否因隔离目录重建而**明确失效**了原来持久化的会话 ID（R4c）。
+    #: 只有隔离层真正清掉一个非空会话时才置 True，不能从 session_id 为空反推
+    #: （一次性召唤等场景为空但不得影响主场会话）。
+    session_invalidated: bool = False
     #: 对话记录；注入给无法在服务端续接会话的智能体
     history: list[dict[str, str]] = field(default_factory=list)
     prompt: str = ""
     #: 智能体分配到的技能（框架按内核类型过滤后注入）
     skills: list[SkillSpec] = field(default_factory=list)
+    #: 适配器渲染的技能索引块（由技能物化阶段写入，**尚未**并入 system_prompt；
+    #: 运行层在拿到最终知识库提示后统一组合，避免任一阶段重新赋值把索引覆盖掉）。
+    skill_index_prompt: str | None = None
     #: 智能体分配到的 MCP 服务器（框架解密后注入；值不得写进提示词、日志或事件）
     mcp_servers: list[McpServerSpec] = field(default_factory=list)
     #: 框架物化好的内核隔离配置目录（技能与 MCP 共用同一个「家」）；
@@ -375,6 +469,9 @@ class AgentContext:
     #: 本轮是否挂了平台内部的任务进度卡 MCP server（由运行层在物化前设置）。
     #: 适配器据此只预允许这一个工具，避免非任务卡轮次也写权限配置。
     task_card_mcp: bool = False
+    #: 本轮受管桥接单次操作上限（秒）；协作步使用自己的预算，普通对话默认不传，
+    #: 由运行层按全局对话时限或桥接操作上限取较小值。
+    mcp_bridge_timeout_seconds: float | None = None
     #: 辅助运行（平台内部发起的一次性调用）：跳过技能索引、MCP 连接与工具，避免无谓的启动与 token。
     auxiliary: bool = False
     #: 可选的轨迹采集器（``None`` = 本轮没开调试，适配器零开销、零写库）。
@@ -784,26 +881,34 @@ class AgentDefinition(ABC):
         """
         return None
 
-    def mcp_compatibility(self, transport: str, auth_mode: str) -> McpCompatibility:
+    def mcp_compatibility(
+        self,
+        transport: str,
+        auth_mode: str,
+        *,
+        bridge_context: McpBridgeContext | None = None,
+    ) -> McpCompatibility:
         """这个内核能不能用「传输方式 + 认证模式」这一组合。
 
         这是**唯一**的能力判据：分配、换内核、运行与接口读模型都问它，
         不允许各处各维护一份内核清单。
 
-        默认口径：
-
-        * 内核没有 MCP 能力 → ``unsupported``；
-        * 共享（``shared``）与无鉴权（``none``）→ ``supported``（与升级前一致）；
-        * 独立身份（``identity``）→ ``unknown``：**没有实测过的组合不开放**。
-
-        适配器验证过某个组合后覆盖本方法即可（见 ``openai_harness.py``）。
+        默认口径：内核没有 MCP 能力 → ``unsupported``；其余未显式声明的组合
+        一律 ``unknown``（没有证据就不宣称支持）。各内置适配器覆盖本方法或用
+        :func:`declared_mcp_compatibility` 明确声明，避免基类变化让既有能力消失。
         """
         if not self.capabilities.mcp:
             return McpCompatibility("unsupported", f"内核「{self.name}」不支持 MCP")
-        if auth_mode in ("shared", "none"):
-            return McpCompatibility("supported")
+        if bridge_context is not None:
+            return McpCompatibility(
+                "unknown",
+                f"内核「{self.name}」尚未验证本机受管 HTTP 入口",
+            )
+        transport_label = _MCP_TRANSPORT_LABELS.get(transport, transport)
+        auth_label = _MCP_AUTH_LABELS.get(auth_mode, auth_mode)
         return McpCompatibility(
-            "unknown", f"内核「{self.name}」还没有验证过独立身份连接"
+            "unknown",
+            f"内核「{self.name}」尚未验证「{transport_label} + {auth_label}」组合。",
         )
 
 

@@ -26,7 +26,7 @@ openclaw agent --local --agent coda \
 | 人格 | 托管工作区 `SOUL.md`（核心记忆 + 用户偏好 + 人格）、`AGENTS.md`（运行约定）、`IDENTITY.md`；超长按段落截断（`soul_max_chars`） |
 | 目录分工 | `agents.entries.coda.workspace` = 托管区（bootstrap / 技能），`cwd` = 对话工作目录（工具真正读写处） |
 | 技能 | `SkillMount` 物化到 `<家>/workspace/skills`；`agents.entries.coda.skills` 白名单 + `skills.allowBundled=[]` + `extraDirs=[]`，严格仅分配 |
-| MCP | 只写分配到的 `mcp.servers`（stdio / streamable-http / sse）；`mcp.json` 是审计副本，`ctx.mcp_servers` 才是事实 |
+| MCP | 只写分配到的 `mcp.servers`（stdio / streamable-http / sse）；`mcp.json` 是审计副本，`ctx.mcp_servers` 才是事实；能力声明目前只有配置证据（标未验证），`mounted_names` 上报清洗后的实际键 |
 | exec 策略 | `tools.exec.mode` 默认 `deny`（无头环境审批默认拒绝，必须显式选择）；`full` 仅沙箱 |
 | 渠道 / 自更新 | `OPENCLAW_SKIP_CHANNELS` / `OPENCLAW_NO_AUTO_UPDATE`（未记录变量，best-effort）+ `OPENCLAW_OFFLINE=1`（官方记录） |
 

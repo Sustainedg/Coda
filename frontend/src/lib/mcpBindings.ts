@@ -9,6 +9,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
+import { getAccessToken } from './auth'
 import { identityStateLabel, isCredentialExpired, isIdentityUnconfigured } from './mcp'
 import type {
   AgentMcpBinding,
@@ -16,6 +17,8 @@ import type {
   AgentProfile,
   AgentType,
   McpIdentity,
+  McpRoutePair,
+  McpRoutePreviewItem,
   McpServer,
 } from './types'
 
@@ -46,6 +49,15 @@ export interface BindingValidationContext {
   identitiesByServer?: Record<string, McpIdentity[] | undefined>
   identityLoadingByServer?: Record<string, boolean | undefined>
   identityErrorsByServer?: Record<string, string | null | undefined>
+  /**
+   * 目标内核的静态路由预览（按服务 ID 索引）。
+   *
+   * 传入（哪怕是空对象）表示本次校验接入了预览：新增项在预览尚未成功时不能伪造通过；
+   * 不传表示调用方没有接入预览（兼容旧调用）。
+   */
+  routePreviewByServer?: Record<string, McpRoutePreviewItem | null | undefined>
+  routePreviewLoading?: boolean
+  routePreviewError?: string | null
   agentId?: string | null
   baseline?: McpBindingDraft[]
   agentIdentitySupport?: string | null
@@ -53,6 +65,293 @@ export interface BindingValidationContext {
   briefs?: AgentMcpBrief[]
   /** 目录是否完整：服务页只拿得到当前目标服务时传 false，未变更的旧项留给后端核对 */
   completeCatalog?: boolean
+  /** 本次校验面对的目标内核（草稿里的内核；缺省沿用智能体当前内核） */
+  targetTypeId?: string | null
+  /** 当前已保存的智能体内核：与 targetTypeId 不同表示草稿换核尚未保存 */
+  savedTypeId?: string | null
+}
+
+/** 批量路由预览单批上限（与后端契约一致）。 */
+export const MCP_ROUTE_PREVIEW_BATCH_LIMIT = 200
+
+/** 「内核 ID + 服务 ID」的成对索引键。 */
+export function mcpRoutePairKey(typeId: string, mcpServerId: string): string {
+  return `${typeId}\u0001${mcpServerId}`
+}
+
+/** 静态路由预览的统一展示文案与 pill class。 */
+export interface McpRouteStatus {
+  label: string
+  pillClass: '' | 'ok' | 'warn' | 'err' | 'brand'
+  reason: string | null
+  /** 是否明确不可用（blocked 或 can_add=false） */
+  blocked: boolean
+  /** 是否允许作为新候选加入（unknown reason_code 一律视为不可信任） */
+  canAdd: boolean
+  /** 未验证但允许兼容尝试 */
+  unverified: boolean
+  /** 未知 reason_code（界面只能显示「无法判断」） */
+  unknown: boolean
+}
+
+/**
+ * 把后端静态路由预览映射成统一文案 / class。
+ *
+ * 「未验证」只能是黄色提示，不能显示成绿色已验证；未知原因码回退「无法判断」。
+ */
+export function mcpRouteStatus(
+  item: McpRoutePreviewItem | null | undefined,
+): McpRouteStatus | null {
+  if (!item) return null
+  const rawReason = (item.reason ?? '').trim()
+  const reason = rawReason || null
+  const routeBlocked = item.route === 'blocked' || item.can_add === false
+  const canAdd = item.can_add === true && item.route !== 'blocked'
+  switch (item.reason_code) {
+    case 'native_supported':
+      return {
+        label: '预计直连',
+        pillClass: routeBlocked ? 'err' : 'ok',
+        reason,
+        blocked: routeBlocked,
+        canAdd: canAdd && !routeBlocked,
+        unverified: false,
+        unknown: false,
+      }
+    case 'native_unverified':
+      return {
+        label: '未验证',
+        pillClass: 'warn',
+        reason: reason ?? '尚未验证这个组合，将按原配置兼容尝试。',
+        blocked: routeBlocked,
+        canAdd: canAdd && !routeBlocked,
+        unverified: true,
+        unknown: false,
+      }
+    case 'bridge_ready':
+      return {
+        label: '预计经本机桥接',
+        pillClass: routeBlocked ? 'err' : 'brand',
+        reason: reason ?? '预计经本机桥接，仅转发工具，连接时复核。',
+        blocked: routeBlocked,
+        canAdd: canAdd && !routeBlocked,
+        unverified: false,
+        unknown: false,
+      }
+    case 'no_mcp':
+    case 'transport_unsupported':
+    case 'identity_unverified':
+    case 'source_mismatch':
+    case 'unavailable':
+    case 'internal_only':
+      return {
+        label: '不可用',
+        pillClass: 'err',
+        reason: reason ?? '当前内核无法直接使用这个组合。',
+        blocked: true,
+        canAdd: false,
+        unverified: false,
+        unknown: false,
+      }
+    default:
+      return {
+        label: '无法判断',
+        pillClass: '',
+        reason: reason ?? '无法判断（未知的预览结果）。',
+        blocked: routeBlocked,
+        canAdd: false,
+        unverified: false,
+        unknown: true,
+      }
+  }
+}
+
+/** 组件使用的「按服务 ID 索引」的预览状态。 */
+export interface McpServerRoutePreviewState {
+  items: Record<string, McpRoutePreviewItem | null | undefined>
+  loading: boolean
+  error: string | null
+  retry?: () => void
+}
+
+export interface McpRoutePreviewOptions {
+  /** 是否启用（例如没有目标内核或目录为空时关闭） */
+  enabled?: boolean
+  /**
+   * 刷新签名：切换用户、修改服务、重扫、换内核、更新版本后由调用方改变它；
+   * 变化即作废旧响应并重新请求。
+   */
+  refreshKey?: string | number | null
+}
+
+export interface McpRoutePreviewResult {
+  /** 按 `type_id + mcp_server_id` 成对索引（见 `mcpRoutePairKey`） */
+  items: Record<string, McpRoutePreviewItem>
+  loading: boolean
+  error: string | null
+  /** 本次依赖下是否已拿到一份完整有效的预览 */
+  ready: boolean
+  retry: () => void
+  get: (
+    typeId: string | null | undefined,
+    mcpServerId: string | null | undefined,
+  ) => McpRoutePreviewItem | null
+}
+
+const EMPTY_ROUTE_PREVIEW_ITEMS: Record<string, McpRoutePreviewItem> = {}
+
+/** 去重并固定顺序：同一组（内核, 服务）只请求一次，重排不触发重复请求。 */
+function normalizeRoutePairs(pairs: readonly McpRoutePair[]): McpRoutePair[] {
+  const unique = new Map<string, McpRoutePair>()
+  for (const pair of pairs) {
+    const typeId = pair?.type_id ?? ''
+    const serverId = pair?.mcp_server_id ?? ''
+    if (!typeId.trim() || !serverId.trim()) continue
+    const key = mcpRoutePairKey(typeId, serverId)
+    if (!unique.has(key)) unique.set(key, { type_id: typeId, mcp_server_id: serverId })
+  }
+  return [...unique.entries()]
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([, pair]) => pair)
+}
+
+/**
+ * 共享 MCP 路由预览 hook（桌面端 / 移动端 / 协作节点共用）。
+ *
+ * * 只缓存当前页面这一次有效请求：同一组（内核, 服务）+ 同一刷新签名不会重复请求；
+ * * 请求按 200 对分批发出；任何一批失败都整体视为「未能检查」，不保留半份结果；
+ * * 用请求序号丢弃迟到响应（切内核 / 改服务 / 重扫 / 换用户 / 卸载后旧响应不写回）。
+ */
+export function useMcpRoutePreview(
+  pairs: readonly McpRoutePair[],
+  options: McpRoutePreviewOptions = {},
+): McpRoutePreviewResult {
+  const enabled = options.enabled ?? true
+  const normalizedPairs = normalizeRoutePairs(pairs)
+  const pairsKey = normalizedPairs
+    .map((pair) => mcpRoutePairKey(pair.type_id, pair.mcp_server_id))
+    .join('\u0002')
+  const pairsRef = useRef(normalizedPairs)
+  pairsRef.current = normalizedPairs
+  // 登录令牌变化（切换用户）也作为刷新签名的一部分；不展示、不落日志。
+  const authKey = getAccessToken() ?? ''
+  const externalKey =
+    options.refreshKey === undefined || options.refreshKey === null
+      ? ''
+      : String(options.refreshKey)
+  const requestSignature = `${authKey}\u0003${externalKey}\u0003${pairsKey}`
+  const [attempt, setAttempt] = useState(0)
+  const [state, setState] = useState<{
+    signature: string
+    items: Record<string, McpRoutePreviewItem>
+    loading: boolean
+    error: string | null
+  }>({ signature: '\u0000', items: EMPTY_ROUTE_PREVIEW_ITEMS, loading: false, error: null })
+  const sequenceRef = useRef(0)
+
+  useEffect(() => {
+    const seq = (sequenceRef.current += 1)
+    const currentPairs = pairsRef.current
+    if (!enabled || currentPairs.length === 0) {
+      setState({
+        signature: requestSignature,
+        items: EMPTY_ROUTE_PREVIEW_ITEMS,
+        loading: false,
+        error: null,
+      })
+      return () => {
+        if (sequenceRef.current === seq) sequenceRef.current += 1
+      }
+    }
+    setState({
+      signature: requestSignature,
+      items: EMPTY_ROUTE_PREVIEW_ITEMS,
+      loading: true,
+      error: null,
+    })
+    void (async () => {
+      try {
+        const batches: McpRoutePair[][] = []
+        for (let offset = 0; offset < currentPairs.length; offset += MCP_ROUTE_PREVIEW_BATCH_LIMIT) {
+          batches.push(currentPairs.slice(offset, offset + MCP_ROUTE_PREVIEW_BATCH_LIMIT))
+        }
+        const results = await Promise.all(
+          batches.map((batch) => api.previewMcpRoutes(batch)),
+        )
+        if (sequenceRef.current !== seq) return
+        const indexed: Record<string, McpRoutePreviewItem> = {}
+        for (const list of results) {
+          for (const item of list) {
+            if (!item?.type_id || !item.mcp_server_id) continue
+            indexed[mcpRoutePairKey(item.type_id, item.mcp_server_id)] = item
+          }
+        }
+        const incomplete = currentPairs.some(
+          (pair) => !indexed[mcpRoutePairKey(pair.type_id, pair.mcp_server_id)],
+        )
+        if (incomplete) {
+          setState({
+            signature: requestSignature,
+            items: EMPTY_ROUTE_PREVIEW_ITEMS,
+            loading: false,
+            error: '预览返回的结果不完整，请重试',
+          })
+          return
+        }
+        setState({
+          signature: requestSignature,
+          items: indexed,
+          loading: false,
+          error: null,
+        })
+      } catch (error) {
+        if (sequenceRef.current !== seq) return
+        setState({
+          signature: requestSignature,
+          items: EMPTY_ROUTE_PREVIEW_ITEMS,
+          loading: false,
+          error: describeError(error),
+        })
+      }
+    })()
+    return () => {
+      // 依赖变化或卸载：递增序号使在途响应全部作废。
+      if (sequenceRef.current === seq) sequenceRef.current += 1
+    }
+  }, [attempt, enabled, requestSignature])
+
+  const current = state.signature === requestSignature
+  const hasPairs = normalizedPairs.length > 0
+  const active = enabled && hasPairs
+  const items = active && current ? state.items : EMPTY_ROUTE_PREVIEW_ITEMS
+  const loading = active ? (current ? state.loading : true) : false
+  const error = active && current ? state.error : null
+  const ready = active && current && !state.loading && !state.error
+  const retry = useCallback(() => setAttempt((value) => value + 1), [])
+  const get = useCallback(
+    (typeId: string | null | undefined, mcpServerId: string | null | undefined) => {
+      if (!typeId || !mcpServerId) return null
+      return items[mcpRoutePairKey(typeId, mcpServerId)] ?? null
+    },
+    [items],
+  )
+  return { items, loading, error, ready, retry, get }
+}
+
+/** 从成对索引里取出某个目标内核下、按服务 ID 索引的预览状态。 */
+export function routePreviewServerState(
+  preview: Pick<McpRoutePreviewResult, 'items' | 'loading' | 'error' | 'retry'>,
+  typeId: string | null | undefined,
+  serverIds: Iterable<string>,
+): McpServerRoutePreviewState {
+  const items: Record<string, McpRoutePreviewItem> = {}
+  if (typeId) {
+    for (const serverId of serverIds) {
+      const item = preview.items[mcpRoutePairKey(typeId, serverId)]
+      if (item) items[serverId] = item
+    }
+  }
+  return { items, loading: preview.loading, error: preview.error, retry: preview.retry }
 }
 
 /** 从智能体读模型生成草稿；要求调用前已通过 assignmentConsistent 交叉核对。 */
@@ -127,6 +426,215 @@ export function toAgentBindingsPayload(draft: McpBindingDraft[]): AgentMcpBindin
     mcp_server_id: item.mcpServerId,
     identity_id: item.identityId ?? null,
   }))
+}
+
+/** 冲突消解策略：未指定时保留冲突并禁止全量保存。 */
+export type McpBindingMergePreference = 'local' | 'latest'
+
+/** 一次三方合并里检测到的冲突项。 */
+export interface McpBindingMergeConflict {
+  mcpServerId: string
+  /** identity_conflict = 两边改成不同身份；delete_modify = 一边删除一边修改；add_conflict = 两边各自新增但身份不同 */
+  kind: 'identity_conflict' | 'delete_modify' | 'add_conflict'
+  /** 面向用户的差异说明（包含原基线 / 本地 / 最新值） */
+  reason: string
+  baseline: McpBindingDraft | null
+  local: McpBindingDraft | null
+  latest: McpBindingDraft | null
+}
+
+/** 三方合并结果：未确认冲突时 ok=false，不能直接提交全量保存。 */
+export interface McpBindingMergeResult {
+  /** 合并后的草稿；unresolved 为 true 时仅用于展示，不可直接作为全量提交 */
+  merged: McpBindingDraft[]
+  /** 检测到的冲突项（即使通过 prefer 消解也保留，便于展示差异） */
+  conflicts: McpBindingMergeConflict[]
+  /** 是否仍有未确认的冲突 */
+  unresolved: boolean
+  /** 是否可直接提交（!unresolved） */
+  ok: boolean
+  preference: McpBindingMergePreference | null
+}
+
+/** 保存冲突时保留的三份快照，供用户确认「采用本地」或「采用最新」。 */
+export interface McpBindingConflictState {
+  baseline: McpBindingDraft[]
+  local: McpBindingDraft[]
+  latest: McpBindingDraft[]
+  revision: number
+  conflicts: McpBindingMergeConflict[]
+  /** 无冲突项已合并、冲突项暂按本地展示的草稿；确认前禁止全量保存 */
+  merged: McpBindingDraft[]
+}
+
+function cloneBindingDraft(item: McpBindingDraft | null): McpBindingDraft | null {
+  return item ? { mcpServerId: item.mcpServerId, identityId: item.identityId ?? null } : null
+}
+
+function bindingIdentity(item: McpBindingDraft | null): string | null {
+  return item ? item.identityId ?? null : null
+}
+
+function formatBindingValue(item: McpBindingDraft | null): string {
+  if (!item) return '已删除'
+  return item.identityId ? `身份 ${item.identityId}` : '不指定身份'
+}
+
+function bindingsToMap(items: readonly McpBindingDraft[]): Map<string, McpBindingDraft> {
+  const map = new Map<string, McpBindingDraft>()
+  for (const item of items) {
+    if (!item?.mcpServerId) continue
+    map.set(item.mcpServerId, cloneBindingDraft(item) as McpBindingDraft)
+  }
+  return map
+}
+
+/**
+ * 服务端版本更新（409 且版本号不同）后的三方合并。
+ *
+ * * 他人新增且本端未改的服务保留（不能因为本端全量提交就删掉）；
+ * * 本地删除的服务若服务端未改，则保持删除；本地新增的服务若服务端未改，则保留；
+ * * 同一服务两边改成不同身份、或一边删一边改、或两边各自新增为不同身份，列为冲突；
+ * * 未传 prefer 时冲突未消解，`ok=false`，调用方必须禁止全量保存并让用户确认；
+ * * 传入 prefer 后按策略处理冲突项，无冲突的合并结果仍保留。
+ */
+export function threeWayMergeBindings(
+  baseline: readonly McpBindingDraft[],
+  local: readonly McpBindingDraft[],
+  latest: readonly McpBindingDraft[],
+  options: { prefer?: McpBindingMergePreference | null } = {},
+): McpBindingMergeResult {
+  const preference = options.prefer ?? null
+  const baselineMap = bindingsToMap(baseline)
+  const localMap = bindingsToMap(local)
+  const latestMap = bindingsToMap(latest)
+  const order: string[] = []
+  const seen = new Set<string>()
+  for (const list of [baseline, local, latest]) {
+    for (const item of list) {
+      const id = item?.mcpServerId
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      order.push(id)
+    }
+  }
+
+  const resolved = new Map<string, McpBindingDraft | null>()
+  const conflicts: McpBindingMergeConflict[] = []
+  const sameIdentity = (left: McpBindingDraft | null, right: McpBindingDraft | null) =>
+    bindingIdentity(left) === bindingIdentity(right)
+  const recordConflict = (
+    mcpServerId: string,
+    kind: McpBindingMergeConflict['kind'],
+    base: McpBindingDraft | null,
+    loc: McpBindingDraft | null,
+    lat: McpBindingDraft | null,
+  ) => {
+    const reason =
+      kind === 'identity_conflict'
+        ? `本地与最新版本把同一项改成了不同身份（原基线：${formatBindingValue(base)}；本地：${formatBindingValue(loc)}；最新：${formatBindingValue(lat)}）`
+        : kind === 'delete_modify'
+          ? `本地与最新版本对同一项做了删除/修改的冲突（原基线：${formatBindingValue(base)}；本地：${formatBindingValue(loc)}；最新：${formatBindingValue(lat)}）`
+          : `本地与最新版本同时新增了同一服务但身份不同（本地：${formatBindingValue(loc)}；最新：${formatBindingValue(lat)}）`
+    conflicts.push({
+      mcpServerId,
+      kind,
+      reason,
+      baseline: cloneBindingDraft(base),
+      local: cloneBindingDraft(loc),
+      latest: cloneBindingDraft(lat),
+    })
+    if (preference === 'local') resolved.set(mcpServerId, cloneBindingDraft(loc))
+    else if (preference === 'latest') resolved.set(mcpServerId, cloneBindingDraft(lat))
+    else resolved.set(mcpServerId, cloneBindingDraft(loc))
+  }
+
+  for (const id of order) {
+    const base = baselineMap.get(id) ?? null
+    const loc = localMap.get(id) ?? null
+    const lat = latestMap.get(id) ?? null
+    if (base) {
+      if (loc && lat) {
+        if (sameIdentity(loc, lat)) resolved.set(id, cloneBindingDraft(loc))
+        else if (sameIdentity(loc, base)) resolved.set(id, cloneBindingDraft(lat))
+        else if (sameIdentity(lat, base)) resolved.set(id, cloneBindingDraft(loc))
+        else recordConflict(id, 'identity_conflict', base, loc, lat)
+      } else if (loc && !lat) {
+        if (sameIdentity(loc, base)) resolved.set(id, null)
+        else recordConflict(id, 'delete_modify', base, loc, lat)
+      } else if (!loc && lat) {
+        if (sameIdentity(lat, base)) resolved.set(id, null)
+        else recordConflict(id, 'delete_modify', base, loc, lat)
+      } else {
+        resolved.set(id, null)
+      }
+    } else if (loc && lat) {
+      if (sameIdentity(loc, lat)) resolved.set(id, cloneBindingDraft(loc))
+      else recordConflict(id, 'add_conflict', base, loc, lat)
+    } else if (loc) {
+      resolved.set(id, cloneBindingDraft(loc))
+    } else if (lat) {
+      resolved.set(id, cloneBindingDraft(lat))
+    } else {
+      resolved.set(id, null)
+    }
+  }
+
+  const merged: McpBindingDraft[] = []
+  for (const id of order) {
+    const item = resolved.get(id) ?? null
+    if (item) merged.push(item)
+  }
+  const unresolved = conflicts.length > 0 && preference === null
+  return { merged, conflicts, unresolved, ok: !unresolved, preference }
+}
+
+/** 语义化别名：冲突刷新后合并草稿。 */
+export function mergeBindingDraftOnConflict(
+  baseline: readonly McpBindingDraft[],
+  local: readonly McpBindingDraft[],
+  latest: readonly McpBindingDraft[],
+  options: { prefer?: McpBindingMergePreference | null } = {},
+): McpBindingMergeResult {
+  return threeWayMergeBindings(baseline, local, latest, options)
+}
+
+/** 保存 MCP 分配时提交给接口的完整参数（含期望内核标识）。 */
+export interface AgentMcpBindingsSaveRequest {
+  agentId: string
+  bindings: AgentMcpBinding[]
+  expectedRevision: number
+  confirmMemorySwitch: boolean
+  /** 当前已保存的内核标识：后端事务中核对，避免换核草稿按旧内核落库 */
+  expectedTypeId: string
+}
+
+/** 组装保存参数（纯函数，便于测试期望内核标识与载荷）。 */
+export function buildAgentMcpBindingsSaveRequest(params: {
+  agentId: string
+  draft: McpBindingDraft[]
+  expectedRevision: number
+  expectedTypeId: string
+  confirmMemorySwitch?: boolean
+}): AgentMcpBindingsSaveRequest {
+  return {
+    agentId: params.agentId,
+    bindings: toAgentBindingsPayload(params.draft),
+    expectedRevision: params.expectedRevision,
+    confirmMemorySwitch: Boolean(params.confirmMemorySwitch),
+    expectedTypeId: params.expectedTypeId,
+  }
+}
+
+/**
+ * 区分 409 的类型：版本号变化才算版本冲突（需要三方合并），
+ * 版本未变属于普通业务 409（例如期望内核已变化 / 需要二次确认），不做变基合并。
+ */
+export function classifyMcpSaveConflict(
+  baseRevision: number,
+  freshRevision: number,
+): 'version' | 'business' {
+  return (freshRevision ?? 0) !== (baseRevision ?? 0) ? 'version' : 'business'
 }
 
 /** 身份当前能否被「新分配 / 改绑」的阻断原因；返回 null 表示可以。 */
@@ -236,6 +744,12 @@ export function validateDraft(
   )
   const hasBaseline = Boolean(context.baseline)
   const completeCatalog = context.completeCatalog ?? true
+  const previewChecked = context.routePreviewByServer !== undefined
+  const targetChanged = Boolean(
+    context.targetTypeId &&
+      context.savedTypeId &&
+      context.targetTypeId !== context.savedTypeId,
+  )
   const seenServers = new Set<string>()
 
   for (const item of draft) {
@@ -256,6 +770,20 @@ export function validateDraft(
       baselineMap.has(serverId) &&
       (baselineMap.get(serverId) ?? null) === identityId
 
+    if (targetChanged && !unchanged) {
+      // 草稿切到另一个内核但内核切换尚未保存：MCP 预览按目标内核算，落库仍会按已保存内核。
+      // 此时只允许预览与解绑/移除已有项，新增或改身份必须等内核切换保存成功后再做。
+      push({
+        mcpServerId: serverId,
+        identityId,
+        message: baselineMap.has(serverId)
+          ? '当前草稿内核已切换但尚未保存：请先保存内核切换，再更换身份；当前可预览与解绑已有项'
+          : '当前草稿内核已切换但尚未保存：请先保存内核切换，再新增 MCP 服务；当前可预览与解绑已有项',
+        blocking: true,
+      })
+      continue
+    }
+
     const server = serverMap.get(serverId)
     if (!server) {
       if (!completeCatalog && unchanged) continue
@@ -270,6 +798,26 @@ export function validateDraft(
       continue
     }
 
+    const preview = context.routePreviewByServer?.[serverId] ?? null
+    const previewStatus = mcpRouteStatus(preview)
+    const previewAllowsAdd = Boolean(previewStatus?.canAdd)
+    const isScannedMismatch = Boolean(
+      preview?.reason_code === 'source_mismatch' ||
+        (server.type_id &&
+          context.targetTypeId &&
+          server.type_id !== context.targetTypeId),
+    )
+    const previewMissingMessage = (() => {
+      if (!previewChecked || preview) return null
+      if (context.routePreviewLoading) {
+        return `正在检查「${server.name}」的路由预览，请稍候…`
+      }
+      if (context.routePreviewError) {
+        return `未能检查「${server.name}」的路由预览（${context.routePreviewError}），请重试后再新增`
+      }
+      return `未能检查「${server.name}」的路由预览，请重试后再新增`
+    })()
+
     if (server.auth_mode !== 'identity') {
       if (identityId) {
         push({
@@ -278,6 +826,43 @@ export function validateDraft(
           message: `「${server.name}」不是独立身份服务，不能指定身份`,
           blocking: true,
         })
+      }
+      if (previewMissingMessage && !unchanged) {
+        push({
+          mcpServerId: serverId,
+          identityId,
+          message: previewMissingMessage,
+          blocking: true,
+        })
+        continue
+      }
+      if (previewStatus) {
+        if (!previewAllowsAdd) {
+          if (unchanged) {
+            push({
+              mcpServerId: serverId,
+              identityId,
+              message: isScannedMismatch
+                ? `「${server.name}」切换后移除扫描项：${previewStatus.reason}`
+                : `「${server.name}」保留但本轮不可用：${previewStatus.reason}`,
+              blocking: false,
+            })
+          } else {
+            push({
+              mcpServerId: serverId,
+              identityId,
+              message: `「${server.name}」无法新增：${previewStatus.reason}`,
+              blocking: true,
+            })
+          }
+        } else if (previewStatus.unverified) {
+          push({
+            mcpServerId: serverId,
+            identityId,
+            message: `「${server.name}」未验证：${previewStatus.reason}`,
+            blocking: false,
+          })
+        }
       }
       continue
     }
@@ -290,6 +875,59 @@ export function validateDraft(
         blocking: true,
       })
       continue
+    }
+
+    if (previewMissingMessage && !unchanged) {
+      push({
+        mcpServerId: serverId,
+        identityId,
+        message: previewMissingMessage,
+        blocking: true,
+      })
+      continue
+    }
+
+    let effectiveSupport = context.agentIdentitySupport
+    let effectiveReason = context.agentIdentityReason
+    if (preview && previewStatus) {
+      const identityCapabilityBlocked =
+        !previewAllowsAdd &&
+        (preview.reason_code === 'identity_unverified' || preview.reason_code === 'no_mcp')
+      if (!previewAllowsAdd) {
+        if (identityCapabilityBlocked) {
+          push({
+            mcpServerId: serverId,
+            identityId,
+            message: unchanged
+              ? `「${server.name}」需先解绑身份：${previewStatus.reason}`
+              : `「${server.name}」无法新增：${previewStatus.reason}`,
+            blocking: true,
+          })
+          continue
+        }
+        if (unchanged) {
+          push({
+            mcpServerId: serverId,
+            identityId,
+            message: isScannedMismatch
+              ? `「${server.name}」切换后移除扫描项：${previewStatus.reason}`
+              : `「${server.name}」保留但本轮不可用：${previewStatus.reason}`,
+            blocking: false,
+          })
+        } else {
+          push({
+            mcpServerId: serverId,
+            identityId,
+            message: `「${server.name}」无法新增：${previewStatus.reason}`,
+            blocking: true,
+          })
+          continue
+        }
+      } else if (preview.route === 'direct') {
+        // 后端对独立身份只会给 direct（已支持）；以最新预览为准，避免拿旧内核字段误判。
+        effectiveSupport = 'supported'
+        effectiveReason = null
+      }
     }
 
     const loading = Boolean(context.identityLoadingByServer?.[serverId])
@@ -338,13 +976,21 @@ export function validateDraft(
     const reason = identityChoiceReason(identity, {
       server,
       agentId: context.agentId,
-      agentIdentitySupport: context.agentIdentitySupport,
-      agentIdentityReason: context.agentIdentityReason,
+      agentIdentitySupport: effectiveSupport,
+      agentIdentityReason: effectiveReason,
       allowExisting: unchanged,
     })
     if (reason) {
       push({ mcpServerId: serverId, identityId, message: `「${server.name}」${reason}`, blocking: true })
       continue
+    }
+    if (previewStatus?.unverified) {
+      push({
+        mcpServerId: serverId,
+        identityId,
+        message: `「${server.name}」未验证：${previewStatus.reason}`,
+        blocking: false,
+      })
     }
     if (unchanged) {
       const warning = existingIdentityWarning(identity)
@@ -520,12 +1166,26 @@ export function useMcpIdentityLists(serverIds: string[]) {
  * 读取时交叉核对 mcp_servers 与 mcp_ids；不一致时只重新读取并禁止覆盖。
  * 保存走新的 bindings 接口并携带 expected_revision：409 刷新最新版本、保留本地草稿让用户确认后再提交。
  */
+export interface McpRouteBindingNotice {
+  mcpServerId: string
+  kind: 'keep_unavailable' | 'remove_scanned' | 'unbind_identity'
+  message: string
+  blocking: boolean
+}
+
 export function useAgentMcpAssignment(
   agent: AgentProfile,
   onSaved: () => Promise<void>,
+  options: {
+    /** 草稿里的目标内核（可能尚未保存）；缺省沿用智能体当前内核 */
+    targetTypeId?: string | null
+    /** 额外刷新签名（例如目录重扫 / 服务变更 / 页面刷新） */
+    previewRefreshKey?: string | number | null
+  } = {},
 ) {
   const [servers, setServers] = useState<McpServer[]>([])
   const [types, setTypes] = useState<AgentType[]>([])
+  const [catalogRevision, setCatalogRevision] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -534,6 +1194,7 @@ export function useAgentMcpAssignment(
   const [draft, setDraft] = useState<McpBindingDraft[]>(() => fromAgent(agent))
   const [baseRevision, setBaseRevision] = useState<number>(agent.mcp_revision ?? 0)
   const [consistent, setConsistent] = useState<boolean>(() => assignmentConsistent(agent))
+  const [mergeConflict, setMergeConflict] = useState<McpBindingConflictState | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const appliedKeyRef = useRef('')
@@ -552,6 +1213,7 @@ export function useAgentMcpAssignment(
       const [serverList, typeList] = await Promise.all([api.listMcpServers(), api.agentTypes()])
       setServers(serverList)
       setTypes(typeList)
+      setCatalogRevision((value) => value + 1)
       setError(null)
     } catch (e) {
       setError(describeError(e))
@@ -575,6 +1237,7 @@ export function useAgentMcpAssignment(
       // 不记下这次键：重新读取拿回一致的读模型后还要能继续同步。
       appliedKeyRef.current = ''
       wasConsistentRef.current = false
+      setMergeConflict(null)
       setError('MCP 分配数据不一致，已重新读取，当前禁止覆盖')
       if (inconsistentReloadRef.current !== key) {
         inconsistentReloadRef.current = key
@@ -603,17 +1266,35 @@ export function useAgentMcpAssignment(
     setBaseline(next)
     setDraft(next)
     setBaseRevision(agent.mcp_revision ?? 0)
+    setMergeConflict(null)
     agentIdRef.current = agent.id
     setStaleNotice(null)
   }, [agent.id, agent.mcp_revision, agent.mcp_servers, agent.mcp_ids, agent, onSaved])
 
-  const selected = types.find((type) => type.id === agent.type_id) ?? null
+  const targetTypeId =
+    (options.targetTypeId ?? agent.type_id ?? '').trim() || agent.type_id
+  const sameAsSavedType = targetTypeId === agent.type_id
+  const selected = types.find((type) => type.id === targetTypeId) ?? null
   const supportsMcp = !!selected?.capabilities.mcp
   const assignable = useMemo(
-    () => servers.filter((server) => !server.type_id || server.type_id === agent.type_id),
-    [servers, agent.type_id],
+    () =>
+      servers.filter(
+        (server) =>
+          server.assignable !== false &&
+          (!server.type_id || server.type_id === targetTypeId),
+      ),
+    [servers, targetTypeId],
   )
-  const otherMcp = servers.length - assignable.length
+  const otherMcp = useMemo(
+    () =>
+      servers.filter(
+        (server) =>
+          server.assignable !== false &&
+          Boolean(server.type_id) &&
+          server.type_id !== targetTypeId,
+      ).length,
+    [servers, targetTypeId],
+  )
 
   const identityServerIds = useMemo(() => {
     const ids: string[] = []
@@ -629,6 +1310,60 @@ export function useAgentMcpAssignment(
   }, [draft, servers, agent.mcp_servers])
   const identityLists = useMcpIdentityLists(identityServerIds)
 
+  const previewPairs = useMemo(() => {
+    const ids = new Set<string>()
+    const known = new Set(servers.map((server) => server.id))
+    for (const server of assignable) ids.add(server.id)
+    for (const item of draft) {
+      // 目录里已删除 / 不可见的旧 ID 不送进预览（后端会整批 404），
+      // 留给 validateDraft 报「已不在 MCP 目录中」。
+      if (known.has(item.mcpServerId)) ids.add(item.mcpServerId)
+    }
+    if (!targetTypeId) return []
+    return [...ids].map((id) => ({ type_id: targetTypeId, mcp_server_id: id }))
+  }, [assignable, draft, servers, targetTypeId])
+  const serversFingerprint = useMemo(
+    () =>
+      servers
+        .map(
+          (server) =>
+            `${server.id}:${server.enabled ? 1 : 0}:${server.available ? 1 : 0}:` +
+            `${server.transport}:${server.auth_mode}:${server.endpoint_revision}:` +
+            `${server.type_id ?? ''}:${server.assignable === false ? 0 : 1}:` +
+            `${server.builtin_key ?? ''}`,
+        )
+        .join('|'),
+    [servers],
+  )
+  const routePreview = useMcpRoutePreview(previewPairs, {
+    enabled: Boolean(targetTypeId) && servers.length > 0,
+    refreshKey:
+      `${targetTypeId}|${agent.mcp_revision ?? 0}|${catalogRevision}|` +
+      `${serversFingerprint}|${String(options.previewRefreshKey ?? '')}`,
+  })
+  const routePreviewByServer = useMemo(() => {
+    const map: Record<string, McpRoutePreviewItem> = {}
+    if (targetTypeId) {
+      for (const server of servers) {
+        const item = routePreview.items[mcpRoutePairKey(targetTypeId, server.id)]
+        if (item) map[server.id] = item
+      }
+    }
+    return map
+  }, [routePreview.items, servers, targetTypeId])
+  // 选择器除了目标内核候选，还要保留草稿里已绑定的旧项（例如切换内核前的只读扫描项），
+  // 让用户能在同一处取消勾选；不要因为过滤候选就隐藏已绑定项。
+  const pickerServers = useMemo(() => {
+    const merged = new Map(assignable.map((server) => [server.id, server]))
+    const known = new Map(servers.map((server) => [server.id, server]))
+    for (const item of draft) {
+      if (merged.has(item.mcpServerId)) continue
+      const server = known.get(item.mcpServerId)
+      if (server) merged.set(server.id, server)
+    }
+    return [...merged.values()]
+  }, [assignable, draft, servers])
+
   const validation = useMemo(
     () =>
       validateDraft(draft, {
@@ -636,10 +1371,17 @@ export function useAgentMcpAssignment(
         identitiesByServer: identityLists.identitiesByServer,
         identityLoadingByServer: identityLists.loadingByServer,
         identityErrorsByServer: identityLists.errorsByServer,
+        routePreviewByServer,
+        routePreviewLoading: routePreview.loading,
+        routePreviewError: routePreview.error,
+        targetTypeId,
+        savedTypeId: agent.type_id,
         agentId: agent.id,
         baseline,
-        agentIdentitySupport: agent.mcp_identity_support,
-        agentIdentityReason: agent.mcp_identity_reason,
+        // 目标内核与已保存内核不同时，旧智能体的身份支持字段不再可信；
+        // 由目标内核的路由预览决定，预览未完成时按「未知」保守处理。
+        agentIdentitySupport: sameAsSavedType ? agent.mcp_identity_support : undefined,
+        agentIdentityReason: sameAsSavedType ? agent.mcp_identity_reason : null,
         briefs: agent.mcp_servers,
       }),
     [
@@ -652,9 +1394,63 @@ export function useAgentMcpAssignment(
       identityLists.errorsByServer,
       identityLists.identitiesByServer,
       identityLists.loadingByServer,
+      routePreview.error,
+      routePreview.loading,
+      routePreviewByServer,
+      sameAsSavedType,
       servers,
+      targetTypeId,
+      agent.type_id,
     ],
   )
+  const routeNotices = useMemo<McpRouteBindingNotice[]>(() => {
+    const notices: McpRouteBindingNotice[] = []
+    if (!routePreviewByServer) return notices
+    for (const item of draft) {
+      const preview = routePreviewByServer[item.mcpServerId]
+      if (!preview) continue
+      const status = mcpRouteStatus(preview)
+      if (!status || status.canAdd) continue
+      const isExisting = baseline.some(
+        (base) =>
+          base.mcpServerId === item.mcpServerId &&
+          (base.identityId ?? null) === (item.identityId ?? null),
+      )
+      if (!isExisting) continue
+      const server = servers.find((entry) => entry.id === item.mcpServerId)
+      const name = server?.name ?? item.mcpServerId
+      const scannedMismatch = Boolean(
+        preview.reason_code === 'source_mismatch' ||
+          (server?.type_id && server.type_id !== targetTypeId),
+      )
+      if (scannedMismatch) {
+        notices.push({
+          mcpServerId: item.mcpServerId,
+          kind: 'remove_scanned',
+          message: `「${name}」切换后移除扫描项：${status.reason}`,
+          blocking: false,
+        })
+      } else if (
+        (server?.auth_mode === 'identity' || Boolean(item.identityId)) &&
+        (preview.reason_code === 'identity_unverified' || preview.reason_code === 'no_mcp')
+      ) {
+        notices.push({
+          mcpServerId: item.mcpServerId,
+          kind: 'unbind_identity',
+          message: `「${name}」需先解绑身份：${status.reason}`,
+          blocking: true,
+        })
+      } else {
+        notices.push({
+          mcpServerId: item.mcpServerId,
+          kind: 'keep_unavailable',
+          message: `「${name}」保留但本轮不可用：${status.reason}`,
+          blocking: false,
+        })
+      }
+    }
+    return notices
+  }, [baseline, draft, routePreviewByServer, servers, targetTypeId])
   const dirty = useMemo(() => !bindingsEqual(draft, baseline), [draft, baseline])
 
   const retryConsistent = useCallback(async () => {
@@ -671,9 +1467,11 @@ export function useAgentMcpAssignment(
         setBaseline(next)
         setDraft(next)
         setBaseRevision(fresh.mcp_revision ?? 0)
+        setMergeConflict(null)
         setStaleNotice(null)
       } else {
         wasConsistentRef.current = false
+        setMergeConflict(null)
         setError('MCP 分配数据仍不一致，已禁止覆盖，请刷新页面后重试')
       }
       await onSaved()
@@ -682,8 +1480,35 @@ export function useAgentMcpAssignment(
     }
   }, [agent.id, onSaved])
 
+  const resolveMergeConflict = useCallback(
+    (preference: McpBindingMergePreference) => {
+      if (!mergeConflict) return
+      const result = threeWayMergeBindings(
+        mergeConflict.baseline,
+        mergeConflict.local,
+        mergeConflict.latest,
+        { prefer: preference },
+      )
+      setDraft(result.merged)
+      setBaseline(mergeConflict.latest)
+      setBaseRevision(mergeConflict.revision)
+      setMergeConflict(null)
+      setError(null)
+      setStaleNotice(
+        preference === 'local'
+          ? '已按「采用本地」处理冲突项，无冲突的他人新增项仍保留；请核对后再次保存。'
+          : '已按「采用最新」处理冲突项，无冲突的本地修改仍保留；请核对后再次保存。',
+      )
+    },
+    [mergeConflict],
+  )
+
   const save = useCallback(async () => {
     if (savingRef.current) return
+    if (mergeConflict) {
+      setError('存在未确认的合并冲突，请先选择「采用本地」或「采用最新」后再保存')
+      return
+    }
     if (!consistent) {
       setError('MCP 分配数据不一致，已禁止覆盖；请先重新读取再保存')
       return
@@ -705,11 +1530,19 @@ export function useAgentMcpAssignment(
         if (!window.confirm(confirmation)) return
         confirmMemory = true
       }
+      const request = buildAgentMcpBindingsSaveRequest({
+        agentId: agent.id,
+        draft,
+        expectedRevision: baseRevision,
+        expectedTypeId: agent.type_id,
+        confirmMemorySwitch: confirmMemory,
+      })
       const result = await api.setAgentMcpBindings(
-        agent.id,
-        toAgentBindingsPayload(draft),
-        baseRevision,
-        confirmMemory,
+        request.agentId,
+        request.bindings,
+        request.expectedRevision,
+        request.confirmMemorySwitch,
+        request.expectedTypeId,
       )
       if (!assignmentConsistent(result)) {
         // 保存响应的读模型自身不一致：不能拿它当「保存成功」的事实，
@@ -734,6 +1567,7 @@ export function useAgentMcpAssignment(
       setBaseline(next)
       setDraft(next)
       setBaseRevision(result.mcp_revision ?? 0)
+      setMergeConflict(null)
       setNotice('已保存 MCP 分配')
       setStaleNotice(null)
       await identityLists.reloadMany(identityServerIds)
@@ -747,27 +1581,72 @@ export function useAgentMcpAssignment(
           fresh = null
         }
         if (fresh && assignmentConsistent(fresh)) {
-          // 冲突说明本端草稿基于的版本已过期：放弃本地草稿，恢复为最新完整分配，
-          // 让用户在最新状态上重新操作 —— 继续保留旧草稿会把其他端刚提交的修改覆盖掉。
-          appliedKeyRef.current = `${fresh.id}:${fresh.mcp_revision ?? 0}`
+          const latest = fromAgent(fresh)
+          const freshRevision = fresh.mcp_revision ?? 0
+          appliedKeyRef.current = `${fresh.id}:${freshRevision}`
           agentIdRef.current = fresh.id
           wasConsistentRef.current = true
           setConsistent(true)
-          const latest = fromAgent(fresh)
-          setBaseline(latest)
-          setDraft(latest)
-          setBaseRevision(fresh.mcp_revision ?? 0)
-          setStaleNotice(null)
+          if (classifyMcpSaveConflict(baseRevision, freshRevision) === 'version') {
+            // 版本冲突：保留原基线、最新服务端值与本地草稿做三方合并，
+            // 不自动用最新数据覆盖本地，也不自动重放保存。
+            const originalBaseline = baselineRef.current.map((item) => ({ ...item }))
+            const localDraft = draftRef.current.map((item) => ({ ...item }))
+            const merge = threeWayMergeBindings(originalBaseline, localDraft, latest)
+            setBaseline(latest)
+            setBaseRevision(freshRevision)
+            setDraft(merge.merged)
+            if (merge.unresolved) {
+              setMergeConflict({
+                baseline: originalBaseline,
+                local: localDraft,
+                latest,
+                revision: freshRevision,
+                conflicts: merge.conflicts,
+                merged: merge.merged,
+              })
+              setStaleNotice(
+                '保存冲突：服务端 MCP 分配版本已更新且存在冲突项；已保留原基线、最新服务端值与本地草稿，请先选择「采用本地」或「采用最新」确认后再保存（未自动重试）。',
+              )
+              setError(
+                `${describeError(e)} · 存在需确认的合并冲突，确认前不会提交全量保存（未自动重试）`,
+              )
+            } else {
+              setMergeConflict(null)
+              setStaleNotice(
+                '保存冲突：服务端 MCP 分配版本已更新，已按无冲突三方合并保留他人新增项与本地增删；当前草稿为合并结果，请核对后再次保存（未自动重试）。',
+              )
+              setError(
+                `${describeError(e)} · 已合并无冲突修改并保留最新版本，请核对后再次保存（未自动重试）`,
+              )
+            }
+          } else {
+            // 版本未变的普通业务 409（例如期望内核已变化 / 需要二次确认）：
+            // 不做变基合并，刷新最新读模型并保留本地草稿，不自动覆盖新版本。
+            setBaseline(latest)
+            setBaseRevision(freshRevision)
+            setMergeConflict(null)
+            const typeChanged = fresh.type_id !== agent.type_id
+            setStaleNotice(
+              '保存被拒绝（普通业务冲突，非版本过期）：当前本地草稿已保留，未做变基合并、未自动覆盖服务端最新值' +
+                (typeChanged
+                  ? `；服务端内核已变为「${fresh.type_name ?? fresh.type_id}」，请核对后再保存`
+                  : '') +
+                '。',
+            )
+            setError(
+              `${describeError(e)} · 当前草稿已保留，未自动重试；请核对最新状态后再保存，或点「重新读取」放弃草稿`,
+            )
+          }
           await identityLists.reloadMany(identityServerIds)
           void onSaved().catch(() => undefined)
-          setError(`${describeError(e)} · 已刷新最新版本，请确认当前分配后重新保存（未自动重试）`)
         } else if (fresh) {
           // 读回的最新分配自身不一致：不能拿它当可编辑基准，禁止继续覆盖。
           appliedKeyRef.current = ''
           wasConsistentRef.current = false
           setConsistent(false)
           setError(
-            `${describeError(e)} · 最新 MCP 分配数据不一致，已禁止继续写入；请点「重新读取」恢复`,
+            `${describeError(e)} · 最新 MCP 分配数据不一致，已禁止继续写入；当前本地草稿已保留，请点「重新读取」恢复`,
           )
         } else {
           // 刷新最新版本失败：保留当前草稿，提示用户手动重新读取后再保存。
@@ -789,12 +1668,14 @@ export function useAgentMcpAssignment(
     draft,
     identityLists,
     identityServerIds,
+    mergeConflict,
     onSaved,
     servers,
     validation,
   ])
 
-  const canSave = consistent && dirty && !saving && !loading && validation.ok
+  const canSave =
+    consistent && dirty && !saving && !loading && validation.ok && !mergeConflict
 
   return {
     servers,
@@ -817,8 +1698,15 @@ export function useAgentMcpAssignment(
     selected,
     supportsMcp,
     assignable,
+    pickerServers,
     otherMcp,
+    targetTypeId,
+    routePreview,
+    routePreviewByServer,
+    routeNotices,
     identityLists,
+    mergeConflict,
+    resolveMergeConflict,
     save,
     reloadCatalog,
     retryConsistent,

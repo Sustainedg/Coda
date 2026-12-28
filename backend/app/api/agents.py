@@ -173,7 +173,12 @@ async def _skill_briefs(
 
 
 async def _mcp_briefs(
-    profile_id: str, session: AsyncSession, *, viewer: User, hide_identity: bool
+    profile_id: str,
+    type_id: str,
+    session: AsyncSession,
+    *,
+    viewer: User,
+    hide_identity: bool,
 ) -> list[AgentMcpBrief]:
     """智能体挂着的 MCP 服务器摘要（只有名字、标识、开关与身份，没有密钥）。
 
@@ -223,6 +228,10 @@ async def _mcp_briefs(
         ],
     )
     briefs: list[AgentMcpBrief] = []
+    try:
+        definition = get_definition(type_id)
+    except KeyError:
+        definition = None
     for link in links:
         mcp_id = link.mcp_server_id
         row = rows.get(mcp_id)
@@ -251,6 +260,9 @@ async def _mcp_briefs(
                     else None
                 ),
                 memory_provider=preset.memory_provider if preset is not None else None,
+                route_preview=mcp_service.route_preview_for_row(
+                    row, type_id, definition=definition
+                ),
             )
         )
     return briefs
@@ -280,7 +292,7 @@ async def _to_read(
     # 管理员读别人的智能体时隐藏身份摘要（不能借此看到或回写他人的独立授权）。
     hide_identity = profile.owner_id != owner_id_for(viewer)
     mcp_briefs = await _mcp_briefs(
-        profile.id, session, viewer=viewer, hide_identity=hide_identity
+        profile.id, profile.type_id, session, viewer=viewer, hide_identity=hide_identity
     )
     credentials = await _credential_briefs(profile.id, session)
     identity_support, identity_reason = mcp_service.identity_support_for(profile.type_id)
@@ -943,6 +955,7 @@ async def set_agent_mcp_servers(
                 owner_id=owner_id,
                 builtin_owner_id=builtin_owner_id,
                 expected_revision=payload.expected_revision,
+                expected_type_id=payload.expected_type_id,
                 confirm_memory_switch=payload.confirm_memory_switch,
             )
         else:
@@ -953,6 +966,7 @@ async def set_agent_mcp_servers(
                 owner_id=owner_id,
                 builtin_owner_id=builtin_owner_id,
                 expected_revision=payload.expected_revision,
+                expected_type_id=payload.expected_type_id,
             )
     except mcp_service.McpError as exc:
         await session.rollback()
@@ -1031,8 +1045,9 @@ async def duplicate_agent(
         owner_id=owner_id_for(user),
     )
     session.add(clone)
-    await session.commit()
-    await session.refresh(clone)
+    # 先 flush 拿到主键，再在同一事务里写技能 / MCP / 凭据引用；
+    # 末尾任何一步失败都会整体回滚，不留下半截副本。
+    await session.flush()
     if knowledge_base.uses_basic_memory(clone):
         try:
             await _ensure_memory_project(clone)
@@ -1096,6 +1111,7 @@ async def duplicate_agent(
             )
         )
     await session.commit()
+    await session.refresh(clone)
     statuses = await availability_service.for_types([clone.type_id])
     return (await _to_read(clone, session, statuses.get(clone.type_id), viewer=user)).model_dump()
 

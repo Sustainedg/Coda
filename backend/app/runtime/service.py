@@ -11,8 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from sqlalchemy import func
+from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 from sqlmodel import select
 from starlette.concurrency import run_in_threadpool
 
@@ -26,10 +27,11 @@ from ..devices import service as device_service
 from ..devices.tables import Device
 from ..image_ingest import ingest_images
 from .. import knowledge_base
-from ..models import AgentProfile, Conversation, Gateway, Message
+from ..models import AgentProfile, Conversation, Gateway, Message, new_id
 from ..persona import compose_system_prompt
 from ..settings import get_settings
 from . import context as context_service
+from . import isolation
 from . import kernel_network
 from . import recording_gateway
 from . import task_card_mcp
@@ -38,12 +40,12 @@ from . import usage_ledger
 from .credentials import decrypt_for_profile
 from .gateway import GatewayBinding, bind_gateway, bind_recording
 from .manager import ActiveRun, registry
-from .mcp import prepare_mcp_home
+from .mcp import prepare_mcp_home, task_card_route_allowed
 from . import mcp_execution
 from . import mcp_secrets
 from .profile_snapshot import conversation_profile
 from .runner import resolve_timeout_limit, run_secrets, stream_run
-from .skills import prepare_skill_home
+from .skills import prepare_skill_home, system_prompt_with_skill_index
 from .trace import TraceRecorder
 
 DEFAULT_TITLE = "新对话"
@@ -89,6 +91,71 @@ class PreparedRun:
     remote_device: Device | None = None
     #: 远程执行的状态（远端对话 id / 远端 run id）：转发时填，事后读出来续接下一轮。
     remote_state: "device_dispatch.RemoteRun | None" = None
+    #: 收尾任务由运行登记持有。只有终态写入成功才标记完成，失败后可重试。
+    _abort_done: bool = field(default=False, repr=False)
+    _abort_cancelled: bool = field(default=False, repr=False)
+    _abort_detail: str | None = field(default=None, repr=False)
+    _pending_terminal: AgentEvent | None = field(default=None, repr=False)
+    #: 是否已经通过事件通道发布过 ``run.finished``：重复收尾不得再补发终态事件。
+    _run_finished_published: bool = field(default=False, repr=False)
+    #: 是否已经发布过 error 事件：失败轮只保留一个可读错误事件。
+    _error_event_published: bool = field(default=False, repr=False)
+    #: 回复事务真正提交成功后的落库状态与错误文案（供成功终态延后发布与归一化）。
+    _persisted_status: str | None = field(default=None, repr=False)
+    _persisted_error: str | None = field(default=None, repr=False)
+
+    def owns_conversation_state(self) -> bool:
+        """本轮是否拥有对话级内核状态（会话 id / 窗口 / 压缩时间）的写回权限。
+
+        只有主场运行拥有；@ 召唤轮只保留自己的消息、计量与事件，不能改写主场
+        的内核会话状态（R4e / R4f）。
+        """
+        return bool(self.persist_session)
+
+
+@dataclass(frozen=True, slots=True)
+class TurnCommit:
+    """提交前固定本轮标识。提交调用报错时，以数据库中实际存在的行判定结果。"""
+
+    assistant_message_id: str
+    run_id: str
+
+
+@dataclass(slots=True)
+class SessionPlan:
+    """一轮主场运行的会话决策（R4d）。
+
+    分开记录准备前持久化的会话 ID、本轮是否主动要求新会话、隔离目录是否使其物理
+    失效与是否允许写回，避免多个环节反复修改 ``conversation.session_id`` /
+    ``ctx.session_id`` 导致状态互相覆盖。
+    """
+
+    persisted_id: str | None
+    force_new: bool
+    persist_session: bool
+    invalidated: bool = False
+
+    def resume_id(self) -> str | None:
+        """本轮上下文应续接的会话 id；None = 新会话并回放历史。"""
+        if not self.persist_session or self.force_new or self.invalidated:
+            return None
+        return self.persisted_id
+
+
+@dataclass(slots=True)
+class PrepareResources:
+    """准备阶段逐步产生的可回收资源；由 ``_prepare_turn`` 统一按异常收尾。"""
+
+    turn: TurnCommit | None = None
+    run: ActiveRun | None = None
+    task_context_id: str | None = None
+    cleanup: mcp_secrets.CleanupRecord | None = None
+    trace: TraceRecorder | None = None
+    secrets: tuple[str, ...] = ()
+    invalidation_needed: bool = False
+    invalidation_done: bool = False
+    invalidation_conversation_id: str | None = None
+    invalidation_session_id: str | None = None
 
 
 class ConfigurationError(Exception):
@@ -149,6 +216,18 @@ _SESSION_AUTO = object()
 #: prepare_run 的「归属未指定」哨兵：默认沿用 ``conversation.owner_id``。
 #: 与「显式传入 None（本机 / 鉴权关闭）」区分开，避免可信调用方传 None 时被当成未传。
 _OWNER_AUTO = object()
+
+
+def _knowledge_notice_for_mounted(
+    profile: AgentProfile,
+    ctx: AgentContext,
+    memory_turn: knowledge_base.MemoryTurn | None,
+) -> str | None:
+    """按本轮**最终实际挂载**的 MCP 服务器决定知识库提示（没有挂载就不提示）。"""
+    final_turn = mcp_execution.mounted_memory_turn(
+        profile, ctx.mcp_servers, memory_turn
+    )
+    return knowledge_base.turn_notice(profile, final_turn)
 
 
 async def build_context(
@@ -232,14 +311,16 @@ def supports_sessions(definition: AgentDefinition, ctx: AgentContext) -> bool:
 def apply_context_policy(
     ctx: AgentContext,
     settings: context_service.ContextSettings,
-    conversation: Conversation,
+    conversation: Conversation | None,
 ) -> None:
     """把上下文上限 / 触发阈值写进上下文，供适配器生成内核原生压缩配置。
 
     - 上限按「自动跟随内核真实窗口」解析（见 ``ContextSettings.for_window``）；
     - 与平台压缩共用同一个 ``threshold_tokens``，避免「面板说没超、内核却提前压」。
     """
-    effective = settings.for_window(conversation.context_kernel_window_tokens)
+    # 召唤没有可复用的内核窗口，沿用用户设置的上限与阈值。
+    window = conversation.context_kernel_window_tokens if conversation is not None else None
+    effective = settings.for_window(window)
     ctx.context_limit_tokens = effective.limit_tokens
     ctx.context_trigger_tokens = effective.threshold_tokens
 
@@ -593,9 +674,11 @@ async def _prepare_turn(
     *,
     scenario: mcp_execution.McpScenario | None = None,
     owner_id: str | None | object = _OWNER_AUTO,
+    resources: PrepareResources | None = None,
 ) -> PreparedRun:
     if not registry.reserve(conversation_id):
         raise ConfigurationError("这条对话正在回复，请等本轮结束后再发送")
+    resources = resources or PrepareResources()
     try:
         return await _prepare_reserved(
             session,
@@ -604,14 +687,21 @@ async def _prepare_turn(
             trace_enabled,
             scenario=scenario,
             owner_id=owner_id,
+            resources=resources,
         )
-    except BaseException:
-        # 注册之后初始化轨迹等步骤仍可能失败，此时还没有后台任务负责清理。
-        run = registry.active_for(conversation_id)
-        if run is not None:
-            recording_gateway.registry.revoke_run(run.id)
-            registry.finish(run, "error")
-            run.close()
+    except BaseException as exc:
+        cancelled = isinstance(exc, asyncio.CancelledError)
+        # 先让出 / 回滚主事务，独立终态或会话失效补写才不会被主事务写锁挡住。
+        # 已提交成功后的 rollback 是空操作，不影响已落库消息。
+        await _rollback_quietly(session)
+        detail = None if cancelled else "本轮准备失败，请重试"
+        settle_task = asyncio.create_task(
+            _settle_prepare_resources(
+                resources, cancelled=cancelled, detail=detail
+            )
+        )
+        # 准备阶段的收尾由这个任务负责；等待期间再次收到取消也不打断清理。
+        await _wait_owned_task(settle_task)
         raise
     finally:
         registry.release(conversation_id)
@@ -621,8 +711,21 @@ async def _cleanup_managed_files(record: mcp_secrets.CleanupRecord | None) -> No
     """清掉本轮登记过的含密产物（幂等；只删登记过的文件）。
 
     运行结束（正常 / 取消 / 异常）都要调用它：含密配置不该在隔离目录里留一辈子。
+    桥接租约与文件清理相互独立：任一步失败都不能阻止另一步执行。
     """
-    if record is None or record.is_empty():
+    if record is None:
+        return
+    if record.bridge_lease_ids:
+        from . import mcp_bridge
+
+        lease_ids = list(record.bridge_lease_ids)
+        try:
+            await mcp_bridge.release_leases(lease_ids)
+        except Exception:  # noqa: BLE001 - 保留租约 id 供下次重试，文件仍要继续清理
+            logger.warning("清理 MCP 桥接租约失败，已保留租约记录", exc_info=True)
+        else:
+            record.bridge_lease_ids.clear()
+    if record.is_empty():
         return
     home = Path(record.home) if record.home else None
     if home is None:
@@ -636,6 +739,342 @@ async def _cleanup_managed_files(record: mcp_secrets.CleanupRecord | None) -> No
         logger.warning("清理含密 MCP 产物失败，请检查隔离目录和清单")
 
 
+async def _mark_turn_terminal(
+    message_id: str | None,
+    run_id: str | None,
+    *,
+    cancelled: bool,
+    detail: str | None = None,
+    secrets: tuple[str, ...] | list[str] = (),
+) -> tuple[str, str | None] | None:
+    """只补写本轮仍在生成的消息。未命中时读回同一轮已提交的结果，不补造消息。"""
+    if not message_id or not run_id:
+        raise RuntimeError("缺少本轮消息标识，无法写入终态")
+    error_text = None if cancelled else (
+        scrub(detail or "", secrets) or "本轮在启动前中止，请重试"
+    )
+    identity = (Message.id == message_id, Message.run_id == run_id)
+    async with SessionLocal() as verify:
+        result = await verify.execute(
+            update(Message)
+            .where(*identity, Message.status == "streaming")
+            .values(status="interrupted" if cancelled else "error", error=error_text)
+        )
+        # 提交确认丢失时，数据库可能已经保存了回复。不能再对外宣告失败。
+        if result.rowcount == 0:
+            row = (await verify.execute(
+                select(Message.status, Message.error).where(*identity)
+            )).one_or_none()
+            if row is not None:
+                return ("cancelled" if row.status == "interrupted" else row.status, row.error)
+        await verify.commit()
+    return None
+
+
+async def _rollback_quietly(session: AsyncSession) -> None:
+    """尽力回滚主事务以释放写锁；失败只记日志，不覆盖原始异常或取消。"""
+    try:
+        await session.rollback()
+    except BaseException as error:  # noqa: BLE001 - 清理失败不能掩盖原始异常
+        logger.warning(
+            "回滚主事务失败：%s",
+            type(error).__name__,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+
+
+async def _commit_turn(session: AsyncSession) -> None:
+    """在传播取消前等提交结束，由调用方释放事务后按本轮标识核对结果。"""
+    task = asyncio.create_task(session.commit())
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await _wait_owned_task(task)
+        raise
+
+
+async def _clear_session_invalidation_row(
+    conversation_id: str, previous_session_id: str
+) -> None:
+    """独立短事务按「仍等于旧值」条件清空旧会话，随后移除持久失效标记。"""
+    async with SessionLocal() as clear:
+        await clear.execute(
+            update(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.session_id == previous_session_id,
+            )
+            .values(session_id=None)
+        )
+        await clear.commit()
+    isolation.forget_session_invalidation(
+        isolation.scope_home_root(conversation_id), previous_session_id
+    )
+
+
+async def _persist_session_invalidation(
+    conversation_id: str,
+    previous_session_id: str | None,
+    *,
+    resources: PrepareResources | None = None,
+) -> bool:
+    """把隔离目录新建导致的旧会话失效显式持久化（R4c / R4d）。
+
+    目录新建时已在作用域目录写下持久失效标记；这里用独立短事务条件清除数据库
+    里的旧值，成功后移除标记。若清除被取消，先等独立写事务真正结束再传播取消
+    （避免调用方立刻读到旧值）；若失败则保留标记，下次准备自动识别并重试。
+    """
+    if not previous_session_id:
+        if resources is not None:
+            resources.invalidation_done = True
+        return True
+    task = asyncio.create_task(
+        _clear_session_invalidation_row(conversation_id, previous_session_id)
+    )
+    cancelled_exc: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancelled_exc = exc
+            continue
+        except BaseException:
+            break
+    success = False
+    if task.done():
+        if task.cancelled():
+            success = False
+        else:
+            error = task.exception()
+            if error is None:
+                success = True
+            else:
+                logger.warning(
+                    "持久化会话失效失败（新隔离目录已建立），已保留失效标记供下次重试：%s",
+                    type(error).__name__,
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+    if success and resources is not None:
+        resources.invalidation_done = True
+    if cancelled_exc is not None:
+        raise cancelled_exc
+    return success
+
+
+async def _settle_prepare_resources(
+    resources: PrepareResources,
+    *,
+    cancelled: bool,
+    detail: str | None,
+) -> None:
+    """准备流程未交出 ``PreparedRun`` 时的统一收尾（R7c / R7e / R7f / R4d）。
+
+    主事务此时已经回滚/结束；每一步独立兜底，辅助清理失败不阻止其余释放，
+    原始异常（或取消）由调用方继续传播。
+    """
+    status = "cancelled" if cancelled else "error"
+    if (
+        not resources.invalidation_done
+        and resources.invalidation_conversation_id
+        and resources.invalidation_session_id
+    ):
+        if not resources.invalidation_needed:
+            # 隔离层可能在抛错前已经写下持久失效标记（例如写入阶段失败）；
+            # 按标记补做一次数据库清除，避免回滚后旧会话被错误续接。
+            pending = isolation.pending_invalidated_sessions(
+                isolation.scope_home_root(resources.invalidation_conversation_id)
+            )
+            resources.invalidation_needed = (
+                resources.invalidation_session_id in pending
+            )
+        if resources.invalidation_needed:
+            try:
+                await _persist_session_invalidation(
+                    resources.invalidation_conversation_id,
+                    resources.invalidation_session_id,
+                    resources=resources,
+                )
+            except (Exception, asyncio.CancelledError):  # noqa: BLE001
+                # 保留失效标记给下次重试；辅助清理失败不阻止其余收尾。
+                logger.warning("准备失败后持久化会话失效失败", exc_info=True)
+    run = resources.run
+    if run is not None:
+        try:
+            recording_gateway.registry.revoke_run(run.id)
+        except Exception:  # noqa: BLE001
+            logger.warning("准备失败收尾吊销记录网关失败", exc_info=True)
+    try:
+        await _cleanup_managed_files(resources.cleanup)
+    except Exception:  # noqa: BLE001
+        logger.warning("准备失败收尾清理受管文件失败", exc_info=True)
+    if resources.task_context_id:
+        try:
+            task_card_mcp.finish(
+                resources.task_context_id,
+                "interrupted" if cancelled else "failed",
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("准备失败收尾结束任务卡上下文失败", exc_info=True)
+    turn = resources.turn
+    if turn is not None:
+        # 提交调用抛异常时无法仅凭返回值判断事务结果：原事务已结束/回滚、写锁已
+        # 释放，这里按保存的消息 id + run_id + streaming 条件更新实际存在的行；
+        # 真正回滚时 UPDATE 命中 0 行，不会补造消息（R7h）。
+        try:
+            await _mark_turn_terminal(
+                turn.assistant_message_id,
+                turn.run_id,
+                cancelled=cancelled,
+                detail=detail,
+                secrets=resources.secrets,
+            )
+        except Exception:  # noqa: BLE001 - 终态补写失败不能掩盖原始异常
+            logger.warning("准备失败后补写助手消息终态失败", exc_info=True)
+    if resources.trace is not None:
+        try:
+            await resources.trace.flush()
+        except Exception:  # noqa: BLE001
+            logger.warning("准备失败收尾 flush 轨迹失败", exc_info=True)
+    if run is not None:
+        try:
+            registry.finish(run, status)
+        except Exception:  # noqa: BLE001
+            logger.warning("准备失败收尾释放运行登记失败", exc_info=True)
+        with contextlib.suppress(Exception):
+            run.close()
+
+
+async def _settle_prepared(prepared: PreparedRun) -> None:
+    """统一终态收尾执行者（启动前中止 / 后台首次读取失败或取消 / 消费异常）。
+
+    每项资源清理独立兜底，确保即使终态写入异常也释放运行登记与订阅；只有终态
+    成功写入后 ``_abort_done`` 才为真，从而允许因写异常失败时再调用重试。
+    所有步骤幂等：重复收尾不重复发布终态事件，也不会覆盖已经完成的回复。
+
+    收尾只使用运行登记里的稳定标识（``run.id`` / ``run.assistant_message_id``），
+    绝不读取可能已随事务回滚而过期 / 脱离会话的 ORM 实例（R7g / R7h）。
+    """
+    run = prepared.run
+    cancelled = bool(getattr(prepared, "_abort_cancelled", False))
+    status = "cancelled" if cancelled else "error"
+    detail = getattr(prepared, "_abort_detail", None)
+    secrets = getattr(run, "secrets", ()) or ()
+    error_text = None if cancelled else (
+        scrub(detail or "", secrets) or "本轮在启动前中止，请重试"
+    )
+    persisted = getattr(prepared, "_persisted_status", None)
+    written = persisted is not None
+    if written:
+        status = persisted
+        error_text = getattr(prepared, "_persisted_error", None)
+    try:
+        try:
+            recording_gateway.registry.revoke_run(run.id)
+        except Exception:  # noqa: BLE001
+            logger.warning("运行收尾吊销记录网关失败", exc_info=True)
+        try:
+            await _cleanup_managed_files(getattr(prepared, "mcp_cleanup", None))
+        except Exception:  # noqa: BLE001
+            logger.warning("运行收尾清理受管文件失败", exc_info=True)
+        # 回滚后 ORM 对象可能已经脱离会话。只有运行登记中的标识可用于补写。
+        if not written and run.assistant_message_id:
+            try:
+                existing = await _mark_turn_terminal(
+                    run.assistant_message_id,
+                    run.id,
+                    cancelled=cancelled,
+                    detail=detail,
+                    secrets=secrets,
+                )
+                if existing is not None:
+                    status, error_text = existing
+                written = True
+            except Exception:  # noqa: BLE001 - 写入失败不阻止释放，后续可重试
+                logger.warning("运行收尾补写助手消息终态失败", exc_info=True)
+        task_context_id = getattr(prepared, "mcp_task_context_id", None)
+        if task_context_id:
+            try:
+                card_status = {"cancelled": "interrupted", "complete": "complete"}.get(
+                    status, "failed"
+                )
+                task_card_mcp.finish(task_context_id, card_status)
+            except Exception:  # noqa: BLE001
+                logger.warning("运行收尾结束任务卡上下文失败", exc_info=True)
+        trace = getattr(prepared, "trace", None)
+        if trace is not None:
+            try:
+                await trace.flush()
+            except Exception:  # noqa: BLE001
+                logger.warning("运行收尾 flush 轨迹失败", exc_info=True)
+        try:
+            _publish_terminal(prepared, status, error_text, settling=True)
+        except Exception:  # noqa: BLE001 - 订阅释放比事件更优先
+            logger.warning("运行收尾发布终态事件失败", exc_info=True)
+    finally:
+        # 无论前面哪一步意外失败，都必须释放运行登记并关闭订阅。
+        try:
+            registry.finish(run, status)
+        except Exception:  # noqa: BLE001
+            logger.warning("运行收尾释放运行登记失败", exc_info=True)
+        finally:
+            with contextlib.suppress(Exception):
+                run.close()
+    if written:
+        prepared._abort_done = True
+
+
+def _start_settlement(
+    prepared: PreparedRun,
+    *,
+    cancelled: bool,
+    detail: str | None = None,
+) -> asyncio.Task[None]:
+    """同步获取或创建共享收尾任务（供异步入口与任务完成回调复用）。"""
+    task = prepared.run.settlement_task
+    if task is not None and (not task.done() or prepared._abort_done):
+        return task
+    # 第一次收尾决定异常原因；并发调用或失败后的重试不能改写已经发布的终态。
+    if task is None:
+        prepared._abort_cancelled = cancelled
+        prepared._abort_detail = detail
+    task = asyncio.create_task(_settle_prepared(prepared))
+    prepared.run.settlement_task = task
+    return task
+
+
+async def _ensure_settlement(
+    prepared: PreparedRun,
+    *,
+    cancelled: bool,
+    detail: str | None = None,
+) -> None:
+    """启动或等待本轮共享收尾任务：并发 / 重复调用共用同一次清理（R7d / R7f）。"""
+    if getattr(prepared, "_abort_done", False):
+        return
+    task = _start_settlement(prepared, cancelled=cancelled, detail=detail)
+    await asyncio.shield(task)
+
+
+async def abort_prepared(
+    prepared: PreparedRun, *, cancelled: bool = False, detail: str | None = None
+) -> None:
+    """准备完成但**尚未启动**就失败时（提交 / 调度异常）回收本轮全部资源。
+
+    并发调用等待同一次清理；调用者被取消只向调用者传播 CancelledError，由内部
+    持有的清理任务继续完成（明确的资源所有者）；物理清理/终态写入/登记释放
+    均幂等，终态写入失败时允许再次调用重试。已经交给后台任务的运行不受影响。
+    """
+    run = prepared.run
+    if getattr(run, "task", None) is not None:
+        # 已有后台任务（运行中或已结束）：不属于「启动前中止」，不再抢收。
+        return
+    if getattr(prepared, "_abort_done", False):
+        return
+    if not cancelled and detail is None:
+        detail = "本轮在启动前中止，请重试"
+    await _ensure_settlement(prepared, cancelled=cancelled, detail=detail)
+
+
 async def _prepare_reserved(
     session: AsyncSession,
     conversation_id: str,
@@ -644,6 +1083,7 @@ async def _prepare_reserved(
     *,
     scenario: mcp_execution.McpScenario | None = None,
     owner_id: str | None | object = _OWNER_AUTO,
+    resources: PrepareResources,
 ) -> PreparedRun:
     regenerate = payload is None
     conversation = await _load(session, Conversation, conversation_id)
@@ -689,6 +1129,7 @@ async def _prepare_reserved(
             definition,
             device,
             trace_enabled=trace_enabled,
+            resources=resources,
         )
 
     #: 只有「主场运行 + 持久会话 + MCP 内核 + 灰度开关打开」才挂任务卡 MCP。
@@ -697,6 +1138,7 @@ async def _prepare_reserved(
         and not summon_profile_id
         and definition.capabilities.mcp
         and get_settings().task_card_mcp
+        and task_card_route_allowed(definition)
     )
     mcp_task_context_id: str | None = None
 
@@ -724,23 +1166,71 @@ async def _prepare_reserved(
         device_id=device.id if device is not None else None,
     )
     cleanup_record = mcp_secrets.CleanupRecord(execution_id=scope.execution_id)
+    resources.cleanup = cleanup_record
+    # —— 会话决策：先记录准备前持久化的原会话与当轮意图，不在读取历史前改脏 ORM ——
+    # 召唤轮严格不改动主场会话（R4e：reset_session 只在主场生效）。
+    persisted_session_id = conversation.session_id
+    reset_requested = bool(getattr(payload, "reset_session", False)) and not summon_profile_id
+    plan = SessionPlan(
+        persisted_id=persisted_session_id,
+        force_new=bool(regenerate or reset_requested),
+        persist_session=persist_session,
+    )
+    if not summon_profile_id and persist_session and persisted_session_id:
+        resources.invalidation_conversation_id = conversation.id
+        resources.invalidation_session_id = persisted_session_id
+        pending = isolation.pending_invalidated_sessions(
+            isolation.scope_home_root(conversation.id)
+        )
+        if persisted_session_id in pending:
+            # 上一轮目录新建后数据库清除被取消/失败：本轮继续按物理失效处理并重试清除。
+            plan.invalidated = True
+            resources.invalidation_needed = True
+    if not summon_profile_id and (plan.force_new or plan.invalidated):
+        # 只改内存对象上的有效会话视图（不标脏 ORM，避免 autoflush 抢占 SQLite 写锁）；
+        # 主事务确实需要持久化 NULL 时在提交前显式 flag_modified。
+        set_committed_value(conversation, "session_id", None)
+    if plan.invalidated and plan.persisted_id:
+        await _persist_session_invalidation(
+            conversation.id, plan.persisted_id, resources=resources
+        )
     try:
         selections = await mcp_execution.resolve_bindings(session, scope, profile)
     except mcp_execution.McpError as exc:
         raise ConfigurationError(str(exc)) from None
-    # 知识库提示按本轮**已确认的无密选择**生成：估算、压缩与实际发送共用同一份文本。
+    # 记忆库只在本轮**准备阶段真正尝试一次**（ensure_project + memory_spec）；
+    # 知识库提示与压缩估算都按**最终实际挂载**结果生成，不能凭候选/元数据提前承诺
+    # 工具可用（R4）。只读预览与独立估算函数保持无外部副作用。
     try:
         memory_turn = mcp_execution.memory_turn_from_selections(
-            profile, selections, scenario=scope_scenario
+            profile, selections, scenario=scope_scenario, definition=definition
         )
     except mcp_execution.McpError as exc:
         raise ConfigurationError(str(exc)) from None
-    knowledge_notice = knowledge_base.turn_notice(profile, memory_turn)
+    provisional_notice = (
+        knowledge_base.turn_notice(profile, memory_turn)
+        if knowledge_base.uses_memora(profile)
+        else None
+    )
+
+    async def _record_invalidation() -> None:
+        """隔离层明确标记失效后，持久化旧会话失效并同步有效视图（幂等）。"""
+        if summon_profile_id or not persist_session or not persisted_session_id:
+            return
+        if not (ctx.session_invalidated or plan.invalidated):
+            return
+        plan.invalidated = True
+        resources.invalidation_needed = True
+        resources.invalidation_conversation_id = conversation.id
+        resources.invalidation_session_id = persisted_session_id
+        set_committed_value(conversation, "session_id", None)
+        if not resources.invalidation_done:
+            await _persist_session_invalidation(
+                conversation.id, persisted_session_id, resources=resources
+            )
 
     try:
         workspace = getattr(payload, "workspace_dir", None) or resolve_workspace(conversation)
-        if regenerate or payload.reset_session:
-            conversation.session_id = None
 
         existing = await context_service.load_history(session, conversation)
         replaced_ids: tuple[str, ...] = ()
@@ -763,49 +1253,35 @@ async def _prepare_reserved(
             mcp_task_context_id, notice = await _begin_task_card_context(
                 session, conversation, request_text
             )
+            resources.task_context_id = mcp_task_context_id
         if not notice and persist_session:
             notice = await _task_card_notice(session, conversation.id, request_text)
         prompt_text = f"{content}\n\n{notice}" if notice else content
         credentials = await decrypt_for_profile(session, profile.id)
-        # 估算口径与 ① 实际发送同一份拼装：记忆块同样计入「会不会触发压缩」的判断。
-        effective_system_prompt = compose_system_prompt(
-            profile, credentials, knowledge_notice=knowledge_notice
-        )
-
-        # 落库的仍是用户原文 + 附件说明；任务卡协议只进本轮请求，不污染对话记录。
-        if not regenerate:
-            session.add(user_message)
-
-        # —— 上下文自动压缩：先量一量这一轮会不会顶到阈值，再决定历史怎么裁 ————————
         context_settings = await context_service.resolve_settings(session, conversation)
-        context_notices = await _auto_compact_context(
-            conversation,
-            existing,
-            system_prompt=effective_system_prompt,
-            prompt=prompt_text,
-            settings=context_settings,
-        )
-        history = context_service.build_history(existing, conversation)
+        pre_history = context_service.build_history(existing, conversation)
         if summon_profile_id:
             # 召唤轮：无可续接会话是常态，共享对话历史（只含最终回复）作为前置上下文。
             ctx = await build_context(
-                session, definition, profile, gateway, conversation, prompt_text, history, workspace,
+                session, definition, profile, gateway, conversation, prompt_text, pre_history, workspace,
                 model_override=SUMMON_IGNORE_MODEL, session_id=None, credentials=credentials,
-                knowledge_notice=knowledge_notice,
+                knowledge_notice=provisional_notice,
             )
-            ctx.prompt = prior_context_prompt(history, ctx.prompt)
         else:
             ctx = await build_context(
-                session, definition, profile, gateway, conversation, prompt_text, history, workspace,
-                credentials=credentials, knowledge_notice=knowledge_notice,
+                session, definition, profile, gateway, conversation, prompt_text, pre_history, workspace,
+                session_id=plan.resume_id(), credentials=credentials,
+                knowledge_notice=provisional_notice,
             )
+            ctx.persisted_session_id = persisted_session_id
         # 原生压缩口径：上限 / 阈值在估算与压缩都算完之后再下发，保证与平台压缩同一份。
-        apply_context_policy(ctx, context_settings, conversation)
+        apply_context_policy(ctx, context_settings, conversation if plan.persist_session else None)
         # 适配器据此只预允许任务卡工具（见 Claude Code / CodeBuddy 的权限配置）。
         ctx.task_card_mcp = bool(mcp_task_context_id)
         skill_warnings = await prepare_skill_home(
             session, definition, profile, conversation, ctx, scope_id=home_scope
         )
+        await _record_invalidation()
         try:
             mcp_warnings = await prepare_mcp_home(
                 session,
@@ -822,6 +1298,8 @@ async def _prepare_reserved(
         except mcp_execution.McpError as exc:
             # 运行前的 MCP 失败要转成配置错误：接口层据此给 409，而不是 500。
             raise ConfigurationError(str(exc)) from None
+        # 无技能挂载面、由 MCP 物化首次建家的情况也要持久化失效（R4c）。
+        await _record_invalidation()
         if mcp_task_context_id:
             # 家目录已物化：把令牌落进 task-card/，MCP 子进程才读得到。
             root = (
@@ -833,6 +1311,52 @@ async def _prepare_reserved(
                 logger.warning("任务卡 MCP 凭据无法落盘，本轮工具调用会失败")
                 task_card_mcp.finish(mcp_task_context_id, "failed")
                 mcp_task_context_id = None
+                resources.task_context_id = None
+                ctx.task_card_mcp = False
+                raise ConfigurationError(
+                    "任务进度卡 MCP 凭据写入失败，已终止本轮准备，请检查隔离目录权限"
+                )
+        # 最终提示只看真实挂载结果（准备失败、可回退项、挂载审计剔除都反映在这里），
+        # 并统一并入适配器渲染的技能索引（R4a：不能把物化阶段写入的索引覆盖掉）。
+        knowledge_notice = _knowledge_notice_for_mounted(profile, ctx, memory_turn)
+        ctx.system_prompt = system_prompt_with_skill_index(
+            compose_system_prompt(
+                profile, credentials, knowledge_notice=knowledge_notice
+            ),
+            ctx.skill_index_prompt,
+        )
+        effective_system_prompt = ctx.system_prompt
+
+        # 落库的仍是用户原文 + 附件说明；任务卡协议只进本轮请求，不污染对话记录。
+        if not regenerate:
+            session.add(user_message)
+
+        # —— 上下文自动压缩：先量一量这一轮会不会顶到阈值，再决定历史怎么裁 ————————
+        # 召唤轮是隔离的一次性作答，不修改主场会话的压缩摘要 / 会话 id（R4e）；
+        # 否则一次大上下文召唤可能替主场清空会话，违反召唤隔离约定。
+        if summon_profile_id:
+            context_notices = []
+            compaction_cleared = False
+        else:
+            session_before_compact = conversation.session_id
+            context_notices = await _auto_compact_context(
+                conversation,
+                existing,
+                system_prompt=effective_system_prompt,
+                prompt=prompt_text,
+                settings=context_settings,
+            )
+            compaction_cleared = bool(
+                session_before_compact is not None and conversation.session_id is None
+            )
+        history = context_service.build_history(existing, conversation)
+        ctx.history = history
+        if not summon_profile_id and compaction_cleared:
+            # 压缩清掉内核会话 id（改用注入的历史与摘要），同步到本轮上下文；
+            # 物化 / 新建隔离目录 / 主动重置已置空的决定不能被旧值写回（R4b）。
+            ctx.session_id = None
+        if summon_profile_id:
+            ctx.prompt = prior_context_prompt(history, ctx.prompt)
         if not summon_profile_id and not supports_sessions(definition, ctx):
             ctx.session_id = None
             if not definition.capabilities.native_system_prompt:
@@ -844,10 +1368,19 @@ async def _prepare_reserved(
             # 一旦本轮建立新的内核会话，下一轮自动恢复原生续接。
             ctx.prompt = prior_context_prompt(history, ctx.prompt)
 
+        # 主事务需要持久化会话清空的情况（主动重置/重生成、物理失效、压缩）：
+        # 到提交前才标脏，避免提前 autoflush 与独立失效写事务抢 SQLite 写锁（R4d）。
+        if not summon_profile_id and persist_session and (
+            plan.force_new or plan.invalidated or compaction_cleared
+        ):
+            set_committed_value(conversation, "session_id", None)
+            flag_modified(conversation, "session_id")
+
         # 运行 id 在落库助手消息之前生成：同一条消息要带着 run_id 入库，
         # 外部 MCP 在运行结束后才能凭 run_id 反查到消息与完整过程。
         run_id = uuid.uuid4().hex
         assistant_message = Message(
+            id=new_id(),
             conversation_id=conversation.id,
             role="assistant",
             content="",
@@ -864,7 +1397,18 @@ async def _prepare_reserved(
             conversation.title = payload.content.strip().splitlines()[0][:80]
         conversation.updated_at = datetime.now(timezone.utc)
 
-        await session.commit()
+        # 提交之前保存不可变消息标识与 run_id（R7e）：即使提交成功但驱动尚未返回时
+        # 被取消，也能用独立短事务条件更新本轮消息；提交失败/回滚不会补造。
+        resources.turn = TurnCommit(assistant_message.id, run_id)
+        await _commit_turn(session)
+        if resources.invalidation_needed and persisted_session_id:
+            # 主事务已确认提交：清掉持久失效标记（若独立清除曾失败，这里已由主事务兜底）。
+            with contextlib.suppress(Exception):
+                isolation.forget_session_invalidation(
+                    isolation.scope_home_root(conversation.id), persisted_session_id
+                )
+        # 从这一刻起消息已落库：后续 refresh / 注册 / 轨迹初始化失败或取消都由
+        # 准备流程负责按本轮消息标识补写终态（R7c）；提交前失败不得补造消息。
         await session.refresh(user_message)
         await session.refresh(assistant_message)
 
@@ -877,10 +1421,12 @@ async def _prepare_reserved(
             agent_avatar=profile.avatar,
             agent_avatar_preset=profile.avatar_preset,
         )
+        resources.run = run
         run.user_message_id = user_message.id
         run.assistant_message_id = assistant_message.id
         # 任务卡等旁路写入口不走 scrub_event，收口前先记住本轮敏感值。
         run.secrets = run_secrets(ctx)
+        resources.secrets = tuple(run.secrets)
         if mcp_task_context_id:
             # run_id / 锚点消息只有注册之后才有；此前没有 agent 在跑，不可能收到工具调用。
             task_card_mcp.bind(
@@ -907,6 +1453,7 @@ async def _prepare_reserved(
             user_message_id=user_message.id,
             trace_enabled=trace_enabled,
         )
+        resources.trace = trace
         return PreparedRun(
             conversation=conversation,
             profile=profile,
@@ -929,12 +1476,8 @@ async def _prepare_reserved(
             mcp_cleanup=cleanup_record,
         )
     except BaseException:
-        # begin() 之后到返回之间的任何异常都不会走到 consume_run 的 finally：
-        # 在这里补一次收口，避免失败轮泄漏 active binding 与凭据目录（finish 幂等）。
-        if mcp_task_context_id:
-            task_card_mcp.finish(mcp_task_context_id, "failed")
-        # 含密产物：本轮没跑起来 → 当场清掉（只删本轮登记过的文件）。
-        await _cleanup_managed_files(cleanup_record)
+        # 收尾统一交给 _prepare_turn 持有的 PrepareResources（回滚主事务后再补写）；
+        # 这里只负责把取消/原始异常原样传出去，不再各写一套清理。
         raise
 
 
@@ -977,6 +1520,7 @@ async def prepare_remote_run(
     device: Device,
     *,
     trace_enabled: bool = False,
+    resources: PrepareResources,
 ) -> PreparedRun:
     """为「绑在远程设备上的对话」准备一轮。
 
@@ -1007,6 +1551,7 @@ async def prepare_remote_run(
     session.add(user_message)
     run_id = uuid.uuid4().hex
     assistant_message = Message(
+        id=new_id(),
         conversation_id=conversation.id,
         role="assistant",
         content="",
@@ -1021,7 +1566,9 @@ async def prepare_remote_run(
         conversation.title = content.strip().splitlines()[0][:80]
     conversation.updated_at = datetime.now(timezone.utc)
 
-    await session.commit()
+    # 与本地准备共用提交 / 取消恢复逻辑（R7e）：提交前保存本轮不可变标识。
+    resources.turn = TurnCommit(assistant_message.id, run_id)
+    await _commit_turn(session)
     await session.refresh(user_message)
     await session.refresh(assistant_message)
 
@@ -1034,8 +1581,10 @@ async def prepare_remote_run(
         agent_avatar=profile.avatar,
         agent_avatar_preset=profile.avatar_preset,
     )
+    resources.run = run
     run.user_message_id = user_message.id
     run.assistant_message_id = assistant_message.id
+    resources.secrets = tuple(run.secrets)
 
     #: 远端那台机器自己挑智能体、网关与凭据；本机的上下文只是「把这一轮说清楚」。
     ctx = AgentContext(
@@ -1055,6 +1604,7 @@ async def prepare_remote_run(
         user_message_id=user_message.id,
         trace_enabled=trace_enabled,
     )
+    resources.trace = trace
     return PreparedRun(
         conversation=conversation,
         profile=profile,
@@ -1166,49 +1716,136 @@ async def _execute_prepared(prepared: PreparedRun) -> None:
     浏览器刷新 / 关页面只会让 SSE 订阅者离开，**不能**终止这次运行：
     事件仍写进 ``ActiveRun`` 的缓冲与数据库，重新打开对话（或另一台设备）再订阅
     就能从缓冲重放，接着看实时输出。
+
+    后台任务接手后（``start_run`` 交接完成）即由它负责本轮全部资源：首次读取
+    对话 / 消息时失败或被取消，同样进入统一收尾（R7f），不能把任务卡上下文、
+    受管文件、记录网关绑定或运行登记留在半途。
     """
     run = prepared.run
     try:
         # 请求作用域的 session 在响应返回后就关闭了，后台运行必须自己开一个。
         async with SessionLocal() as session:
-            conversation = await session.get(Conversation, prepared.conversation.id)
-            assistant = await session.get(Message, prepared.assistant_message.id)
+            conversation = await session.get(Conversation, run.conversation_id)
+            assistant = await session.get(Message, run.assistant_message_id)
             if conversation is not None:
                 prepared.conversation = conversation
             if assistant is not None:
                 prepared.assistant_message = assistant
             async for event in consume_run(session, prepared):
+                if event.type is EventType.RUN_FINISHED:
+                    # 回复事务成功后才能把内核终态发布给订阅者。
+                    prepared._pending_terminal = event
+                    continue
                 run.publish(event.to_dict())
+                if event.type is EventType.ERROR:
+                    prepared._error_event_published = True
     except asyncio.CancelledError:
-        # 读取对话阶段也可能被取消，此时还没进入 consume_run 的收尾。
-        await _cleanup_managed_files(prepared.mcp_cleanup)
-        # 服务关闭：consume_run 的 finally 已经落库并登记结束，这里只补齐事件流。
-        # 取消可能打断 consume_run 的 flush，这里再补一次，避免丢最后一批轨迹。
-        if prepared.trace is not None:
-            with contextlib.suppress(Exception):
-                await prepared.trace.flush()
-        run.publish(error("运行已中断").to_dict())
-        run.publish(run_finished("cancelled").to_dict())
-        registry.finish(run, "cancelled")
+        # 后台任务取消（含首次读取阶段 / 服务关闭）：由统一收尾补终态、释放资源；
+        # 原始取消信号仍然向上传播（保留后台任务被取消的语义）。
+        await _settle_background(prepared, cancelled=True, detail=None)
         raise
     except Exception as exc:  # noqa: BLE001 - 后台任务绝不能静默消失
-        await _cleanup_managed_files(prepared.mcp_cleanup)
-        detail = scrub(str(exc), run.secrets) or "智能体运行失败"
-        run.publish(error(detail).to_dict())
-        run.publish(run_finished("error", detail=detail).to_dict())
-        registry.finish(run, "error")
-        # 运行还没进入 consume_run 就失败时，占位消息会一直停在 streaming，补一次终态。
+        detail = scrub(str(exc), getattr(run, "secrets", ()) or ()) or "智能体运行失败"
+        await _settle_background(prepared, cancelled=False, detail=detail)
+    else:
+        # consume_run 正常结束 = 回复事务已经提交成功；此时才发布与落库结果一致的
+        # 唯一成功/失败终态事件（没有收到适配器终态时按实际落库状态补齐）。
         try:
-            async with SessionLocal() as session:
-                assistant = await session.get(Message, prepared.assistant_message.id)
-                if assistant is not None and assistant.status == "streaming":
-                    assistant.status = "error"
-                    assistant.error = detail
-                    await session.commit()
-        except Exception:  # noqa: BLE001 - 收尾失败不能掩盖上面已经上报的错误
-            logger.warning("运行失败后补写助手消息终态失败", exc_info=True)
+            _publish_terminal(prepared, prepared._persisted_status, prepared._persisted_error)
+        except Exception:  # noqa: BLE001 - 发布失败不能掩盖已经完成的落库
+            logger.warning("发布持久化后的运行终态事件失败", exc_info=True)
     finally:
-        run.close()
+        with contextlib.suppress(Exception):
+            run.close()
+
+
+async def _wait_owned_task(task: asyncio.Task[Any]) -> None:
+    """等待已交出的提交或收尾任务结束，期间再次收到取消也不打断它。"""
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+        except BaseException:
+            break
+    if task.done() and not task.cancelled():
+        error = task.exception()
+        if error is not None:
+            logger.warning(
+                "等待运行任务结束时出现异常：%s",
+                type(error).__name__,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
+
+async def _settle_background(
+    prepared: PreparedRun, *, cancelled: bool, detail: str | None
+) -> None:
+    """后台任务接手后的统一收尾（R7f）：复用幂等结算，取消时等收尾完成再传播。"""
+    if prepared.run.finished and getattr(prepared, "_persisted_status", None) is not None:
+        # 登记已释放，可能只剩轨迹刷新或关闭会话。保留落库结果，不重复清理。
+        _publish_terminal(prepared, prepared._persisted_status, prepared._persisted_error)
+        return
+    try:
+        await _ensure_settlement(prepared, cancelled=cancelled, detail=detail)
+    except asyncio.CancelledError:
+        task = prepared.run.settlement_task
+        if task is not None:
+            await _wait_owned_task(task)
+        raise
+    except Exception:  # noqa: BLE001 - 后台任务不能因收尾辅助异常静默消失
+        logger.warning("后台收尾异常", exc_info=True)
+
+
+def _publish_terminal(
+    prepared: PreparedRun, status: str | None, detail: str | None, *, settling: bool = False
+) -> None:
+    """正常消费和异常收尾共用一次终态发布，保留与实际结果匹配的内核运行信息。"""
+    run = prepared.run
+    if run.ended or getattr(prepared, "_run_finished_published", False):
+        return
+    pending = getattr(prepared, "_pending_terminal", None)
+    payload = dict(pending.payload) if pending else {}
+    outcome = {"complete": "ok", "error": "error", "cancelled": "cancelled"}.get(status)
+    if outcome is None:
+        outcome = str(payload.get("status") or "error")
+    if settling and outcome != "ok" and not getattr(prepared, "_error_event_published", False):
+        text = "运行已中断" if outcome == "cancelled" else detail or "本轮运行失败，请重试"
+        run.publish(error(text).to_dict())
+        prepared._error_event_published = True
+    if payload.pop("status", None) != outcome:
+        payload.clear()
+    if outcome == "error" and detail:
+        payload.setdefault("detail", detail)
+    run.publish(run_finished(outcome, **payload).to_dict())
+    prepared._run_finished_published = True
+
+
+def _on_background_task_done(prepared: PreparedRun, task: asyncio.Task[Any]) -> None:
+    """后台任务结束后的兜底清理（R7i）。
+
+    任务可能在首次调度前就被取消，此时 ``_execute_prepared`` 的 ``finally`` 不会
+    执行；由完成回调识别「任务已结束但运行尚未收尾」的情况，交给有明确持有者的
+    共享收尾任务处理。正常完成或已在后台协程内收尾的运行不会重复收尾。
+    """
+    run = prepared.run
+    if run.finished or prepared._abort_done:
+        return
+    cancelled = task.cancelled()
+    detail = None
+    if not cancelled:
+        failure = task.exception()
+        detail = (scrub(str(failure), run.secrets) if failure else "") or "智能体运行失败"
+    try:
+        _start_settlement(prepared, cancelled=cancelled, detail=detail)
+    except RuntimeError:
+        # 事件循环已关闭（应用退出）：同步释放登记与订阅，避免残留占用。
+        try:
+            registry.finish(run, "cancelled" if cancelled else "error")
+        except Exception:  # noqa: BLE001
+            logger.warning("后台任务结束回调释放运行登记失败", exc_info=True)
+        with contextlib.suppress(Exception):
+            run.close()
 
 
 def start_run(prepared: PreparedRun) -> None:
@@ -1228,7 +1865,12 @@ def start_run(prepared: PreparedRun) -> None:
             "agent": prepared.profile.name,
         }
     )
-    run.task = asyncio.create_task(_execute_prepared(prepared))
+    task = asyncio.create_task(_execute_prepared(prepared))
+    run.task = task
+    # 首次调度前被取消时协程体不会执行，由完成回调接手幂等收尾（R7i）。
+    task.add_done_callback(
+        lambda done, prepared=prepared: _on_background_task_done(prepared, done)
+    )
 
 
 def _publish_task_card(prepared: PreparedRun, card: Any) -> None:
@@ -1281,6 +1923,12 @@ def _remote_stream(prepared: PreparedRun) -> AsyncIterator[AgentEvent]:
         timeout_seconds=resolve_timeout_limit(prepared.run),
         state=prepared.remote_state,
     )
+
+
+def _framework_event_text(prepared: PreparedRun, text: str) -> str:
+    """框架自产日志/告警统一脱敏后再推事件：不依赖适配器通道的 scrub_event。"""
+    secrets = prepared.run.secrets if prepared.run is not None else ()
+    return scrub(text or "", secrets) or ""
 
 
 async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIterator[AgentEvent]:
@@ -1384,17 +2032,21 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         )
 
     for warning in prepared.skill_warnings:
-        text = f"技能：{warning}"
+        raw = f"技能：{warning}"
+        # 框架自产告警同样要过脱敏：它们不经过适配器事件通道的 scrub_event。
+        text = _framework_event_text(prepared, raw)
         _append_log_part(text, "warn")
         yield log(text, "warn")
     for warning in prepared.mcp_warnings:
-        text = f"MCP：{warning}"
+        raw = f"MCP：{warning}"
+        text = _framework_event_text(prepared, raw)
         _append_log_part(text, "warn")
         yield log(text, "warn")
     for notice in prepared.context_notices:
         # 上下文自动压缩的说明：成功 / 失败都要让用户看得到（按钮与详情面板也会展示）。
-        _append_log_part(notice, "info")
-        yield log(notice, "info")
+        text = _framework_event_text(prepared, f"{notice}")
+        _append_log_part(text, "info")
+        yield log(text, "info")
 
     #: 显式持有事件流：消费端被取消时，下面的 finally 要主动 aclose，
     #: 才能立刻执行 API 内核 `stream()` 的 finally（关 MCP 子进程 / HTTP 连接）。
@@ -1516,7 +2168,7 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                 # 只有主场运行才把内核回报的会话 id 写回对话；@ 召唤轮回报的
                 # session_id 属于召唤者自己的一次性会话，写回去会让主场内核下一轮
                 # 拿别人的会话 id 去 resume（直接报错或张冠李戴）。
-                if prepared.persist_session:
+                if prepared.owns_conversation_state():
                     prepared.conversation.session_id = event.payload.get("session_id")
                     session.add(prepared.conversation)
             elif event.type is EventType.ERROR:
@@ -1638,13 +2290,17 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         message.context_snapshot_at = context_snapshot_at
         message.error = error_text
         message.status = "error" if status == "error" else ("interrupted" if status == "cancelled" else "complete")
-        if kernel_compacted_at is not None:
-            # 内核压缩发生在本轮：记下事件时刻，估算层据此让更早的快照失效
-            # （见 runtime/context._snapshot_index 的内核压缩失效线）。
-            prepared.conversation.context_kernel_compacted_at = kernel_compacted_at
-        if kernel_window is not None:
-            # 内核窗口（模型真正的上限）：落库后「自动」模式下限跟随它。
-            prepared.conversation.context_kernel_window_tokens = kernel_window
+        # 对话级内核状态（窗口 / 压缩时间）只允许拥有对话归属的主场运行写回；
+        # @ 召唤轮的窗口与压缩通知只属于它自己的本轮事件，不能污染主场（R4f）。
+        # 消息级快照仍保留在召唤轮自己的消息上，由 agent_profile_id 与主场隔离。
+        if prepared.owns_conversation_state():
+            if kernel_compacted_at is not None:
+                # 内核压缩发生在本轮：记下事件时刻，估算层据此让更早的快照失效
+                # （见 runtime/context._snapshot_index 的内核压缩失效线）。
+                prepared.conversation.context_kernel_compacted_at = kernel_compacted_at
+            if kernel_window is not None:
+                # 内核窗口（模型真正的上限）：落库后「自动」模式下限跟随它。
+                prepared.conversation.context_kernel_window_tokens = kernel_window
         prepared.conversation.updated_at = datetime.now(timezone.utc)
         # 远端那条对话的 id：记下来，下一轮转发时带回去就能续上远端的历史与内核会话。
         if prepared.remote_state is not None and prepared.remote_state.conversation_id:
@@ -1662,12 +2318,13 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                     old = await session.get(Message, old_id)
                     if old is not None and old.conversation_id == message.conversation_id:
                         await session.delete(old)
-            await session.commit()
+            await _commit_turn(session)
         except Exception:
-            await session.rollback()
-            if prepared.mcp_task_context_id:
-                task_card_mcp.finish(prepared.mcp_task_context_id, "failed")
+            await _rollback_quietly(session)
             raise RuntimeError("回复保存失败，请刷新对话确认历史记录") from None
+        # 回复事务已提交成功：记录落库结果，供后台入口发布与之匹配的成功终态。
+        prepared._persisted_status = status
+        prepared._persisted_error = error_text
         # 任务进度卡片只在「消息已提交 + 本轮成功结束 + 主场运行」时应用。
         # 卡片写入内部吞异常（独立会话），绝不影响上面的消息落库。
         #

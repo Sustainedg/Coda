@@ -28,6 +28,7 @@ from ..runtime.mcp_execution import McpScenario
 from ..runtime.task_cards import strip_task_card
 from ..runtime.service import (
     ConfigurationError,
+    abort_prepared,
     new_conversation,
     prepare_run,
     resolve_workspace,
@@ -139,36 +140,46 @@ async def dispatch_message(connection: ImConnection, message: InboundMessage) ->
         chat=message.chat,
         options=clean_options(getattr(connection, "options", None)),
     )
-    async with SessionLocal() as session:
-        row = await session.get(ImConnection, connection.id)
-        if row is None:
-            raise ImReplyError("这个 IM 机器人已经被移除了")
-        chat_row = await ensure_chat(session, row, message.chat)
-        conversation = await ensure_conversation(session, row, chat_row)
-        workspace = resolve_workspace(conversation)
-        try:
-            stored = store_files(workspace, message.images, message.files)
-        except attachments.AttachmentError as exc:
-            raise ImReplyError(str(exc)) from None
-        content = message.text.strip()
-        if not content and stored:
-            content = "（收到附件，请查看）"
-        payload = SendMessage(content=content, attachments=stored)
-        prepared = await prepare_run(
-            session,
-            conversation.id,
-            payload,
-            scenario=McpScenario.IM,
-            owner_id=row.owner_id,
-        )
-        await session.commit()
-    if prepared.title_pending:
-        titles.schedule(
-            prepared.conversation.id,
-            prepared.conversation.title,
-            prepared.user_message.content,
-        )
-    start_run(prepared)
+    prepared = None
+    try:
+        async with SessionLocal() as session:
+            row = await session.get(ImConnection, connection.id)
+            if row is None:
+                raise ImReplyError("这个 IM 机器人已经被移除了")
+            chat_row = await ensure_chat(session, row, message.chat)
+            conversation = await ensure_conversation(session, row, chat_row)
+            workspace = resolve_workspace(conversation)
+            try:
+                stored = store_files(workspace, message.images, message.files)
+            except attachments.AttachmentError as exc:
+                raise ImReplyError(str(exc)) from None
+            content = message.text.strip()
+            if not content and stored:
+                content = "（收到附件，请查看）"
+            payload = SendMessage(content=content, attachments=stored)
+            prepared = await prepare_run(
+                session,
+                conversation.id,
+                payload,
+                scenario=McpScenario.IM,
+                owner_id=row.owner_id,
+            )
+            await session.commit()
+        if prepared.title_pending:
+            titles.schedule(
+                prepared.conversation.id,
+                prepared.conversation.title,
+                prepared.user_message.content,
+            )
+        start_run(prepared)
+    except BaseException as exc:
+        # 准备成功后（已建租约 / 含密产物 / 家目录锁 / run 登记）若提交或启动失败，
+        # 必须回收，否则对话会永久卡在「正在回复」且家目录被独占。
+        if prepared is not None:
+            await abort_prepared(
+                prepared, cancelled=isinstance(exc, asyncio.CancelledError)
+            )
+        raise
     await _collect(prepared.run, sink)
     return sink
 

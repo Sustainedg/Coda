@@ -225,6 +225,10 @@ dsh 通过 `coda-mcp.patch.yml` 里的 `dsh-mcp-client` 连上，
 YAML 标量统一 `json.dumps` 转义。`env` / `headers` 的明文由框架解密注入，
 文件权限 0600，不进提示词 / 事件 / 日志。
 
+能力声明与挂载保持一致：共享 / 无鉴权支持 stdio、Streamable HTTP，旧 SSE 明确
+`unsupported`；独立身份仅 HTTP + Bearer `supported`；`mounted_names` 上报裁剪 / 去重后的
+实际 `serverName`，跳过项不进入映射。本机受管桥入口尚无真机证据，保持 `unknown`。
+
 ### 8.3 扫描
 
 `discover_mcp_servers()` 扫 `$DSH_HOME/profiles/*/cordis.patch.yml`，

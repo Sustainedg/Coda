@@ -200,6 +200,9 @@ for step in range(max_steps + 1):
 - 单个服务器连接 / 握手 / 列工具失败只产一条 `log` 告警，不阻断对话；
 - 工具调用失败返回 `is_error` 结果，模型可以继续；
 - 运行结束 / 取消时 `finally` 关闭连接、终止 stdio 子进程。
+- 能力声明：共享 / 无鉴权支持 stdio / Streamable HTTP / 旧 SSE，独立身份仅
+  HTTP + Bearer + tools 为 `supported`；`mcp_mount()` 上报清单映射（仅表示收到清单，
+  不代表配置写入）；本机受管桥入口尚无真机证据，保持 `unknown`。
 
 ### 6.2 上限
 

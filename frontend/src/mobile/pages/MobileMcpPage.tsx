@@ -208,7 +208,7 @@ export function MobileMcpPage() {
     <div className="m-page">
       <MobileTopBar
         title="MCP"
-        subtitle="统一编目 · 通过智能体分配生效"
+        subtitle="统一编目 · 通过智能体分配生效 · 分配时按目标内核做静态路由预览"
         actions={
           <button
             className="btn sm primary"
@@ -231,6 +231,10 @@ export function MobileMcpPage() {
               {scanning ? '扫描中…' : '重新扫描'}
             </button>
           </div>
+          <span className="field-help">
+            分配前按目标内核显示静态路由预览：预计直连 / 未验证 / 不可用 / 预计经本机桥接；
+            预览失败只提示「未能检查」，不会清空已有绑定。
+          </span>
           <input
             className="input"
             value={query}

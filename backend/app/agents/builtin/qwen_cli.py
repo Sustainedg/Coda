@@ -28,8 +28,11 @@ from ..base import (
     ConfigField,
     FieldType,
     Invocation,
+    McpBridgeContext,
+    McpCompatibility,
     Runtime,
     RuntimeProvisioner,
+    declared_mcp_compatibility,
 )
 from ..events import (
     AgentEvent,
@@ -49,6 +52,7 @@ from ..mcp import (
     McpServerSpec,
     parse_json_servers,
     to_json_config,
+    to_json_config_with_names,
 )
 from ..metering import PROTOCOL_ANTHROPIC
 from ..registry import register_agent
@@ -399,10 +403,37 @@ class QwenCliAgent(AgentDefinition):
                     f"工作目录自带的 {project} 里的 MCP 服务器不会生效"
                     "（本次运行只认平台分配到的服务器）"
                 )
+        content, mounted = to_json_config_with_names(ctx.mcp_servers)
         return McpMount(
             home_name="qwen-home",
-            files={_MCP_FILE: to_json_config(ctx.mcp_servers)},
+            files={_MCP_FILE: content},
             notes=notes,
+            mounted_names=mounted,
+        )
+
+    def mcp_compatibility(
+        self,
+        transport: str,
+        auth_mode: str,
+        *,
+        bridge_context: McpBridgeContext | None = None,
+    ) -> McpCompatibility:
+        """Qwen Code 目前只有配置写入证据，所有组合都标未验证并保留原生尝试。"""
+        base = super().mcp_compatibility(transport, auth_mode)
+        if base.status == "unsupported":
+            return base
+        if bridge_context is not None:
+            return McpCompatibility(
+                "unknown",
+                "Qwen Code 尚未验证本机受管 HTTP 入口",
+            )
+        return declared_mcp_compatibility(
+            self.name,
+            transport,
+            auth_mode,
+            identity_reason=(
+                f"Qwen Code 还没有验证过「{transport} + 独立身份」的组合"
+            ),
         )
 
     # -- 构造启动命令 --------------------------------------------------------

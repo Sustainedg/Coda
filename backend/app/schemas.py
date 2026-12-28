@@ -267,6 +267,8 @@ class AgentMcpBrief(BaseModel):
     identity_state: str | None = None
     #: 这个服务声明的知识库提供方（Memora 为 memora；普通服务为空）。
     memory_provider: str | None = None
+    #: 静态路由预览（只读、无密；复用批量预览接口的同一输出投影）。
+    route_preview: "McpRoutePreviewItem | None" = None
 
 
 class AgentProfileRead(BaseModel):
@@ -350,6 +352,9 @@ class AgentMcpUpdate(BaseModel):
     bindings: list[AgentMcpBinding] | None = None
     #: 分配版本（并发检测）；新客户端必须带上，旧客户端可不带。
     expected_revision: int | None = Field(default=None, ge=0, strict=True)
+    #: 本次写请求所基于的目标内核（可选；新版客户端在改分配时带上，服务端在同一
+    #: 事务里核对；另一页面已切换内核但 mcp_revision 未变时返回 409）。
+    expected_type_id: str | None = Field(default=None, min_length=1, max_length=64)
     #: 切换知识库提供方 / 更换 Memora 身份时的显式确认（MCP 入口也可能连带切换）。
     confirm_memory_switch: bool = False
 
@@ -366,6 +371,61 @@ class AgentMcpUpdate(BaseModel):
         if has_bindings and self.bindings is None:
             raise ValueError("bindings 不能是 null")
         return self
+
+
+class McpRoutePair(BaseModel):
+    """批量路由预览的一对「内核 + 服务」。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type_id: str = Field(min_length=1, max_length=64)
+    mcp_server_id: str = Field(min_length=1, max_length=200)
+
+    @field_validator("type_id", "mcp_server_id")
+    @classmethod
+    def _reject_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("不能为空字符串")
+        return stripped
+
+
+class McpRoutePreviewRequest(BaseModel):
+    """批量只读路由预览请求：1–200 对，拒绝重复对。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pairs: list[McpRoutePair] = Field(min_length=1, max_length=200)
+
+    @field_validator("pairs")
+    @classmethod
+    def _reject_duplicates(cls, value: list[McpRoutePair]) -> list[McpRoutePair]:
+        seen: set[tuple[str, str]] = set()
+        for pair in value:
+            key = (pair.type_id, pair.mcp_server_id)
+            if key in seen:
+                raise ValueError("同一批预览里不能出现重复的（内核, 服务）组合")
+            seen.add(key)
+        return value
+
+
+class McpRoutePreviewItem(BaseModel):
+    """一条静态路由预览结果（不含任何密钥、地址或配置）。"""
+
+    type_id: str
+    mcp_server_id: str
+    native_status: str
+    route: str
+    target_transport: str | None = None
+    reason_code: str
+    reason: str | None = None
+    can_add: bool
+
+
+class McpRoutePreviewRead(BaseModel):
+    """批量路由预览响应。"""
+
+    items: list[McpRoutePreviewItem]
 
 
 class RuntimeAction(BaseModel):
@@ -982,6 +1042,8 @@ class SendMessage(BaseModel):
     attachments: list[str] = Field(default_factory=list)
     #: 可选的单轮覆盖项
     workspace_dir: str | None = None
+    #: 只在主场运行生效：要求本轮起新会话。与 ``summon_profile_id`` 同时出现时
+    #: 召唤轮按既有隔离约定忽略它，绝不修改 / 清除主场智能体的会话（R4e）。
     reset_session: bool = False
     #: @ 召唤：让指定的智能体只回答这一轮（共享对话历史，但不共享主场智能体的
     #: 会话记忆 / 技能 / MCP —— 它用自己的配置独立作答）。不改变对话归属。

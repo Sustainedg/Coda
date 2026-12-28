@@ -1170,7 +1170,7 @@ async def test_switch_back_to_basic_mounts_basic_only_and_prompt_reverses(
     )
     assert enabled.status_code == 200, enabled.text
 
-    async def fake_basic_spec(_profile):
+    async def fake_basic_spec(_profile, **_kwargs):
         return McpServerSpec(
             name="记忆知识库",
             slug="basic-memory",

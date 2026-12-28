@@ -24,8 +24,10 @@ from ..base import (
     ConfigField,
     FieldType,
     Invocation,
+    McpBridgeContext,
     McpCompatibility,
     Runtime,
+    declared_mcp_compatibility,
 )
 from ..events import (
     AgentEvent,
@@ -279,6 +281,7 @@ class OpenAIHarnessBase(AgentDefinition):
             {"name": spec.name, "slug": spec.slug, "transport": spec.transport}
             for spec in ctx.mcp_servers or []
         ]
+        mounted = {spec.slug: spec.slug for spec in ctx.mcp_servers or []}
         return McpMount(
             home_name=_HOME_NAME,
             files={
@@ -286,27 +289,41 @@ class OpenAIHarnessBase(AgentDefinition):
                     manifest, ensure_ascii=False, indent=2
                 )
             },
+            mounted_names=mounted,
         )
 
     def skill_prompt(self, ctx: AgentContext, *, skills_root: Path) -> str | None:
         return render_skill_index(skills_root, ctx.skills)
 
-    def mcp_compatibility(self, transport: str, auth_mode: str) -> McpCompatibility:
+    def mcp_compatibility(
+        self,
+        transport: str,
+        auth_mode: str,
+        *,
+        bridge_context: McpBridgeContext | None = None,
+    ) -> McpCompatibility:
         """进程内内核已验证的组合：**HTTP + Bearer + tools**。
 
-        其它组合（stdio / sse 的独立身份）没有实测过，一律 ``unknown``：
-        没有证据就不开放。
+                其它组合（stdio / sse 的独立身份）没有实测过，一律 ``unknown``：
+                没有证据就不开放。
         """
         base = super().mcp_compatibility(transport, auth_mode)
         if base.status == "unsupported":
             return base
-        if auth_mode in ("shared", "none"):
-            return base
-        if transport == "http":
-            return McpCompatibility("supported")
-        return McpCompatibility(
-            "unknown",
-            f"进程内内核还没有验证过「{transport} + 独立身份」的组合",
+        if bridge_context is not None:
+            return McpCompatibility(
+                "unknown",
+                "进程内内核 尚未验证本机受管 HTTP 入口",
+            )
+        return declared_mcp_compatibility(
+            self.name,
+            transport,
+            auth_mode,
+            shared_supported=("stdio", "http", "sse"),
+            identity_supported=("http",),
+            identity_reason=(
+                f"进程内内核还没有验证过「{transport} + 独立身份」的组合"
+            ),
         )
 
     def skill_invocation(self, tool_name: str, tool_input: dict[str, Any]) -> str | None:

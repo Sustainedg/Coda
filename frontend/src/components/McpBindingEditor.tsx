@@ -11,15 +11,19 @@ import {
   bindingsEqual,
   identityChoiceReason,
   identityOptionLabel,
+  mcpRouteStatus,
   removeBinding,
   setBinding,
+  type McpBindingConflictState,
   type McpBindingDraft,
   type McpBindingIssue,
+  type McpBindingMergePreference,
   type McpBindingValidation,
+  type McpServerRoutePreviewState,
 } from '../lib/mcpBindings'
 import { identityStateLabel, identityStatePill } from '../lib/mcp'
 import { CloseIcon, McpIcon } from './Icons'
-import { McpPicker } from './McpPicker'
+import { McpPicker, McpRoutePill } from './McpPicker'
 
 interface EditorProps {
   /** 完整目录：用于解析已分配项的元数据 */
@@ -38,6 +42,8 @@ interface EditorProps {
   agentId?: string | null
   agentIdentitySupport?: string | null
   agentIdentityReason?: string | null
+  /** 目标内核的静态路由预览（按服务 ID 索引） */
+  routePreview?: McpServerRoutePreviewState
   disabled?: boolean
 }
 
@@ -49,6 +55,7 @@ export function McpBindingPills({
   identitiesByServer,
   validation,
   onChange,
+  routePreview,
   disabled = false,
 }: {
   draft: McpBindingDraft[]
@@ -57,6 +64,7 @@ export function McpBindingPills({
   identitiesByServer: Record<string, McpIdentity[]>
   validation: McpBindingValidation
   onChange: (next: McpBindingDraft[]) => void
+  routePreview?: McpServerRoutePreviewState
   disabled?: boolean
 }) {
   return (
@@ -77,7 +85,31 @@ export function McpBindingPills({
         const issues = validation.byServer[binding.mcpServerId] ?? []
         const hasBlocking = issues.some((issue) => issue.blocking)
         const hasWarning = issues.some((issue) => !issue.blocking)
-        const pillClass = hasBlocking ? ' err' : hasWarning ? ' warn' : ''
+        const routeItem = routePreview?.items?.[binding.mcpServerId] ?? null
+        const routeStatus = mcpRouteStatus(routeItem)
+        const routeUnresolved = Boolean(routePreview) && !routeItem
+        const pillClass =
+          hasBlocking || (routeStatus && !routeStatus.canAdd)
+            ? ' err'
+            : hasWarning || routeStatus?.unverified || routeUnresolved
+              ? ' warn'
+              : ''
+        const routeText = routeStatus
+          ? routeStatus.label !== '预计直连'
+            ? ` · ${routeStatus.label}`
+            : ''
+          : routeUnresolved
+            ? routePreview?.loading
+              ? ' · 正在检查'
+              : routePreview?.error
+                ? ' · 未能检查'
+                : ' · 无法判断'
+            : ''
+        const routeTitle = routeStatus?.reason
+          ? `\n路由：${routeStatus.reason}`
+          : routeUnresolved && routePreview?.error
+            ? `\n路由预览未能检查：${routePreview.error}`
+            : ''
         const identityText = isIdentity
           ? ` · ${identityName ?? '未选择身份'}${
               identityState && identityState !== 'ready' ? `（${identityStateLabel(identityState)}）` : ''
@@ -87,10 +119,14 @@ export function McpBindingPills({
           <span
             className={`pill${pillClass}`}
             key={`${binding.mcpServerId}:${binding.identityId ?? ''}:${index}`}
-            title={issues.map((issue) => issue.message).join('\n') || undefined}
+            title={
+              `${issues.map((issue) => issue.message).join('\n')}${routeTitle}`.trim() ||
+              undefined
+            }
           >
             <McpIcon size={12} /> {name}
             {identityText}
+            {routeText}
             <button
               type="button"
               className="btn ghost sm"
@@ -104,6 +140,94 @@ export function McpBindingPills({
         )
       })}
     </>
+  )
+}
+
+/**
+ * 保存操作条（桌面端与移动端共用）。
+ *
+ * 即使草稿为空（移除 / 解绑最后一项）或目标内核不支持 MCP，保存入口也必须保留：
+ * 是否允许保存只看 `canSave`，不能按非空列表条件隐藏。
+ */
+export function McpBindingSaveBar({
+  draftLength,
+  supportsMcp = true,
+  saving,
+  canSave,
+  onSave,
+  block = false,
+  className,
+}: {
+  draftLength: number
+  /** 目标内核是否支持 MCP：只用于无障碍/悬停说明，不参与显示或隐藏 */
+  supportsMcp?: boolean
+  saving: boolean
+  canSave: boolean
+  onSave: () => void
+  /** 移动端使用整宽按钮 */
+  block?: boolean
+  /** 桌面端外层容器类名（默认 agent-save-row） */
+  className?: string
+}) {
+  const button = (
+    <button
+      type="button"
+      className={block ? 'btn primary block' : 'btn primary'}
+      onClick={onSave}
+      disabled={!canSave}
+      title={
+        supportsMcp === false
+          ? '当前内核不支持 MCP；仍可保存清空已有分配'
+          : undefined
+      }
+    >
+      {saving ? '保存中…' : `保存 MCP 分配（已挂 ${draftLength}）`}
+    </button>
+  )
+  if (block) return button
+  return <div className={className ?? 'agent-save-row'}>{button}</div>
+}
+
+/** 409 版本冲突的三方合并差异提示与确认入口（桌面端与移动端共用）。 */
+export function McpBindingConflictNotice({
+  conflict,
+  onResolve,
+  disabled = false,
+}: {
+  conflict: McpBindingConflictState | null
+  onResolve: (preference: McpBindingMergePreference) => void
+  disabled?: boolean
+}) {
+  if (!conflict) return null
+  return (
+    <div className="banner warn">
+      <div className="stack" style={{ gap: 4 }}>
+        <strong>保存冲突：以下服务在本地与服务端被不同修改，确认前禁止全量保存。</strong>
+        {conflict.conflicts.map((item) => (
+          <span key={item.mcpServerId} className="mcp-bind-issue err">
+            {item.mcpServerId}：{item.reason}
+          </span>
+        ))}
+        <div className="row wrap" style={{ gap: 8 }}>
+          <button
+            type="button"
+            className="btn sm"
+            disabled={disabled}
+            onClick={() => onResolve('local')}
+          >
+            采用本地（{conflict.local.length} 项）
+          </button>
+          <button
+            type="button"
+            className="btn sm"
+            disabled={disabled}
+            onClick={() => onResolve('latest')}
+          >
+            采用最新（{conflict.latest.length} 项）
+          </button>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -123,6 +247,7 @@ export function McpBindingEditor({
   agentId,
   agentIdentitySupport,
   agentIdentityReason,
+  routePreview,
   disabled = false,
 }: EditorProps) {
   const rawId = useId()
@@ -175,6 +300,7 @@ export function McpBindingEditor({
         servers={pickerServers}
         selected={draft.map((binding) => binding.mcpServerId)}
         onChange={handleServerIds}
+        routePreview={routePreview}
       />
 
       {rows.length > 0 && (
@@ -216,10 +342,19 @@ export function McpBindingEditor({
               baseline.find((item) => item.mcpServerId === serverId)?.identityId ?? null
             const briefMatch = brief && brief.identity_id === binding.identityId ? brief : null
             const selectDisabled = disabled || loading || Boolean(listError)
+            const routeItem = routePreview?.items?.[serverId] ?? null
+            const routeStatus = mcpRouteStatus(routeItem)
             return (
               <div className="mcp-bind-identity-row" key={`${serverId}:${index}`}>
                 <div className="mcp-bind-identity-head">
                   <span className="mcp-bind-identity-name">{server.name}</span>
+                  {routePreview && (
+                    <McpRoutePill
+                      item={routeItem}
+                      loading={routePreview.loading}
+                      error={routePreview.error}
+                    />
+                  )}
                   {currentIdentity ? (
                     <span className={`pill ${identityStatePill(currentIdentity.state)}`}>
                       {identityStateLabel(currentIdentity.state)}
@@ -255,11 +390,13 @@ export function McpBindingEditor({
                   >
                     <option value="">请选择身份</option>
                     {list.map((identity) => {
+                      const routeAllows =
+                        Boolean(routeStatus?.canAdd) && routeItem?.route === 'direct'
                       const reason = identityChoiceReason(identity, {
                         server,
                         agentId,
-                        agentIdentitySupport,
-                        agentIdentityReason,
+                        agentIdentitySupport: routeAllows ? 'supported' : agentIdentitySupport,
+                        agentIdentityReason: routeAllows ? null : agentIdentityReason,
                         allowExisting: identity.id === baselineIdentityId,
                       })
                       const optionDisabled = Boolean(reason) && identity.id !== value
@@ -283,6 +420,15 @@ export function McpBindingEditor({
                 </div>
                 {loading && list.length === 0 && (
                   <span className="field-help">正在读取「{server.name}」的身份列表…</span>
+                )}
+                {routeStatus && routeStatus.label !== '预计直连' && routeStatus.reason && (
+                  <span
+                    className={`mcp-bind-issue ${
+                      !routeStatus.canAdd ? 'err' : routeStatus.unverified ? 'warn' : ''
+                    }`}
+                  >
+                    {routeStatus.reason}
+                  </span>
                 )}
                 {listError && (
                   <div className="banner err">
@@ -316,4 +462,10 @@ export function McpBindingEditor({
       )}
     </div>
   )
+}
+
+/** 共享子组件也挂在 McpBindingPills 上，两端页面通过同一入口引用。 */
+export namespace McpBindingPills {
+  export const SaveBar = McpBindingSaveBar
+  export const ConflictNotice = McpBindingConflictNotice
 }

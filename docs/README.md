@@ -83,6 +83,7 @@
 
 | 文档 | 状态 |
 | --- | --- |
+| [多内核 MCP 连接路由设计](计划任务/mcp-runtime-routing.md) · [实施手册](计划任务/mcp-runtime-implementation.md) · [DeepSeek 返工入口与复现脚本](计划任务/mcp-recheck/README.md) | 多内核路由、分配与挂载已实现，独立复验通过。旧 SSE 桥接试点默认关闭，生产验证待完成 |
 | [MCP 身份与 Memora 接入计划](计划任务/memora-mcp-plan.md) · [工程实施手册](计划任务/memora-mcp-implementation.md) · [零基础交互演示](计划任务/memora-mcp-demo.html) | 设计提案与实施手册（T01–T16 已实施并完成验收；进程内 HTTP 组合已实测，CLI 与远程设备组合未实测保持未开放），源码审查、独立身份与多 Token、原生执行边界及未来网关路径，含交互演练 |
 | [`cli-mcp-identity-plan.md`](计划任务/cli-mcp-identity-plan.md) | Claude Code / Codex / DeepSeek Harness / CodeBuddy 四个 CLI 内核补齐 MCP 独立身份（全平台环境变量零落盘方案），已实施：单测通过（`tests/test_mcp_cli_identity.py`），真机端到端冒烟待逐内核实测 |
 | [`agent-centric-memory-plan.md`](计划任务/agent-centric-memory-plan.md) | 智能体为核心的记忆方案（记忆目录按智能体切 + 跨内核），待决策 / 实施 |

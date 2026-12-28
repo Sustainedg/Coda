@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     #: 任务进度卡 MCP 通道开关（灰度）：默认关闭时完全不生成 context、不挂内部
     #: server，行为与只有围栏通道时一致。启用后可随时关掉回滚。
     task_card_mcp: bool = False
+    #: 旧 SSE MCP 本机桥接试点开关：默认关闭。只影响平台手工配置、
+    #: auth_mode=none、非必需且内核明确不支持旧 SSE 的旧 SSE 服务；
+    #: 关闭时不启动回环监听、不分配票据，行为与第一批完全一致。
+    mcp_sse_bridge: bool = False
     #: 对外 MCP Server 总开关：关闭时 ``/api/mcp`` 返回 404（管理接口仍可用）。
     mcp_server_enabled: bool = True
     #: 对外 MCP 防递归回环的最大跳数（请求头 ``X-Coda-Hop-Count``）。

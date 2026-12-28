@@ -1,9 +1,15 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { ACTIONS, DUTIES, SCOPES, sanitizeKey } from '../../lib/collabDraft'
 import { SkillPicker } from '../../components/SkillPicker'
-import { McpPicker } from '../../components/McpPicker'
+import { McpPicker, McpRoutePreviewNotice } from '../../components/McpPicker'
 import { MobileSheet } from './MobileSheet'
-import { assignableCollabMcp, invalidCollabMcpIds } from '../../lib/mcpBindings'
+import {
+  assignableCollabMcp,
+  invalidCollabMcpIds,
+  mcpRouteStatus,
+  routePreviewServerState,
+  useMcpRoutePreview,
+} from '../../lib/mcpBindings'
 import type {
   CollabDuty, CollabNode, CollabTicketAction, CollabWorkspaceScope,
   AgentProfile, AgentType, Skill, McpServer,
@@ -44,6 +50,49 @@ export function CollabNodeForm({
   const agent = agents.find((item) => item.id === form.agent_profile_id)
 
   const set = (next: Partial<CollabNode>) => setForm((prev) => ({ ...prev, ...next }))
+  const assignableMcp = useMemo(() => assignableCollabMcp(mcpServers, agent), [mcpServers, agent])
+  const pickerServers = useMemo(() => {
+    if (!agent) return []
+    const ids = new Set(assignableMcp.map((server) => server.id))
+    const byId = new Map(mcpServers.map((server) => [server.id, server]))
+    for (const id of form.mcp_ids ?? []) {
+      if (byId.has(id)) ids.add(id)
+    }
+    return mcpServers.filter((server) => ids.has(server.id))
+  }, [agent, assignableMcp, form.mcp_ids, mcpServers])
+  const previewPairs = useMemo(() => {
+    if (!agent) return []
+    const ids = new Set<string>()
+    for (const server of pickerServers) ids.add(server.id)
+    const known = new Set(mcpServers.map((server) => server.id))
+    for (const id of form.mcp_ids ?? []) {
+      if (known.has(id)) ids.add(id)
+    }
+    return [...ids].map((id) => ({ type_id: agent.type_id, mcp_server_id: id }))
+  }, [agent, form.mcp_ids, mcpServers, pickerServers])
+  const serversFingerprint = useMemo(
+    () =>
+      mcpServers
+        .map(
+          (server) =>
+            `${server.id}:${server.enabled ? 1 : 0}:${server.available ? 1 : 0}:` +
+            `${server.transport}:${server.auth_mode}:${server.endpoint_revision}:` +
+            `${server.type_id ?? ''}`,
+        )
+        .join('|'),
+    [mcpServers],
+  )
+  const routePreview = useMcpRoutePreview(previewPairs, {
+    enabled: Boolean(agent),
+    refreshKey:
+      `${agent?.id ?? ''}|${agent?.type_id ?? ''}|${agent?.mcp_revision ?? 0}|` +
+      `${serversFingerprint}`,
+  })
+  const routePreviewState = routePreviewServerState(
+    routePreview,
+    agent?.type_id,
+    pickerServers.map((server) => server.id),
+  )
   // 历史数据可能给非入口节点勾过 ask_user、给入口节点勾过 escalate；这里统一规整，
   // 任何一次改动都会把它清掉（运行时本来就会忽略，界面别显示成「生效了」）。
   const contract = form.output_contract.filter(
@@ -160,6 +209,7 @@ export function CollabNodeForm({
         skills={skills}
         mcpServers={mcpServers}
         types={types}
+        routePreview={routePreview}
         set={set}
         onOpenPicker={(kind) => setPickerOpen(kind)}
       />
@@ -224,9 +274,10 @@ export function CollabNodeForm({
       {pickerOpen === 'mcp' && (
         <MobileSheet full title={`协作 MCP · ${form.label || form.key}`} onClose={() => setPickerOpen(null)}>
           <McpPicker
-            servers={assignableCollabMcp(mcpServers, agent)}
+            servers={pickerServers}
             selected={form.mcp_ids ?? []}
             onChange={(next) => set({ mcp_ids: next })}
+            routePreview={routePreviewState}
           />
         </MobileSheet>
       )}
@@ -236,13 +287,14 @@ export function CollabNodeForm({
 
 /** 协作专属技能 / MCP 的三态切换（跟随智能体 / 本协作不给 / 自定义），移动端版式。 */
 function NodeOverridesFields({
-  form, agent, skills, mcpServers, types, set, onOpenPicker,
+  form, agent, skills, mcpServers, types, routePreview, set, onOpenPicker,
 }: {
   form: CollabNode
   agent: AgentProfile | undefined
   skills: Skill[]
   mcpServers: McpServer[]
   types: AgentType[]
+  routePreview: ReturnType<typeof useMcpRoutePreview>
   set: (next: Partial<CollabNode>) => void
   onOpenPicker: (kind: 'skills' | 'mcp') => void
 }) {
@@ -320,6 +372,60 @@ function NodeOverridesFields({
               </button>
             </div>
           )}
+          {mcpIds !== null && mcpIds.length > 0 && (
+            <div className="stack" style={{ gap: 4, marginTop: 6 }}>
+              {mcpIds.map((id) => {
+                const item = agent?.type_id ? routePreview.get(agent.type_id, id) : null
+                const status = mcpRouteStatus(item)
+                const routeLabel = status
+                  ? status.label !== '预计直连'
+                    ? ` · ${status.label}`
+                    : ''
+                  : routePreview.loading
+                    ? ' · 正在检查'
+                    : routePreview.error
+                      ? ' · 未能检查'
+                      : ''
+                return (
+                  <div key={id} className="row wrap" style={{ gap: 6, alignItems: 'center' }}>
+                    <span
+                      className={`pill${
+                        status && !status.canAdd
+                          ? ' err'
+                          : status?.unverified || routePreview.error
+                            ? ' warn'
+                            : ''
+                      }`}
+                      title={status?.reason ?? (routePreview.error ?? undefined)}
+                    >
+                      {mcpServers.find((server) => server.id === id)?.name ?? id}
+                      {routeLabel}
+                    </span>
+                    {status && !status.canAdd && (
+                      <span className={`mcp-bind-issue ${status.blocked ? 'err' : 'warn'}`}>
+                        {status.reason}（可单独移除，不会自动改写）
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() =>
+                        set({ mcp_ids: (mcpIds ?? []).filter((itemId) => itemId !== id) })
+                      }
+                      aria-label={`移除 MCP「${mcpServers.find((server) => server.id === id)?.name ?? id}」`}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+          <McpRoutePreviewNotice
+            loading={routePreview.loading}
+            error={routePreview.error}
+            retry={routePreview.retry}
+          />
           <span className="field-help">只影响这个协作，不改智能体页面的 MCP 分配。</span>
         </div>
       )}

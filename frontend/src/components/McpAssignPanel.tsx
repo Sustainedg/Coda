@@ -7,11 +7,13 @@ import {
   fromAgent,
   identityChoiceReason,
   identityOptionLabel,
+  mcpRouteStatus,
   memorySwitchConfirmation,
   removeBinding,
   setBinding,
   toAgentBindingsPayload,
   useMcpIdentityLists,
+  useMcpRoutePreview,
   validateDraft,
 } from '../lib/mcpBindings'
 import { identityStateLabel, identityStatePill } from '../lib/mcp'
@@ -22,6 +24,7 @@ import type {
   McpServer,
 } from '../lib/types'
 import { AgentAvatar } from './AgentAvatar'
+import { McpRoutePill, McpRoutePreviewNotice } from './McpPicker'
 
 /**
  * 「把这个 MCP 服务器分配给哪些智能体」的面板（两端共用）。
@@ -92,15 +95,48 @@ export function McpAssignPanel({
       }),
     [agents, overrides],
   )
-  const candidates = effectiveAgents.filter(
-    (agent) => !server.type_id || agent.type_id === server.type_id,
-  )
-  const others = agents.length - candidates.length
 
   const briefFor = (agent: AgentProfile) =>
     agent.mcp_servers?.find((item) => item.id === server.id)
   const isAssigned = (agent: AgentProfile) =>
     Boolean(briefFor(agent)) || (agent.mcp_ids ?? []).includes(server.id)
+  // 已绑定的智能体即便内核与扫描来源不匹配，也保留在列表里，保证随时可以解除。
+  const candidates = useMemo(
+    () =>
+      effectiveAgents.filter((agent) => {
+        if (!server.type_id || agent.type_id === server.type_id) return true
+        return (
+          Boolean(agent.mcp_servers?.some((item) => item.id === server.id)) ||
+          (agent.mcp_ids ?? []).includes(server.id)
+        )
+      }),
+    [effectiveAgents, server.id, server.type_id],
+  )
+  const others = agents.length - candidates.length
+
+  const previewPairs = useMemo(
+    () =>
+      candidates.map((agent) => ({
+        type_id: agent.type_id,
+        mcp_server_id: server.id,
+      })),
+    [candidates, server.id],
+  )
+  const agentsFingerprint = useMemo(
+    () =>
+      effectiveAgents
+        .map((agent) => `${agent.id}:${agent.type_id}:${agent.mcp_revision ?? 0}`)
+        .join('|'),
+    [effectiveAgents],
+  )
+  const serverFingerprint =
+    `${server.id}:${server.enabled ? 1 : 0}:${server.available ? 1 : 0}:` +
+    `${server.transport}:${server.auth_mode}:${server.endpoint_revision}:` +
+    `${server.type_id ?? ''}:${server.assignable === false ? 0 : 1}`
+  const routePreview = useMcpRoutePreview(previewPairs, {
+    enabled: candidates.length > 0,
+    refreshKey: `${serverFingerprint}|${agentsFingerprint}`,
+  })
 
   const syncFreshAgent = async (agentId: string): Promise<AgentProfile | null> => {
     try {
@@ -121,6 +157,21 @@ export function McpAssignPanel({
 
   /** 共享服务：勾选即写。先读完整分配再只改当前服务，保留其他分配与顺序。 */
   const toggleShared = async (agent: AgentProfile) => {
+    if (!isAssigned(agent)) {
+      const routeItem = routePreview.get(agent.type_id, server.id)
+      const routeStatus = mcpRouteStatus(routeItem)
+      if (!routeStatus?.canAdd) {
+        setError(
+          routeStatus?.reason ??
+            (routePreview.loading
+              ? '正在检查路由能力，请稍候'
+              : routePreview.error
+                ? `路由预览未能检查：${routePreview.error}`
+                : '路由预览无法判断该组合，请重试'),
+        )
+        return
+      }
+    }
     if (!beginBusy(agent.id)) return
     setError(null)
     setNotice(null)
@@ -137,7 +188,7 @@ export function McpAssignPanel({
         await onChanged()
         return
       }
-      if ((fresh.mcp_revision ?? 0) !== viewingRevision) {
+      if ((fresh.mcp_revision ?? 0) !== viewingRevision || fresh.type_id !== viewing.type_id) {
         setOverrides((prev) => ({ ...prev, [agent.id]: fresh }))
         await onChanged()
         setError('这个智能体的 MCP 分配已在其他入口被修改，已刷新到最新状态，请重新操作')
@@ -152,6 +203,8 @@ export function McpAssignPanel({
         agent.id,
         toAgentBindingsPayload(next),
         fresh.mcp_revision ?? 0,
+        false,
+        fresh.type_id,
       )
       if (!assignmentConsistent(result)) {
         await syncFreshAgent(agent.id)
@@ -185,6 +238,19 @@ export function McpAssignPanel({
       setError('请先为这个智能体选择独立身份')
       return
     }
+    const routeItem = routePreview.get(agent.type_id, server.id)
+    const routeStatus = mcpRouteStatus(routeItem)
+    if (!routeStatus?.canAdd) {
+      setError(
+        routeStatus?.reason ??
+          (routePreview.loading
+            ? '正在检查路由能力，请稍候'
+            : routePreview.error
+              ? `路由预览未能检查：${routePreview.error}`
+              : '路由预览无法判断该组合，请重试'),
+      )
+      return
+    }
     if (!beginBusy(agent.id)) return
     setError(null)
     setNotice(null)
@@ -199,7 +265,7 @@ export function McpAssignPanel({
         await onChanged()
         return
       }
-      if ((fresh.mcp_revision ?? 0) !== viewingRevision) {
+      if ((fresh.mcp_revision ?? 0) !== viewingRevision || fresh.type_id !== viewing.type_id) {
         setOverrides((prev) => ({ ...prev, [agent.id]: fresh }))
         setPending((prev) => ({
           ...prev,
@@ -218,10 +284,15 @@ export function McpAssignPanel({
         identitiesByServer: { [server.id]: identities },
         identityLoadingByServer: { [server.id]: identitiesLoading },
         identityErrorsByServer: { [server.id]: identitiesError },
+        routePreviewByServer: routeItem ? { [server.id]: routeItem } : {},
+        routePreviewLoading: routePreview.loading,
+        routePreviewError: routePreview.error,
+        targetTypeId: agent.type_id,
+        savedTypeId: fresh.type_id,
         agentId: agent.id,
         baseline: base,
-        agentIdentitySupport: fresh.mcp_identity_support,
-        agentIdentityReason: fresh.mcp_identity_reason,
+        agentIdentitySupport: routeStatus.canAdd ? 'supported' : fresh.mcp_identity_support,
+        agentIdentityReason: routeStatus.canAdd ? null : fresh.mcp_identity_reason,
         completeCatalog: false,
       })
       if (!validation.ok) {
@@ -244,6 +315,7 @@ export function McpAssignPanel({
         toAgentBindingsPayload(next),
         fresh.mcp_revision ?? 0,
         Boolean(confirmation),
+        fresh.type_id,
       )
       if (!assignmentConsistent(result)) {
         const synced = await syncFreshAgent(agent.id)
@@ -296,7 +368,7 @@ export function McpAssignPanel({
         await onChanged()
         return
       }
-      if ((fresh.mcp_revision ?? 0) !== viewingRevision) {
+      if ((fresh.mcp_revision ?? 0) !== viewingRevision || fresh.type_id !== viewing.type_id) {
         setOverrides((prev) => ({ ...prev, [agent.id]: fresh }))
         setPending((prev) => ({
           ...prev,
@@ -326,6 +398,7 @@ export function McpAssignPanel({
         toAgentBindingsPayload(next),
         fresh.mcp_revision ?? 0,
         Boolean(confirmation),
+        fresh.type_id,
       )
       if (!assignmentConsistent(result)) {
         const synced = await syncFreshAgent(agent.id)
@@ -404,6 +477,11 @@ export function McpAssignPanel({
     <div className="stack" style={{ gap: 10 }}>
       {error && <div className="banner err">{error}</div>}
       {notice && <div className="banner ok">{notice}</div>}
+      <McpRoutePreviewNotice
+        loading={routePreview.loading}
+        error={routePreview.error}
+        retry={routePreview.retry}
+      />
       {isIdentity ? (
         <>
           <p className="dim small">
@@ -466,19 +544,40 @@ export function McpAssignPanel({
             const chosenIdentity = selectedValue
               ? identities.find((identity) => identity.id === selectedValue) ?? null
               : null
-            const compatible = agent.mcp_identity_support === 'supported'
+            const routeItem = routePreview.get(agent.type_id, server.id)
+            const routeStatus = mcpRouteStatus(routeItem)
+            const routeAllowsAdd = Boolean(routeStatus?.canAdd)
+            const routeUnavailableReason = routeItem
+              ? routeStatus && !routeStatus.canAdd
+                ? routeStatus.reason
+                : null
+              : routePreview.loading
+                ? '正在检查路由能力…'
+                : routePreview.error
+                  ? `路由预览未能检查：${routePreview.error}`
+                  : '无法判断路由能力'
             const supportReason =
               agent.mcp_identity_reason ||
               (agent.mcp_identity_support === 'unsupported'
                 ? '当前内核不支持独立身份'
                 : '当前内核尚未验证支持独立身份')
+            const identityBlockedReason = routeAllowsAdd
+              ? null
+              : (routeUnavailableReason ??
+                (agent.mcp_identity_support !== 'supported'
+                  ? `这个内核不能用独立身份：${supportReason}`
+                  : null))
+            const effectiveSupport =
+              routeItem && routeAllowsAdd ? 'supported' : agent.mcp_identity_support
+            const effectiveReason =
+              routeItem && routeAllowsAdd ? null : agent.mcp_identity_reason
             const chosenReason =
-              chosenIdentity && compatible
+              chosenIdentity && routeAllowsAdd
                 ? identityChoiceReason(chosenIdentity, {
                     server,
                     agentId: agent.id,
-                    agentIdentitySupport: agent.mcp_identity_support,
-                    agentIdentityReason: agent.mcp_identity_reason,
+                    agentIdentitySupport: effectiveSupport,
+                    agentIdentityReason: effectiveReason,
                     allowExisting: chosenIdentity.id === currentId,
                   })
                 : null
@@ -489,7 +588,7 @@ export function McpAssignPanel({
               currentIdentity?.name ?? brief?.identity_name ?? currentId ?? '未知身份'
             const listReady = identitiesLoaded && !identitiesLoading && !identitiesError
             const canSubmit =
-              compatible &&
+              routeAllowsAdd &&
               listReady &&
               Boolean(selectedValue) &&
               Boolean(chosenIdentity) &&
@@ -509,6 +608,11 @@ export function McpAssignPanel({
                   />
                   <span className="mcp-assign-row-name">{agent.name}</span>
                   <span className="pill mono-sm">{agent.type_name ?? agent.type_id}</span>
+                  <McpRoutePill
+                    item={routeItem}
+                    loading={routePreview.loading}
+                    error={routePreview.error}
+                  />
                   {assigned ? (
                     <span className="pill ok">已分配 · {currentName}</span>
                   ) : (
@@ -522,8 +626,20 @@ export function McpAssignPanel({
                   {busy === agent.id && <span className="pill">处理中…</span>}
                 </div>
                 <span className="dim small">{agent.tagline || '（无备注）'}</span>
-                {!compatible && (
-                  <span className="field-help">这个内核不能用独立身份：{supportReason}</span>
+                {identityBlockedReason && (
+                  <span className="mcp-bind-issue err">{identityBlockedReason}</span>
+                )}
+                {routeStatus &&
+                  routeStatus.label !== '预计直连' &&
+                  routeStatus.reason &&
+                  routeStatus.reason !== identityBlockedReason && (
+                  <span
+                    className={`mcp-bind-issue ${
+                      !routeStatus.canAdd ? 'err' : routeStatus.unverified ? 'warn' : ''
+                    }`}
+                  >
+                    {routeStatus.reason}
+                  </span>
                 )}
                 <div className="mcp-assign-row-controls">
                   <label className="field-label" htmlFor={`mcp-assign-identity-${agent.id}`}>
@@ -535,7 +651,7 @@ export function McpAssignPanel({
                     value={selectedValue}
                     disabled={
                       busy !== null ||
-                      !compatible ||
+                      !routeAllowsAdd ||
                       identitiesLoading ||
                       Boolean(identitiesError)
                     }
@@ -551,8 +667,8 @@ export function McpAssignPanel({
                       const reason = identityChoiceReason(identity, {
                         server,
                         agentId: agent.id,
-                        agentIdentitySupport: agent.mcp_identity_support,
-                        agentIdentityReason: agent.mcp_identity_reason,
+                        agentIdentitySupport: effectiveSupport,
+                        agentIdentityReason: effectiveReason,
                         allowExisting: identity.id === currentId,
                       })
                       const optionDisabled = Boolean(reason) && identity.id !== selectedValue
@@ -631,12 +747,20 @@ export function McpAssignPanel({
         <div className="skill-picker">
           {candidates.map((agent) => {
             const assigned = isAssigned(agent)
+            const routeItem = routePreview.get(agent.type_id, server.id)
+            const routeStatus = mcpRouteStatus(routeItem)
+            // 未分配且预览不允许新增时禁用勾选；已分配的始终可取消（即使 blocked）。
+            const disabled = busy !== null || (!assigned && !routeStatus?.canAdd)
             return (
-              <label key={agent.id} className="skill-option">
+              <label
+                key={agent.id}
+                className="skill-option"
+                style={disabled && !assigned ? { opacity: 0.72 } : undefined}
+              >
                 <input
                   type="checkbox"
                   checked={assigned}
-                  disabled={busy !== null}
+                  disabled={disabled}
                   onChange={() => void toggleShared(agent)}
                 />
                 <span className="skill-option-body">
@@ -651,9 +775,30 @@ export function McpAssignPanel({
                     />{' '}
                     {agent.name}
                     <span className="pill mono-sm">{agent.type_name ?? agent.type_id}</span>
+                    <McpRoutePill
+                      item={routeItem}
+                      loading={routePreview.loading}
+                      error={routePreview.error}
+                    />
                     {busy === agent.id && <span className="pill">处理中…</span>}
                   </span>
                   <span className="dim small">{agent.tagline || '（无备注）'}</span>
+                  {routeStatus && routeStatus.label !== '预计直连' && routeStatus.reason && (
+                    <span
+                      className={`mcp-bind-issue ${
+                        !routeStatus.canAdd ? 'err' : routeStatus.unverified ? 'warn' : ''
+                      }`}
+                    >
+                      {routeStatus.reason}
+                    </span>
+                  )}
+                  {!routeItem && (routePreview.loading || routePreview.error) && (
+                    <span className="mcp-bind-issue warn">
+                      {routePreview.loading
+                        ? '正在检查路由能力…'
+                        : `未能检查路由：${routePreview.error}`}
+                    </span>
+                  )}
                 </span>
               </label>
             )

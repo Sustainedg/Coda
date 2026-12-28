@@ -35,8 +35,11 @@ from ..base import (
     ConfigField,
     FieldType,
     Invocation,
+    McpBridgeContext,
+    McpCompatibility,
     Runtime,
     RuntimeProvisioner,
+    declared_mcp_compatibility,
 )
 from ..events import AgentEvent, error, log, session, text_delta, usage_raw
 from ..mcp import McpMount, McpServerSpec, parse_json_servers
@@ -412,7 +415,7 @@ class OpenClawAgent(AgentDefinition):
 
     def mcp_mount(self, ctx: AgentContext) -> McpMount:
         """写 ``mcp.json`` 审计副本；真正的连接配置在 ``openclaw.json`` 里每轮重建。"""
-        servers = self._mcp_servers_config(ctx)
+        servers, mounted = self._mcp_servers_config(ctx)
         return McpMount(
             home_name="openclaw-home",
             files={
@@ -422,11 +425,15 @@ class OpenClawAgent(AgentDefinition):
                 + "\n"
             },
             notes=[],
+            mounted_names=mounted,
         )
 
-    def _mcp_servers_config(self, ctx: AgentContext) -> dict[str, dict[str, Any]]:
+    def _mcp_servers_config(
+        self, ctx: AgentContext
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
         """把分配到的 MCP 服务器映射成 OpenClaw 的 ``mcp.servers`` 形状。"""
         servers: dict[str, dict[str, Any]] = {}
+        mounted: dict[str, str] = {}
         used: set[str] = set()
         for spec in ctx.mcp_servers or []:
             slug = _server_slug(spec.slug or spec.name, used)
@@ -453,7 +460,33 @@ class OpenClawAgent(AgentDefinition):
                 if spec.headers:
                     entry["headers"] = dict(spec.headers)
             servers[slug] = entry
-        return servers
+            mounted[spec.slug] = slug
+        return servers, mounted
+
+    def mcp_compatibility(
+        self,
+        transport: str,
+        auth_mode: str,
+        *,
+        bridge_context: McpBridgeContext | None = None,
+    ) -> McpCompatibility:
+        """OpenClaw 目前只有配置写入证据，所有组合都标未验证并保留原生尝试。"""
+        base = super().mcp_compatibility(transport, auth_mode)
+        if base.status == "unsupported":
+            return base
+        if bridge_context is not None:
+            return McpCompatibility(
+                "unknown",
+                "OpenClaw 尚未验证本机受管 HTTP 入口",
+            )
+        return declared_mcp_compatibility(
+            self.name,
+            transport,
+            auth_mode,
+            identity_reason=(
+                f"OpenClaw 还没有验证过「{transport} + 独立身份」的组合"
+            ),
+        )
 
     # -- 构造启动命令 --------------------------------------------------------
 
@@ -606,7 +639,7 @@ class OpenClawAgent(AgentDefinition):
             skill_slugs = []
             mcp_servers: dict[str, dict[str, Any]] = {}
         else:
-            mcp_servers = self._mcp_servers_config(ctx)
+            mcp_servers, _mounted = self._mcp_servers_config(ctx)
 
         config: dict[str, Any] = {
             "gateway": {"mode": "local"},

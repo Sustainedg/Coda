@@ -96,6 +96,12 @@ export function McpDetailBody({
             分配给智能体
           </button>
         )}
+        {server.assignable !== false && (
+          <span className="mcp-hint">
+            分配前按目标内核显示静态路由预览：预计直连 / 未验证 / 不可用 / 预计经本机桥接；
+            预览失败只会提示「未能检查」，不会清空已有绑定。
+          </span>
+        )}
         {server.assignable !== false && server.auth_mode === 'identity' && (
           <span className="mcp-hint">
             独立身份服务分配时要为智能体选择一个身份；也可以到智能体页面的 MCP 标签里选择。

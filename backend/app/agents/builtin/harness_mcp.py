@@ -31,6 +31,12 @@ from ...egress import blocked_message, host_allowed, wrap_client
 from ..base import AgentContext
 from ..mcp import McpServerSpec
 from .util import kernel_http_client, kernel_net_env, spawn_argv, terminate_process_tree
+from .mcp_wire import (
+    RawSseSession,
+    RawStreamableHttpSession,
+    RawWireError,
+    iter_sse_frames,
+)
 
 #: 客户端请求的协议版本；服务端回显任何版本都接受（含 2025-03-26）。
 PROTOCOL_VERSION = "2024-11-05"
@@ -172,27 +178,8 @@ def _result_of(message: dict[str, Any], *, required: bool = False) -> dict[str, 
     return result if isinstance(result, dict) else {}
 
 
-async def _iter_sse(lines: AsyncIterator[str]) -> AsyncIterator[tuple[str, str]]:
-    """把一个 SSE 行的迭代器解析成 ``(event, data)`` 帧。"""
-    event = "message"
-    data: list[str] = []
-    async for line in lines:
-        if line == "":
-            if data:
-                yield event, "\n".join(data)
-            event, data = "message", []
-            continue
-        if line.startswith(":"):
-            continue
-        field, _, value = line.partition(":")
-        if value.startswith(" "):
-            value = value[1:]
-        if field == "event":
-            event = value
-        elif field == "data":
-            data.append(value)
-    if data:
-        yield event, "\n".join(data)
+#: 旧 SSE 帧解析复用共享叶子（唯一实现），此处保留 ``_iter_sse`` 名字兼容旧导入。
+_iter_sse = iter_sse_frames
 
 
 class _PendingRpc:
@@ -499,7 +486,11 @@ class StdioConnection(_PendingRpc):
 
 
 class HttpConnection(_PendingRpc):
-    """MCP Streamable HTTP：POST 请求，响应可能是 JSON 或一条 SSE 流。"""
+    """MCP Streamable HTTP：POST 请求，响应可能是 JSON 或一条 SSE 流。
+
+    底层传输复用 ``mcp_wire.RawStreamableHttpSession``（与桥接共用一份实现）；
+    这里只保留 Harness 的外层归一化（错误脱敏、必需版本核对与超时语义）。
+    """
 
     def __init__(
         self,
@@ -514,13 +505,15 @@ class HttpConnection(_PendingRpc):
         self.ctx = ctx
         self._client = client
         self._client_factory = client_factory
-        self._session_id: str | None = None
         self._negotiated: str | None = None
+        self._raw: RawStreamableHttpSession | None = None
         self._closing = False
 
     async def connect(self, timeout: float) -> None:
         if not self.spec.url:
             raise McpError("HTTP 服务器缺少地址")
+        if not host_allowed(self.spec.url):
+            raise McpError(blocked_message(self.spec.url))
         if self._client is None:
             self._client = kernel_http_client(
                 self.ctx,
@@ -528,117 +521,58 @@ class HttpConnection(_PendingRpc):
                 factory=self._client_factory,
             )
         wrap_client(self._client, extra_hosts=[self.spec.url])
-        result = await self._post(
+        self._raw = RawStreamableHttpSession(
+            self.spec.url,
+            self.spec.headers,
+            client=self._client,
+            redact_error_detail=bool(self.spec.required),
+        )
+        await self._raw.connect(timeout)
+        result = await self._rpc(
+            "initialize",
             {
-                "jsonrpc": "2.0",
-                "id": self._new_id(),
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name": "coda-openai-harness", "version": "1.0.0"},
-                },
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "coda-openai-harness", "version": "1.0.0"},
             },
             timeout,
-            expect_response=True,
         )
         self._negotiated = _check_protocol_version(self.spec, result)
-        await self._post(
-            {
-                "jsonrpc": "2.0",
-                "method": "notifications/initialized",
-                "params": {},
-            },
-            timeout,
-            expect_response=False,
-        )
+        self._raw.set_protocol_version(self._negotiated)
+        await self._notify("notifications/initialized", {}, timeout=timeout)
+
+    def _require_raw(self) -> RawStreamableHttpSession:
+        if self._closing:
+            raise McpError(self._close_reason or "MCP 服务器已关闭")
+        if self._raw is None:
+            raise McpError("MCP HTTP 连接尚未建立")
+        return self._raw
 
     async def _rpc(
         self, method: str, params: dict[str, Any], timeout: float
     ) -> dict[str, Any]:
-        return await self._post(
-            {
-                "jsonrpc": "2.0",
-                "id": self._new_id(),
-                "method": method,
-                "params": params,
-            },
-            timeout,
-            expect_response=True,
-        )
-
-    async def _notify(self, method: str, params: dict[str, Any] | None = None) -> None:
-        await self._post(
-            {"jsonrpc": "2.0", "method": method, "params": params or {}},
-            15.0,
-            expect_response=False,
-        )
-
-    async def _post(
-        self,
-        payload: dict[str, Any],
-        timeout: float,
-        *,
-        expect_response: bool,
-    ) -> dict[str, Any]:
-        if self._client is None:
-            raise McpError("MCP HTTP 客户端尚未创建")
-        url = self.spec.url or ""
-        if not host_allowed(url):
-            raise McpError(blocked_message(url))
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-        }
-        if self._session_id:
-            headers["Mcp-Session-Id"] = self._session_id
-        if self._negotiated:
-            headers["MCP-Protocol-Version"] = self._negotiated
-        headers.update(self.spec.headers)
+        raw = self._require_raw()
         try:
-            async with self._client.stream(
-                "POST", url, json=payload, headers=headers, timeout=timeout
-            ) as response:
-                session_id = response.headers.get("mcp-session-id")
-                if session_id:
-                    self._session_id = session_id
-                if response.status_code == 202:
-                    await response.aread()
-                    return {}
-                if response.status_code >= 400:
-                    # 身份服务可能把 Authorization 回显在响应正文中，只报告状态码。
-                    if self.spec.required:
-                        raise McpError(f"MCP HTTP 返回 {response.status_code}")
-                    body = (await response.aread()).decode("utf-8", "replace")
-                    secrets = mcp_secret_values(self.spec.env, self.spec.headers, url)
-                    detail = (scrub(body, secrets) or "")[:500]
-                    raise McpError(f"MCP HTTP 返回 {response.status_code}：{detail}")
-                content_type = response.headers.get("content-type", "")
-                if "text/event-stream" in content_type:
-                    async for event, data in _iter_sse(response.aiter_lines()):
-                        if event != "message":
-                            continue
-                        try:
-                            message = json.loads(data)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(message, dict):
-                            continue
-                        if message.get("id") == payload.get("id"):
-                            return _result_of(message, required=self.spec.required)
-                    raise McpError("MCP 事件流结束前没有收到响应")
-                body = await response.aread()
-                if not body or not expect_response:
-                    return {}
-                try:
-                    message = json.loads(body)
-                except json.JSONDecodeError as exc:
-                    raise McpError(f"MCP 返回了非法 JSON：{exc}") from exc
-                if not isinstance(message, dict):
-                    raise McpError("MCP 返回的 JSON 不是对象")
-                return _result_of(message, required=self.spec.required)
-        except httpx.HTTPError as exc:
-            raise McpError(f"MCP HTTP 请求失败：{exc}") from exc
+            return await asyncio.wait_for(
+                raw.request(method, params, timeout=timeout), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            raise McpError(f"MCP 请求 {method} 超时（{timeout:g} 秒）") from None
+        except RawWireError as exc:
+            raise McpError(str(exc)) from None
+
+    async def _notify(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 15.0,
+    ) -> None:
+        raw = self._require_raw()
+        try:
+            await raw.notify(method, params, timeout=timeout)
+        except RawWireError as exc:
+            raise McpError(str(exc)) from None
 
     async def close(self) -> None:
         if self._closing:
@@ -646,15 +580,22 @@ class HttpConnection(_PendingRpc):
         self._closing = True
         self._fail_all("MCP 服务器已关闭")
         await self._cancel_background()
+        if self._raw is not None:
+            with contextlib.suppress(Exception):
+                await self._raw.close()
+            self._raw = None
         if self._client is not None:
-            await self._client.aclose()
-
-
-# --- 旧版 HTTP + SSE 传输 ----------------------------------------------------
+            with contextlib.suppress(Exception):
+                await self._client.aclose()
+            self._client = None
 
 
 class SseConnection(_PendingRpc):
-    """旧版 MCP SSE：GET 事件流给出 endpoint，请求走 POST、响应从 GET 流回来。"""
+    """旧版 MCP SSE：GET 事件流给出 endpoint，请求走 POST、响应从 GET 流回来。
+
+    底层旧 SSE 会话复用 ``mcp_wire.RawSseSession``（与桥接共用同一底层实现）；
+    Harness 只保留自己的初始化、错误类型与超时归一化，旧导入名保持不变。
+    """
 
     def __init__(
         self,
@@ -667,13 +608,9 @@ class SseConnection(_PendingRpc):
         super().__init__()
         self.spec = spec
         self.ctx = ctx
-        self._client: httpx.AsyncClient | None = client
+        self._client = client
         self._client_factory = client_factory
-        self._stream_cm: Any = None
-        self._response: httpx.Response | None = None
-        self._reader_task: asyncio.Task[None] | None = None
-        self._endpoint_future: asyncio.Future[str] | None = None
-        self._endpoint: str | None = None
+        self._raw: RawSseSession | None = None
         self._closing = False
 
     async def connect(self, timeout: float) -> None:
@@ -688,83 +625,51 @@ class SseConnection(_PendingRpc):
                 factory=self._client_factory,
             )
         wrap_client(self._client, extra_hosts=[self.spec.url])
-        headers = {"Accept": "text/event-stream", "Cache-Control": "no-cache"}
-        headers.update(self.spec.headers)
-        self._stream_cm = self._client.stream(
-            "GET",
+        self._raw = RawSseSession(
             self.spec.url,
-            headers=headers,
-            # 事件流本身要长连接（不设读超时），但建立连接必须受 connect_timeout 约束。
-            timeout=httpx.Timeout(None, connect=timeout),
+            self.spec.headers,
+            client=self._client,
         )
         try:
-            self._response = await self._stream_cm.__aenter__()
-            if self._response.status_code >= 400:
-                body = (await self._response.aread())[:500].decode("utf-8", "replace")
-                raise McpError(
-                    f"MCP SSE 返回 {self._response.status_code}：{body}"
-                )
-            self._endpoint_future = asyncio.get_running_loop().create_future()
-            self._reader_task = asyncio.create_task(self._reader_loop())
-            endpoint = await asyncio.wait_for(self._endpoint_future, timeout=timeout)
-        except asyncio.TimeoutError:
-            await self.close()
-            raise McpError(f"MCP SSE 在 {timeout:g} 秒内没有给出消息端点") from None
-        except Exception:
-            await self.close()
-            raise
-        self._endpoint = urljoin(self.spec.url, endpoint)
-        if not host_allowed(self._endpoint, extra_hosts=[self.spec.url]):
-            await self.close()
-            raise McpError(blocked_message(self._endpoint))
+            await self._raw.connect(timeout)
+        except RawWireError as exc:
+            with contextlib.suppress(Exception):
+                await self._raw.close()
+            raise McpError(str(exc)) from None
         await self._initialize(timeout)
 
-    async def _reader_loop(self) -> None:
-        if self._response is None:
-            return
-        reason = "MCP SSE 连接已关闭"
-        try:
-            async for event, data in _iter_sse(self._response.aiter_lines()):
-                if event == "endpoint":
-                    if self._endpoint_future and not self._endpoint_future.done():
-                        self._endpoint_future.set_result(data.strip())
-                    continue
-                if event != "message":
-                    continue
-                try:
-                    message = json.loads(data)
-                except json.JSONDecodeError:
-                    continue
-                self._dispatch(message)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 读取失败必须转成连接失败
-            reason = f"读取 MCP SSE 失败：{exc}"
-        finally:
-            if self._endpoint_future and not self._endpoint_future.done():
-                self._endpoint_future.set_exception(McpError(reason))
-            if not self._closing:
-                self._fail_all(reason)
+    def _require_raw(self) -> RawSseSession:
+        if self._closing:
+            raise McpError(self._close_reason or "MCP 服务器已关闭")
+        if self._raw is None:
+            raise McpError("MCP SSE 连接尚未建立")
+        return self._raw
 
-    async def _send(self, payload: dict[str, Any]) -> None:
-        if self._close_reason:
-            raise McpError(self._close_reason)
-        if self._client is None or not self._endpoint:
-            raise McpError("MCP SSE 端点尚未就绪")
-        if not host_allowed(self._endpoint, extra_hosts=[self.spec.url or ""]):
-            raise McpError(blocked_message(self._endpoint))
-        headers = {"Content-Type": "application/json"}
-        headers.update(self.spec.headers)
+    async def _rpc(
+        self, method: str, params: dict[str, Any], timeout: float
+    ) -> dict[str, Any]:
+        raw = self._require_raw()
         try:
-            response = await self._client.post(
-                self._endpoint, json=payload, headers=headers
+            return await asyncio.wait_for(
+                raw.request(method, params, timeout=timeout), timeout=timeout
             )
-        except httpx.HTTPError as exc:
-            raise McpError(f"MCP SSE 请求失败：{exc}") from exc
-        if response.status_code >= 400:
-            raise McpError(
-                f"MCP SSE 返回 {response.status_code}：{response.text[:500]}"
-            )
+        except asyncio.TimeoutError:
+            raise McpError(f"MCP 请求 {method} 超时（{timeout:g} 秒）") from None
+        except RawWireError as exc:
+            raise McpError(str(exc)) from None
+
+    async def _notify(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 15.0,
+    ) -> None:
+        raw = self._require_raw()
+        try:
+            await raw.notify(method, params, timeout=timeout)
+        except RawWireError as exc:
+            raise McpError(str(exc)) from None
 
     async def close(self) -> None:
         if self._closing:
@@ -772,17 +677,14 @@ class SseConnection(_PendingRpc):
         self._closing = True
         self._fail_all("MCP 服务器已关闭")
         await self._cancel_background()
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._reader_task
-            self._reader_task = None
-        if self._stream_cm is not None:
+        if self._raw is not None:
             with contextlib.suppress(Exception):
-                await self._stream_cm.__aexit__(None, None, None)
-            self._stream_cm = None
+                await self._raw.close()
+            self._raw = None
         if self._client is not None:
-            await self._client.aclose()
+            with contextlib.suppress(Exception):
+                await self._client.aclose()
+            self._client = None
 
 
 # --- 连接池 ------------------------------------------------------------------

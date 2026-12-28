@@ -18,10 +18,12 @@ from ..base import (
     ConfigField,
     FieldType,
     Invocation,
+    McpBridgeContext,
     McpCompatibility,
     Runtime,
     RuntimeAccount,
     RuntimeProvisioner,
+    declared_mcp_compatibility,
 )
 from ..events import (
     AgentEvent,
@@ -403,26 +405,60 @@ class CodexAgent(AgentDefinition):
         except OSError:
             base = ""
         content = strip_toml_table(base, table=_MCP_TABLE)
-        plan = plan_required_http_env(ctx.mcp_servers)
-        sections = render_toml_servers(ctx.mcp_servers, table=_MCP_TABLE, env_plan=plan)
+        notes: list[str] = []
+        mounted: dict[str, str] = {}
+        renderable: list[McpServerSpec] = []
+        for spec in ctx.mcp_servers:
+            if spec.transport == "sse":
+                if spec.required:
+                    raise ValueError(
+                        f"必需的 MCP 服务「{spec.name}」使用旧 SSE，Codex 无法表达"
+                    )
+                notes.append(f"Codex 不支持旧 SSE 传输，已跳过 MCP「{spec.name}」")
+                continue
+            renderable.append(spec)
+            mounted[spec.slug] = spec.slug
+        plan = plan_required_http_env(renderable)
+        sections = render_toml_servers(renderable, table=_MCP_TABLE, env_plan=plan)
         if sections:
             content = f"{content}\n{sections}" if content else sections
         return McpMount(
             home_name="codex-home",
             files={"config.toml": content},
-            secret_free_files=any(spec.required for spec in ctx.mcp_servers),
+            notes=notes,
+            secret_free_files=any(spec.required or spec.managed_bridge for spec in ctx.mcp_servers),
+            mounted_names=mounted,
         )
 
-    def mcp_compatibility(self, transport: str, auth_mode: str) -> McpCompatibility:
+    def mcp_compatibility(
+        self,
+        transport: str,
+        auth_mode: str,
+        *,
+        bridge_context: McpBridgeContext | None = None,
+    ) -> McpCompatibility:
         """Codex CLI 支持 HTTP + Bearer 独立身份（bearer_token_env_var，磁盘零明文）。"""
         base = super().mcp_compatibility(transport, auth_mode)
-        if base.status == "unsupported" or auth_mode in ("shared", "none"):
+        if base.status == "unsupported":
             return base
-        if transport == "http":
-            return McpCompatibility("supported")
-        return McpCompatibility(
-            "unknown",
-            f"Codex CLI 还没有验证过「{transport} + 独立身份」的组合",
+        if bridge_context is not None:
+            return McpCompatibility(
+                "unknown",
+                "Codex CLI 尚未验证本机受管 HTTP 入口",
+            )
+        return declared_mcp_compatibility(
+            self.name,
+            transport,
+            auth_mode,
+            shared_supported=("stdio", "http"),
+            shared_unsupported=("sse",),
+            identity_supported=("http",),
+            shared_unsupported_reason=(
+                "Codex CLI 不支持旧 SSE 传输，可改用服务商提供的 Streamable HTTP 地址。"
+            ),
+            identity_reason=(
+                f"Codex CLI 还没有验证过「{transport} + 独立身份」的组合"
+            ),
         )
 
     def build_invocation(self, ctx: AgentContext) -> Invocation:

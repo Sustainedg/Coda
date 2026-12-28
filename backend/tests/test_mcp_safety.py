@@ -119,6 +119,8 @@ class _StubDefinition(AgentDefinition):
         """
         from app.agents.base import McpCompatibility
 
+        if auth_mode in ("shared", "none"):
+            return McpCompatibility("supported")
         if auth_mode == "identity" and transport == "http":
             return McpCompatibility("supported")
         return super().mcp_compatibility(transport, auth_mode)

@@ -11,6 +11,7 @@ import { AgentImSettings } from '../components/AgentImSettings'
 import { AgentUsagePanel } from '../components/AgentUsagePanel'
 import { AgentSettingsSection } from '../components/AgentSettingsSection'
 import { McpBindingEditor, McpBindingPills } from '../components/McpBindingEditor'
+import { McpRoutePreviewNotice } from '../components/McpPicker'
 import { SkillPicker } from '../components/SkillPicker'
 import {
   ChatIcon,
@@ -276,7 +277,13 @@ export function AgentEditPage() {
           )}
           {tab === 'env' && <AgentEnvPanel types={types} draft={draftApi} />}
           {tab === 'skills' && <AgentSkillsPanel agent={agent} onSaved={load} />}
-          {tab === 'mcp' && <AgentMcpPanel agent={agent} onSaved={load} />}
+          {tab === 'mcp' && (
+            <AgentMcpPanel
+              agent={agent}
+              draftTypeId={draftApi.draft.typeId}
+              onSaved={load}
+            />
+          )}
           {tab === 'im' && <AgentImSettings agent={agent} onChanged={load} />}
           {tab === 'usage' && <AgentUsagePanel agent={agent} />}
         </div>
@@ -994,7 +1001,16 @@ function AgentSkillsPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: ()
 
 /* ---------- MCP ---------- */
 
-function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () => Promise<void> }) {
+function AgentMcpPanel({
+  agent,
+  draftTypeId,
+  onSaved,
+}: {
+  agent: AgentProfile
+  /** 草稿里的目标内核：MCP 预览与候选必须按它计算，不能只看旧智能体字段 */
+  draftTypeId: string
+  onSaved: () => Promise<void>
+}) {
   const {
     servers,
     loading,
@@ -1013,12 +1029,26 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
     selected,
     supportsMcp,
     assignable,
+    pickerServers,
     otherMcp,
+    targetTypeId,
+    routePreview,
+    routePreviewByServer,
+    routeNotices,
     identityLists,
+    mergeConflict,
+    resolveMergeConflict,
     save,
     retryConsistent,
-  } = useAgentMcpAssignment(agent, onSaved)
+  } = useAgentMcpAssignment(agent, onSaved, { targetTypeId: draftTypeId })
   const blocking = validation.issues.filter((issue) => issue.blocking)
+  const routePreviewState = {
+    items: routePreviewByServer,
+    loading: routePreview.loading,
+    error: routePreview.error,
+    retry: routePreview.retry,
+  }
+  const targetChanged = targetTypeId !== agent.type_id
 
   return (
     <section className="stack">
@@ -1037,8 +1067,58 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
           </button>
         </div>
       )}
+      <McpBindingPills.ConflictNotice
+        conflict={mergeConflict}
+        onResolve={resolveMergeConflict}
+        disabled={saving}
+      />
+      {targetChanged && (
+        <div className="banner info">
+          当前草稿内核已改为「{selected?.name ?? targetTypeId}」：下面的 MCP 路由预览与候选按目标内核计算。
+          请先保存内核切换，再新增或更换身份；当前可预览与解绑已有项，已有绑定不会自动改写。
+        </div>
+      )}
+      {!pickerOpen && (
+        <McpRoutePreviewNotice
+          loading={routePreview.loading}
+          error={routePreview.error}
+          retry={routePreview.retry}
+        />
+      )}
       {!supportsMcp ? (
-        <div className="banner info">该内核不支持 MCP，这个智能体不会连任何 MCP 服务器。</div>
+        <>
+          <div className="banner info">该内核不支持 MCP，这个智能体不会连任何 MCP 服务器。</div>
+          {routeNotices.length > 0 && (
+            <div className="stack" style={{ gap: 4 }}>
+              {routeNotices.map((item) => (
+                <span
+                  key={`${item.mcpServerId}:${item.kind}`}
+                  className={`mcp-bind-issue ${item.blocking ? 'err' : 'warn'}`}
+                >
+                  {item.message}
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="row wrap" style={{ gap: 8 }}>
+            <McpBindingPills
+              draft={draft}
+              servers={servers}
+              briefs={agent.mcp_servers}
+              identitiesByServer={identityLists.identitiesByServer}
+              validation={validation}
+              onChange={setDraft}
+              routePreview={routePreviewState}
+              disabled={saving || !consistent}
+            />
+          </div>
+          {!validation.ok && blocking.length > 0 && (
+            <div className="banner err">
+              {blocking[0]?.message}
+              {blocking.length > 1 ? `（另有 ${blocking.length - 1} 项问题）` : ''}
+            </div>
+          )}
+        </>
       ) : (
         <>
           {loading && <div className="banner info">正在加载 MCP 目录…</div>}
@@ -1064,7 +1144,7 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
                 type="button"
                 className="btn sm"
                 onClick={() => setPickerOpen(true)}
-                disabled={assignable.length === 0 || !consistent}
+                disabled={pickerServers.length === 0 || !consistent}
               >
                 {draft.length > 0 ? '管理 MCP' : '选择 MCP'}（可选 {assignable.length} 个）
               </button>
@@ -1075,9 +1155,22 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
                 identitiesByServer={identityLists.identitiesByServer}
                 validation={validation}
                 onChange={setDraft}
+                routePreview={routePreviewState}
                 disabled={saving || !consistent}
               />
             </div>
+            {routeNotices.length > 0 && (
+              <div className="stack" style={{ gap: 4 }}>
+                {routeNotices.map((item) => (
+                  <span
+                    key={`${item.mcpServerId}:${item.kind}`}
+                    className={`mcp-bind-issue ${item.blocking ? 'err' : 'warn'}`}
+                  >
+                    {item.message}
+                  </span>
+                ))}
+              </div>
+            )}
             {assignable.length === 0 && !loading && (
               <span className="field-help">
                 目录里还没有可分配的服务器，请先到「MCP」页新建或重新扫描。
@@ -1096,19 +1189,20 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
               {blocking.length > 1 ? `（另有 ${blocking.length - 1} 项问题）` : ''}
             </div>
           )}
-
-          <div className="agent-save-row">
-            <button className="btn primary" onClick={() => void save()} disabled={!canSave}>
-              {saving ? '保存中…' : `保存 MCP 分配（已挂 ${draft.length}）`}
-            </button>
-          </div>
         </>
       )}
+      <McpBindingPills.SaveBar
+        draftLength={draft.length}
+        supportsMcp={supportsMcp}
+        saving={saving}
+        canSave={canSave}
+        onSave={() => void save()}
+      />
       {pickerOpen && supportsMcp && (
         <div className="card" style={{ gap: 10 }}>
           <div className="row" style={{ gap: 8 }}>
             <div className="card-section-title" style={{ margin: 0, flex: 1 }}>
-              选择 MCP 服务器 · {selected?.name}
+              选择 MCP 服务器 · {selected?.name ?? targetTypeId}
             </div>
             <button className="btn sm" onClick={() => setPickerOpen(false)}>
               收起
@@ -1116,7 +1210,7 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
           </div>
           <McpBindingEditor
             servers={servers}
-            pickerServers={assignable}
+            pickerServers={pickerServers}
             draft={draft}
             baseline={baseline}
             onChange={setDraft}
@@ -1129,6 +1223,7 @@ function AgentMcpPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: () =>
             agentId={agent.id}
             agentIdentitySupport={agent.mcp_identity_support}
             agentIdentityReason={agent.mcp_identity_reason}
+            routePreview={routePreviewState}
             disabled={saving || !consistent}
           />
         </div>

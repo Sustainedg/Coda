@@ -61,6 +61,30 @@
 并在同一事务提交新回复与删除旧回复。失败和取消保留旧回复。远程重生成暂不支持。
 运行表和共享账号占用表作用域为单进程，部署多工作进程前必须引入跨进程协调及流式转发。
 
+**运行生命周期与事务边界**（R7c 至 R7i）
+
+- **准备阶段**由 `_prepare_turn` 预占对话并持有 `PrepareResources`。本地和远端准备都在
+  提交前通过 `TurnCommit` 固定助手消息 ID 与 run_id。`_commit_turn` 在收到取消时等待
+  提交任务结束再传播取消。若提交确认失败，先释放原事务，再用独立事务只更新本轮仍为
+  `streaming` 的行。取消写 `interrupted`，异常写 `error`，真正回滚的消息不会被补造。
+- **启动交接**由 `start_run` 创建后台任务并注册完成回调。任务首次调度前被取消时，回调
+  接管收尾。启动中止、首次读取失败及执行异常共用 `_settle_prepared`。同一运行的调用者
+  共享 `ActiveRun.settlement_task`，依次处理记录网关、受管文件、租约、消息、任务卡、
+  轨迹与订阅。正常用户停止仍通过 `cancel_event` 传递给执行层。
+- **回复终态**由 `_execute_prepared` 暂存内核的 `run.finished`，正文和工具事件照常实时转发。
+  回复与重生成替换在同一事务提交后，`_publish_terminal` 只发布一次与持久化结果匹配的终态。
+  若回复回滚，收尾使用运行登记中的稳定标识补写，避免访问已过期的 ORM 对象。若异常补写
+  未命中，按两个标识核对已保存的回复，避免把提交确认丢失或后续取消误报为回复失败。
+- **会话决策**由 `SessionPlan` 明确区分准备前持久化的会话 ID、本轮是否主动要求新会话
+  （重生成 / `reset_session`）、隔离目录新建导致的物理失效与是否允许写回主场会话。
+  `@ 召唤` 忽略 `reset_session`，跳过主场自动压缩，保留用户设置的上限与阈值，不借用主场
+  内核上报的窗口。只有拥有会话的运行能写回会话 ID、内核窗口和原生压缩时间。召唤轮自己的
+  消息快照、计量与事件仍然保留。新隔离目录创建时按准备前的持久化 ID 记录失效，
+  并由 `note_fresh_home` 在作用域目录写入持久标记 `.coda-session-invalidated.json`：独立短事务
+  按「仍等于旧值」条件清除 `conversation.session_id`，取消时等该写事务结束再传播取消，
+  失败则保留标记供下次准备重试；主事务只在提交前 `flag_modified` 写空，避免提前 autoflush
+  占用 SQLite 写锁。已有有效隔离目录下的失败回滚保留原会话，正常新会话建立后只续接新 ID。
+
 **执行与连接解耦**：`send_message` 在 `prepare_run` 之后用 `service.start_run()` 把这一轮丢进
 后台任务（`ActiveRun` 持有单份事件缓冲与更新通知，订阅者各自按游标读取），HTTP 的 SSE 只负责订阅。客户端刷新 /
 关页面只会让订阅者离开，**不会** kill 子进程或中断这一轮；重新打开对话时，详情里的
@@ -647,6 +671,24 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
 - **分配**：`agent_mcp_servers` 是智能体能挂的 MCP 的**唯一来源**；
   `PUT /api/agents/{id}/mcp-servers` 整表替换。不在同一内核的扫描项、以及同一次分配里两个重名标识
   （写进内核配置会互相覆盖）都会被拒（422）。换内核时，来自原内核配置的分配自动丢弃，平台通用的保留。
+- **统一连接路由与预览（第一批）**：`runtime/mcp_routing.py` 是唯一纯决策层，
+  `plan_connections` 只问适配器 `mcp_compatibility(transport, auth_mode)`，输出
+  `direct / blocked / bridge`、目标传输、稳定原因码与中文原因；`route_action` 把同一决策
+  应用到界面新增 / 接口写入 / 保留 / 运行（`allow / warn / reject / skip`）。
+  - 能力三态：`supported` 已验证、`unsupported` 明确不支持、`unknown` 未验证；基类对未显式
+    声明的新组合默认 `unknown`，各内置适配器在自身文件里明确声明（DSH / Pi / Codex 对共享与
+    无鉴权的旧 SSE 明确 `unsupported`；Claude Code / CodeBuddy 支持三种传输；Qwen / Hermes /
+    OpenClaw 仅配置证据的组合标未验证并保留兼容尝试；OpenAI Harness 三种工具客户端保留；
+    无 MCP 入口的适配器不伪造挂载）。
+  - 共享 / 无鉴权未验证组合允许按原配置兼容尝试并告警，明确不支持的可选项在运行时跳过；
+    独立身份或必需项未知 / 不支持时整批拒绝，且发生在任一 MCP reader 取密之前。
+  - `McpMount.mounted_names` 上报「原始 slug → 实际配置键」；物化前对照计划检查必需项遗漏、
+    意外多出、重名覆盖与可选项遗漏（可选项剔除后重渲染一次，仍不一致则停止）。
+  - `POST /api/mcp-servers/route-preview`（1–200 对、不可重复、`extra=forbid`）只读返回逐项
+    静态判断；`AgentMcpBrief.route_preview` 复用同一投影。预览不写库、不解密、不探测、
+    不改 `mcp_revision`，不替代 PUT 的乐观锁与身份独占检查。
+  - 旧 PUT 两种形态保留存储兼容性：已知不可用的共享项旧客户端仍可保存，回读明确标 blocked；
+    新界面按 `can_add` 禁用新增，但已绑定项始终可移除。
 - **物化（严格仅分配）**：适配器的 `mcp_mount(ctx)` 声明「把分配到的服务器写到哪里」——写进隔离
   配置目录的文件（`McpMount.files`）或工作目录里的项目级配置（`McpMount.workspace_files`）：
 
@@ -691,13 +733,28 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
 - **被引用时不可删**：`DELETE /api/mcp-servers/{id}` 在仍有未删除的智能体挂着它时返回 409；
   平台新建的服务器走软删除（`deleted_at`），历史对话与协作历史照旧可读。
 - **接口**：`GET/POST /api/mcp-servers`、`POST /api/mcp-servers/rescan`、
-  `GET/PATCH/DELETE /api/mcp-servers/{id}`、`PUT /api/agents/{id}/mcp-servers`，见 `api/mcp.py`。
+  `POST /api/mcp-servers/route-preview`、`GET/PATCH/DELETE /api/mcp-servers/{id}`、
+  `PUT /api/agents/{id}/mcp-servers`，见 `api/mcp.py`。
 - **界面**：「MCP」页左侧是编目列表，点一条在右侧看详情。详情由
   `components/McpDetailBody.tsx` **一处实现、两端共用**（桌面端右侧面板 / 移动端详情弹层，
   移动端多传 `showName={false}` 因为弹层标题已经写了名字）：身份头（图标 + 名称 + 来源 · 内核 ·
   传输方式 · 标识 + 可用状态）→ 操作 → 「连接方式 / 密钥 / 分配」三张带图标的卡片 → 一句说明。
   值一律**换行**而不是省略号截断（启动命令很长）；样式是两端各一份的 `.mcp-*` 共享段
   （`tests/test_mobile_web.py::test_mcp_detail_styles_are_identical_on_both_ends` 守着逐字一致）。
+  分配页 / 智能体页 / 协作节点选择器共用 `lib/mcpBindings.ts` 的预览 hook 与文案：
+  预计直连 / 未验证 / 不可用 / 预计经本机桥接；运行事实只跟随真实日志与错误。
+
+**旧 SSE 本机桥接试点（第二批，默认关闭）**：`CODA_MCP_SSE_BRIDGE=1` 时，
+`runtime/mcp_bridge.py` 按需启动仅绑定 `127.0.0.1` 的回环 FastAPI/uvicorn 监听，
+`runtime/mcp_bridge_protocol.py` 负责 Streamable HTTP 入口与原始 JSON-RPC 转换，
+`agents/builtin/mcp_wire.py` 提供保留原始结果的旧 SSE / HTTP 会话（不经过模型侧改名或截断）。
+仅对「平台手工配置、`transport=sse`、`auth_mode=none`、非必需、非内置、非扫描且原生结果
+明确因旧 SSE 不支持」的服务尝试桥接；适配器还须在无密 `McpBridgeContext`
+（配置隔离、环境变量引用、回环可达、续接刷新、版本/模式证据）下明确声明支持，
+**没有真机证据的组合保持 `unknown`**。桥票据只经内核环境变量命名空间
+`CODA_MCP_BRIDGE_<idx>` 交付、落盘只有占位符，租约绑定执行范围 / 服务 / 绑定版本与地址，
+运行结束、取消、准备失败、协作释放与应用关闭都会回收；数据库里的原始服务地址与传输方式
+始终不变。关闭开关时不启动监听、不分配票据，行为与第一批完全一致。
 
 **任务进度卡 MCP（平台内部能力，展示项不可分配）**：声明 `Capabilities.mcp` 的内核在
 `CODA_TASK_CARD_MCP=1` 时，`runtime/service.prepare_run` 会为每轮生成随机
@@ -734,12 +791,18 @@ HTTP / SSE 端点。与技能完全对称，平台把它们**统一编目**，�
 - 前端 `MessageView` 按工具名前缀隐藏内部工具轨迹（否则同一轮会同时出现工具卡与
   任务卡）；只影响展示，不改事件与落库。
 
+任务进度卡在 `_begin_task_card_context` 之前先按路由计划判断内部 stdio 候选；内核没有路径时
+退回已有围栏协议，不创建令牌、不设置 `ctx.task_card_mcp`；已创建上下文后凭据落盘失败会
+`finish` 并终止准备，不保留无效配置或权限。
+
 **知识库 MCP（平台内部能力）**：智能体的 `memory_enabled` / `memory_provider` / `memory_mode`
 是平台级字段（不是内核 ConfigField，换内核记忆归属不变）。`memory_provider` 只取
 `basic_memory`（默认，旧库）或 `memora`；`memory_mode` 只属于 Basic Memory，切走时保留旧值。
 Basic Memory 启用后 `prepare_mcp_home` 会滤掉手工分配的旧 Basic Memory 条目，并追加一条
 内部 server（slug `basic-memory`）：
 
+- 先按适配器能力过滤候选：`shared` 依次尝试 HTTP、stdio，`private` 只允许 stdio；
+  HTTP 未起且 stdio 不被允许时明确告警，不越过计划；知识库提示、估算与物化使用同一候选口径；
 - `shared`：共享库，可见 `main` + `agent-shared`（复数约束补丁缺失时回落单项目
   `agent-shared`），优先用平台内常驻 streamable-http 进程，避免每轮重启 `bm mcp` 的冷启动；
 - `private`：每个智能体一个项目 `agent-<id8>`，走 stdio，按进程环境约束隔离；
@@ -755,6 +818,13 @@ Memora 则来自普通 MCP 分配（内置项 `memory_provider=memora`，身份�
 身份与远端数据，但不自动开启旧库。本轮提示词按实际挂载生成（先 `list_projects`，再用
 `project_id` 调 `search_notes` / `read_note` / `create_note`，更新用 `expected_sha256`），
 辅助任务与节点排除不追加；估算点只读已授权元数据，不可用时省略提示并注明近似。
+
+**验证工具（T07）**：`scripts/verify_mcp_transports.py` 默认只启动项目内回环模拟服务
+（stdio / Streamable HTTP JSON 响应 / Streamable HTTP SSE 响应 / 旧 SSE），用进程内客户端
+真实完成握手、枚举、调用与参数回显核对，并检查旧 SSE 拒绝直接 POST、未分配诱饵零连接；
+输出记录系统、Coda 提交、协议、认证、配置、握手、工具数、调用回显与残留。显式传入
+`--kernel <id>` 时只在隔离 HOME / XDG / 工作目录与虚构环境里调用本机 CLI；没有模型端点或
+无法观察工具调用时如实记为未执行，不把 `mcp list` 当成通过。
 
 详见 [`功能文档/记忆系统.md`](../功能文档/记忆系统.md) §3.4–§3.7（Basic Memory）与 §7（Memora 外部知识库）。
 

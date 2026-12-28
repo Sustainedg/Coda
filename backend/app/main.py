@@ -292,6 +292,10 @@ async def lifespan(app: FastAPI):
                 await memory_task
         with contextlib.suppress(Exception):
             await agent_memory.shutdown()
+        with contextlib.suppress(Exception):
+            from .runtime import mcp_bridge
+
+            await mcp_bridge.shutdown()
         await im_manager.stop_all()
         if not im_task.done():
             im_task.cancel()

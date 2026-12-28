@@ -35,6 +35,7 @@ from ..agents.mcp import McpServerSpec
 from ..builtin_mcp import builtin_by_key
 from ..models import AgentMcpServer, AgentProfile, McpIdentity, McpIdentityCredential, McpServer
 from .mcp_common import McpError, normalize_endpoint, owner_key
+from . import mcp_routing
 
 logger = logging.getLogger("coda")
 
@@ -115,6 +116,12 @@ class McpSelection:
     memory_provider: str | None = None
     #: 扫描项须匹配本轮实际内核，历史对话可能使用路由快照。
     source_type_id: str | None = None
+    #: 平台内置服务（图片生成 / 系统管理 / Memora 等）：不参与本机桥接试点。
+    builtin: bool = False
+    #: 服务的真实可用 / 启用状态。选择元数据保留它，运行期路由据此在**任何 reader
+    #: 取密之前**拒绝必需项、跳过可选项，而不是把可用性判断拖到受限读取阶段。
+    available: bool = True
+    enabled: bool = True
 
     @property
     def is_identity(self) -> bool:
@@ -264,6 +271,12 @@ async def resolve_bindings(
             # 身份服务必须由**执行者本人**绑定；节点级覆盖也不能借用别人的。
             if server.owner_id != scope.owner_id:
                 raise McpError("这个 MCP 服务不属于当前用户", status_code=403)
+            if not server.available or not server.enabled:
+                # 必需项（身份级一律必需）停用/不可用：必须在任何 reader 取密前中止，
+                # 不能拖到受限读取阶段（那时排在前面的项可能已经解密）。
+                raise McpError(
+                    f"「{server.name}」已停用或不可用，必需项无法运行", status_code=409
+                )
             if link is None or not link.identity_id:
                 raise McpError(
                     f"「{server.name}」是独立身份服务，这个智能体没有绑定它", status_code=409
@@ -305,6 +318,9 @@ async def resolve_bindings(
                 profile_revision=int(profile.mcp_revision or 0),
                 endpoint_revision=int(server.endpoint_revision or 1),
                 memory_provider=_memory_provider(server),
+                builtin=server.builtin_key is not None,
+                available=bool(server.available),
+                enabled=bool(server.enabled),
             )
         )
     return selections
@@ -358,6 +374,9 @@ async def _identity_selection(
         identity_version=int(identity.version or 1),
         endpoint_revision=int(server.endpoint_revision or 1),
         memory_provider=_memory_provider(server),
+        builtin=server.builtin_key is not None,
+        available=bool(server.available),
+        enabled=bool(server.enabled),
     )
 
 
@@ -375,17 +394,27 @@ def memory_turn_from_selections(
     *,
     scenario: McpScenario = McpScenario.CHAT,
     strict: bool = True,
+    definition: AgentDefinition | None = None,
+    basic_memory_mounted: bool = False,
 ) -> knowledge_base.MemoryTurn | None:
     """按本轮**已选好**的 MCP 选择算出知识库提示选择（纯函数，不读数据库）。
 
     * 辅助运行 / 未启用：不追加；
-    * Basic Memory：沿用旧提供方；
+    * Basic Memory：**只有显式确认本轮已实际挂载**（``basic_memory_mounted=True``）
+      才返回提示；候选存在不等于准备成功，不能凭元数据承诺工具可用（R4）；
     * Memora：必须恰好选中一个声明为 Memora 的服务，否则视为配置错误
       （``strict=False`` 时返回 ``None``，供估算点降级省略提示）。
     """
     if scenario is McpScenario.AUXILIARY or profile is None:
         return None
     if knowledge_base.uses_basic_memory(profile):
+        if definition is not None:
+            from . import agent_memory
+
+            if not agent_memory.memory_transport_candidates(profile, definition):
+                return None
+        if not basic_memory_mounted:
+            return None
         return knowledge_base.MemoryTurn(provider="basic_memory")
     if not knowledge_base.uses_memora(profile):
         return None
@@ -519,6 +548,41 @@ async def memory_turn_for_metadata(
     return knowledge_base.MemoryTurn(provider="memora", server_name=server.name)
 
 
+def mounted_memory_turn(
+    profile: AgentProfile | None,
+    mcp_servers: Sequence[Any],
+    memory_turn: knowledge_base.MemoryTurn | None = None,
+) -> knowledge_base.MemoryTurn | None:
+    """按**最终实际挂载**的 MCP 规格判定本轮知识库提示（R4，无外部副作用）。
+
+    * Basic Memory：只有 ``basic-memory`` 规格确实在本轮上下文中才返回提示；
+    * Memora：元数据选择必须是 Memora 且对应服务器规格仍在最终挂载集合里。
+    """
+    if profile is None:
+        return None
+    if knowledge_base.uses_basic_memory(profile):
+        from .agent_memory import MEMORY_SERVER_SLUG
+
+        mounted = any(
+            getattr(spec, "slug", None) == MEMORY_SERVER_SLUG for spec in mcp_servers
+        )
+        return (
+            knowledge_base.MemoryTurn(provider="basic_memory") if mounted else None
+        )
+    if knowledge_base.uses_memora(profile):
+        if memory_turn is None or memory_turn.provider != "memora":
+            return None
+        name = memory_turn.server_name
+        if name:
+            mounted = any(
+                getattr(spec, "name", None) == name for spec in mcp_servers
+            )
+        else:
+            mounted = bool(mcp_servers)
+        return memory_turn if mounted else None
+    return None
+
+
 async def estimate_memory_notice(
     session: AsyncSession, profile: AgentProfile | None
 ) -> tuple[str | None, bool]:
@@ -531,6 +595,18 @@ async def estimate_memory_notice(
         return None, False
     try:
         if knowledge_base.uses_basic_memory(profile):
+            definition = None
+            try:
+                from ..agents import get_agent
+
+                definition = get_agent(profile.type_id)
+            except Exception:  # noqa: BLE001 - 内核已下线时沿用旧提示口径
+                definition = None
+            if definition is not None:
+                from . import agent_memory
+
+                if not agent_memory.memory_transport_candidates(profile, definition):
+                    return None, False
             return knowledge_base.notice(profile), False
         if not knowledge_base.uses_memora(profile):
             return None, False
@@ -566,25 +642,97 @@ def check_selections(definition: AgentDefinition, selections: list[McpSelection]
 
     在**任何取密之前**跑完：任何一项不通过，整个集合的取密次数为 0。
 
-    能力判断只对**独立身份**项从严：内核不支持 / 尚未验证这个组合时直接拒绝。
-    **旧共享服务继续原行为**（能不能挂由内核自己决定 —— 例如 ``custom-cli``
-    没有 MCP 配置面时，历史上一直是「分配得上、运行时挂不上并给出告警」）。
+    能力判断统一走 :mod:`app.runtime.mcp_routing` 的纯决策：独立身份或必需项
+    不支持 / 未验证时直接拒绝；共享 / 无鉴权的未验证组合保留兼容尝试，
+    明确不支持的可选项在运行批处理里跳过并告警。
     """
+    _validate_unique_slugs(selections)
+    _route_selections(definition, selections)
+
+
+def _validate_unique_slugs(selections: Sequence[McpSelection]) -> None:
     slugs: dict[str, str] = {}
     for item in selections:
-        if item.auth_mode == AUTH_IDENTITY:
-            compatibility = definition.mcp_compatibility(item.transport, item.auth_mode)
-            if not compatibility.ok:
-                raise McpError(
-                    f"「{item.name}」{compatibility.reason or '这个内核不支持它'}",
-                    status_code=422,
-                )
         if item.slug in slugs:
             raise McpError(
                 f"同一轮分配里有两个叫「{item.slug}」的 MCP 服务器，请只保留一个",
                 status_code=422,
             )
         slugs[item.slug] = item.name
+
+
+def _selection_requests(
+    selections: Sequence[McpSelection],
+) -> list[mcp_routing.RouteRequest]:
+    return [
+        mcp_routing.RouteRequest(
+            ref=f"selection:{index}:{item.service_id}",
+            slug=item.slug,
+            source_kind=item.source_kind,
+            transport=item.transport,
+            auth_mode=item.auth_mode,
+            required=bool(item.required),
+            capabilities=tuple(item.capabilities or ()),
+            source_type_id=item.source_type_id,
+            available=bool(item.available),
+            enabled=bool(item.enabled),
+            builtin=bool(item.builtin),
+        )
+        for index, item in enumerate(selections)
+    ]
+
+
+def _route_selections(
+    definition: AgentDefinition,
+    selections: Sequence[McpSelection],
+    *,
+    sse_bridge_enabled: bool = False,
+    bridge_context: Any = None,
+) -> tuple[list[McpSelection], list[str], list[mcp_routing.RouteDecision]]:
+    """按纯决策筛选出本轮真正准备的项，并收集去重后的告警。"""
+    decisions = mcp_routing.plan_connections(
+        definition,
+        _selection_requests(selections),
+        sse_bridge_enabled=sse_bridge_enabled,
+        bridge_context=bridge_context,
+    )
+    kept: list[McpSelection] = []
+    kept_decisions: list[mcp_routing.RouteDecision] = []
+    warnings: list[str] = []
+    seen_warnings: set[str] = set()
+    for item, decision in zip(selections, decisions):
+        if not item.available or not item.enabled:
+            # 真实可用性优先于能力判断：必需项（含身份级）停用/不可用必须在任何 reader
+            # 取密前中止；可选项跳过并告警，不能让「工具悄悄消失」。
+            if item.required:
+                raise McpError(
+                    f"「{item.name}」已停用或不可用，必需项无法运行", status_code=409
+                )
+            message = f"已跳过 MCP「{item.name}」：服务已停用或不可用"
+            if message not in seen_warnings:
+                seen_warnings.add(message)
+                warnings.append(message)
+            continue
+        action = mcp_routing.route_action(decision, operation=mcp_routing.OP_RUN)
+        if action == mcp_routing.ACTION_REJECT:
+            raise McpError(
+                f"「{item.name}」{decision.reason or '这个内核不支持它'}",
+                status_code=422,
+            )
+        if action == mcp_routing.ACTION_SKIP:
+            message = f"已跳过 MCP「{item.name}」：{decision.reason or '此内核无法使用它'}"
+            if message not in seen_warnings:
+                seen_warnings.add(message)
+                warnings.append(message)
+            continue
+        if action == mcp_routing.ACTION_WARN and decision.reason:
+            message = f"MCP「{item.name}」：{decision.reason}"
+            if message not in seen_warnings:
+                seen_warnings.add(message)
+                warnings.append(message)
+        kept.append(item)
+        kept_decisions.append(decision)
+    return kept, warnings, kept_decisions
 
 
 def check_prepared_spec(item: McpSelection, spec: Any) -> None:
@@ -620,16 +768,75 @@ async def prepare_connections(
     * **不返回部分结果**：任何一项失败就整体失败，
       不切换备用凭据，也不把失败项送进 mount。
     """
-    check_selections(definition, selections)
+    specs, _warnings = await prepare_connection_batch(
+        selections,
+        definition=definition,
+        reader_for=reader_for,
+        prepare_one=prepare_one,
+    )
+    return specs
+
+
+async def prepare_connection_batch(
+    selections: list[McpSelection],
+    *,
+    definition: AgentDefinition,
+    reader_for: Callable[[McpSelection], PrepareReader],
+    prepare_one: PrepareOne = prepare_native,
+) -> tuple[list[McpServerSpec], list[str]]:
+    """批处理版本：返回真正准备的规格与运行告警（可选项跳过 / 未验证提示）。
+
+    与 :func:`prepare_connections` 共享同一份检查与准备实现；**不返回部分结果**：
+    任何必需项失败或准备失败都整批失败，且失败发生在任一 reader 调用之前。
+    """
+    batch = await prepare_connection_batch_plan(
+        selections,
+        definition=definition,
+        reader_for=reader_for,
+        prepare_one=prepare_one,
+    )
+    return batch.specs, batch.warnings
+
+
+@dataclass(slots=True)
+class PreparedConnectionBatch:
+    specs: list[McpServerSpec]
+    warnings: list[str]
+    selections: list[McpSelection]
+    decisions: list[mcp_routing.RouteDecision]
+
+
+async def prepare_connection_batch_plan(
+    selections: list[McpSelection],
+    *,
+    definition: AgentDefinition,
+    reader_for: Callable[[McpSelection], PrepareReader],
+    prepare_one: PrepareOne = prepare_native,
+    sse_bridge_enabled: bool = False,
+    bridge_context: Any = None,
+) -> PreparedConnectionBatch:
+    """批处理并保留每项的路径决策（供准备阶段创建受管桥租约 / 内核侧规格）。"""
+    _validate_unique_slugs(selections)
+    kept, warnings, decisions = _route_selections(
+        definition,
+        selections,
+        sse_bridge_enabled=sse_bridge_enabled,
+        bridge_context=bridge_context,
+    )
     specs: list[McpServerSpec] = []
-    for item in selections:
+    for item in kept:
         reader = reader_for(item)
         spec = await prepare_one(item, reader)
         if spec is None:
             raise McpError(f"「{item.name}」没有准备好连接", status_code=502)
         check_prepared_spec(item, spec)
         specs.append(spec)
-    return specs
+    return PreparedConnectionBatch(
+        specs=specs,
+        warnings=warnings,
+        selections=kept,
+        decisions=decisions,
+    )
 
 
 __all__ = [
@@ -644,6 +851,9 @@ __all__ = [
     "check_prepared_spec",
     "check_selections",
     "prepare_connections",
+    "prepare_connection_batch",
+    "prepare_connection_batch_plan",
+    "PreparedConnectionBatch",
     "prepare_native",
     "resolve_bindings",
 ]

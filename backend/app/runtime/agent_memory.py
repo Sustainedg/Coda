@@ -16,20 +16,26 @@ from __future__ import annotations
 
 import logging
 import os
+from typing import Iterable
 
 from sqlmodel import select
 
 from .. import knowledge_base
+from ..agents.base import AgentDefinition
 from ..agents.mcp import McpServerSpec
 from ..db import SessionLocal
 from ..models import AgentProfile
-from . import memory_http, memory_settings
+from . import memory_http, memory_settings, mcp_routing
 
 logger = logging.getLogger(__name__)
 
 #: 写进内核配置的服务器标识（小写，避免与历史手工条目 ``Basic-Memory`` 混淆）。
 MEMORY_SERVER_SLUG = "basic-memory"
 MEMORY_SERVER_NAME = "记忆知识库"
+
+
+class MemoryCandidateUnavailableError(memory_settings.MemorySettingsError):
+    """当前内核没有任何可用的 Basic Memory MCP 传输候选。"""
 
 
 def _description(profile: AgentProfile, project_label: str) -> str:
@@ -74,28 +80,98 @@ def is_memory_row(row: object) -> bool:
     )
 
 
-async def memory_spec(profile: AgentProfile) -> McpServerSpec:
+def memory_transport_candidates(
+    profile: AgentProfile, definition: AgentDefinition | None = None
+) -> list[str]:
+    """按模式与适配器能力筛出允许的 Basic Memory 传输候选（纯元数据，不取密 / 不启动服务）。
+
+    共享模式候选依次为 ``http``、``stdio``；私有模式只允许 ``stdio``。
+    给了适配器定义时逐项问纯决策层（走同一个 ``mcp_compatibility`` 钩子），
+    共享 / 无鉴权的未验证组合保留兼容尝试。
+    """
+    if not knowledge_base.uses_basic_memory(profile):
+        return []
+    candidates = (
+        ["http", "stdio"]
+        if knowledge_base.memory_mode(profile) == "shared"
+        else ["stdio"]
+    )
+    if definition is None:
+        return candidates
+    allowed: list[str] = []
+    for transport in candidates:
+        request = mcp_routing.RouteRequest(
+            ref=f"internal:basic-memory:{transport}",
+            slug=MEMORY_SERVER_SLUG,
+            source_kind="internal",
+            transport=transport,
+            auth_mode="none",
+            required=False,
+            capabilities=("tools",),
+        )
+        decision = mcp_routing.plan_connections(definition, [request])[0]
+        action = mcp_routing.route_action(decision, operation=mcp_routing.OP_RUN)
+        if action in (mcp_routing.ACTION_ALLOW, mcp_routing.ACTION_WARN):
+            allowed.append(transport)
+    return allowed
+
+
+async def memory_spec(
+    profile: AgentProfile,
+    *,
+    definition: AgentDefinition | None = None,
+    allowed_transports: Iterable[str] | None = None,
+) -> McpServerSpec:
     """构造该智能体的 Basic Memory MCP 规格（未安装 bm 时抛「未安装」错误）。
 
     共享库优先用常驻 HTTP MCP：bm 启动一次后每轮连接都是毫秒级，避免 stdio 模式
     每轮重启 bm 的 4~6 秒冷启动。HTTP 起不来再安全回落到 stdio。
+    给了 ``definition`` / ``allowed_transports`` 时只从允许的候选里选，并核对
+    最终返回的规格确实使用允许的协议；没有任何候选可用时明确抛错。
     """
     project = knowledge_base.project_name(profile)
     project_label = project
-    if knowledge_base.memory_mode(profile) == "shared":
+    if allowed_transports is None:
+        allowed = memory_transport_candidates(profile, definition)
+    else:
+        mode_candidates = (
+            ("http", "stdio")
+            if knowledge_base.memory_mode(profile) == "shared"
+            else ("stdio",)
+        )
+        allowed = [
+            transport
+            for transport in allowed_transports
+            if transport in mode_candidates
+        ]
+    if not allowed:
+        raise MemoryCandidateUnavailableError(
+            "当前内核不支持 Basic Memory 所需的 MCP 传输方式"
+        )
+    if knowledge_base.memory_mode(profile) == "shared" and "http" in allowed:
         try:
             url = await memory_http.shared_url()
         except Exception:  # noqa: BLE001 - 常驻服务异常不能阻断本轮对话
             logger.warning("记忆知识库常驻服务启动异常，回落到 stdio", exc_info=True)
             url = None
         if url:
-            return McpServerSpec(
+            spec = McpServerSpec(
                 name=MEMORY_SERVER_NAME,
                 slug=MEMORY_SERVER_SLUG,
                 description=_description(profile, project_label),
                 transport="http",
                 url=url,
             )
+            if spec.transport not in allowed:
+                raise MemoryCandidateUnavailableError(
+                    "Basic Memory 返回的协议不在内核允许的候选范围内"
+                )
+            return spec
+
+    if "stdio" not in allowed:
+        raise MemoryCandidateUnavailableError(
+            "共享知识库 HTTP 服务未启动，且当前内核不支持 stdio 连接"
+        )
 
     bm = memory_settings.find_bm()
     env = {
@@ -123,7 +199,7 @@ async def memory_spec(profile: AgentProfile) -> McpServerSpec:
         value = (os.environ.get(key) or "").strip()
         if value:
             env[key] = value
-    return McpServerSpec(
+    spec = McpServerSpec(
         name=MEMORY_SERVER_NAME,
         slug=MEMORY_SERVER_SLUG,
         description=_description(profile, project_label),
@@ -132,6 +208,11 @@ async def memory_spec(profile: AgentProfile) -> McpServerSpec:
         args=["mcp"],
         env=env,
     )
+    if spec.transport not in allowed:
+        raise MemoryCandidateUnavailableError(
+            "Basic Memory 返回的协议不在内核允许的候选范围内"
+        )
+    return spec
 
 
 async def ensure_project(profile: AgentProfile) -> str:
@@ -189,9 +270,11 @@ async def shutdown() -> None:
 __all__ = [
     "MEMORY_SERVER_NAME",
     "MEMORY_SERVER_SLUG",
+    "MemoryCandidateUnavailableError",
     "ensure_enabled_projects",
     "ensure_project",
     "is_memory_spec",
+    "memory_transport_candidates",
     "memory_spec",
     "shutdown",
     "warm_shared",

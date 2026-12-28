@@ -14,7 +14,7 @@
 """
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,6 +45,9 @@ from ..schemas import (
     McpIdentityUpdate,
     McpIdentityVerifyRead,
     McpRescanResult,
+    McpRoutePreviewItem,
+    McpRoutePreviewRead,
+    McpRoutePreviewRequest,
     McpServerCreate,
     McpServerDetail,
     McpServerRead,
@@ -178,6 +181,50 @@ async def rescan_mcp_servers(
     """重新扫描各内核配置里的 MCP 服务器，并同步到统一目录。"""
     result = await mcp_service.rescan(session, owner_id=owner_id_for(user))
     return McpRescanResult(**result).model_dump()
+
+
+@router.post("/route-preview")
+async def preview_mcp_routes(
+    payload: McpRoutePreviewRequest,
+    session: AsyncSession = Depends(get_session),
+    user: Annotated[User, Depends(current_user)] = None,
+) -> dict:
+    """只读批量路由预览：给定内核与可见服务，返回逐项静态判断。
+
+    不写库、不解密、不创建任务进度卡、不启动 CLI 或网络探针；客户端不能提交
+    身份令牌、目标地址、归属或设备等字段（嵌套模型均 ``extra="forbid"``）。
+    """
+    unique_ids = list(dict.fromkeys(pair.mcp_server_id for pair in payload.pairs))
+    rows = {
+        row.id: row
+        for row in (
+            await session.execute(select(McpServer).where(McpServer.id.in_(unique_ids)))
+        ).scalars().all()
+    }
+    # 先整批校验：不存在、已删、越权统一 404，不返回部分数据。
+    for pair in payload.pairs:
+        row = rows.get(pair.mcp_server_id)
+        if row is None or row.deleted_at is not None:
+            raise HTTPException(status_code=404, detail="资源不存在或无权访问")
+        _require_visible(row, user)
+    definitions: dict[str, Any] = {}
+    items: list[McpRoutePreviewItem] = []
+    for pair in payload.pairs:
+        if pair.type_id not in definitions:
+            try:
+                definitions[pair.type_id] = get_agent(pair.type_id)
+            except KeyError:
+                definitions[pair.type_id] = None
+        item = mcp_service.route_preview_for_row(
+            rows[pair.mcp_server_id],
+            pair.type_id,
+            definition=definitions[pair.type_id],
+        )
+        # definition 为 None 时（内核已下线）上面的 helper 会再查一次注册表并回退，
+        # 结果一致；这里显式覆盖 type_id 保证输出与请求完全一致。
+        item["type_id"] = pair.type_id
+        items.append(McpRoutePreviewItem(**item))
+    return McpRoutePreviewRead(items=items).model_dump()
 
 
 @router.get("/{mcp_id}")

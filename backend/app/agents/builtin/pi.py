@@ -31,8 +31,11 @@ from ..base import (
     ConfigField,
     FieldType,
     Invocation,
+    McpBridgeContext,
+    McpCompatibility,
     Runtime,
     RuntimeProvisioner,
+    declared_mcp_compatibility,
 )
 from ..events import (
     AgentEvent,
@@ -184,13 +187,14 @@ def _server_slug(raw: str, used: set[str]) -> str | None:
 
 def _render_mcp_config(
     servers: Iterable[McpServerSpec], notes: list[str]
-) -> str:
+) -> tuple[str, dict[str, str]]:
     """把分配到的 MCP 服务器写成 Pi 的 ``mcp.json``（强制 ``exposure=direct``）。
 
     Pi 默认 ``codemode`` 暴露，工具不会直接声明给模型；平台分配的是小集合，
     直接声明更可预期。旧 SSE 传输 Pi 不支持，跳过并提示。
     """
     entries: dict[str, dict[str, Any]] = {}
+    mounted: dict[str, str] = {}
     used: set[str] = set()
     for spec in servers:
         if spec.transport == "sse":
@@ -215,7 +219,9 @@ def _render_mcp_config(
         if spec.description:
             entry["description"] = spec.description
         entries[slug] = entry
-    return json.dumps({"mcpServers": entries}, ensure_ascii=False, indent=2) + "\n"
+        mounted[spec.slug] = slug
+    text = json.dumps({"mcpServers": entries}, ensure_ascii=False, indent=2) + "\n"
+    return text, mounted
 
 
 def _content_text(content: Any, block_type: str) -> str:
@@ -457,10 +463,43 @@ class PiAgent(AgentDefinition):
                     f"工作目录自带的 {project} 默认会被 --no-approve 忽略，"
                     "本次运行只认平台分配到的服务器"
                 )
+        text, mounted = _render_mcp_config(ctx.mcp_servers, notes)
         return McpMount(
             home_name="pi-home",
-            files={_MCP_FILE: _render_mcp_config(ctx.mcp_servers, notes)},
+            files={_MCP_FILE: text},
             notes=notes,
+            mounted_names=mounted,
+        )
+
+    def mcp_compatibility(
+        self,
+        transport: str,
+        auth_mode: str,
+        *,
+        bridge_context: McpBridgeContext | None = None,
+    ) -> McpCompatibility:
+        """Pi 支持 stdio / Streamable HTTP 的共享与无鉴权连接；旧 SSE 明确不支持。"""
+        base = super().mcp_compatibility(transport, auth_mode)
+        if base.status == "unsupported":
+            return base
+        if bridge_context is not None:
+            return McpCompatibility(
+                "unknown",
+                "Pi 尚未验证本机受管 HTTP 入口",
+            )
+        return declared_mcp_compatibility(
+            self.name,
+            transport,
+            auth_mode,
+            shared_supported=("stdio", "http"),
+            shared_unsupported=("sse",),
+            identity_supported=(),
+            shared_unsupported_reason=(
+                "Pi 不支持旧 SSE 传输，可改用服务商提供的 Streamable HTTP 地址。"
+            ),
+            identity_reason=(
+                f"Pi 还没有验证过「{transport} + 独立身份」的组合"
+            ),
         )
 
     # -- 构造启动命令 --------------------------------------------------------

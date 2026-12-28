@@ -228,8 +228,11 @@ class SomeAgent(AgentDefinition):
 | Claude Code | `home/mcp.json` | `--mcp-config <file> --strict-mcp-config` |
 | CodeBuddy CLI | `home/mcp.json` | 同名旗标（协议同构） |
 | Codex | `home/config.toml` 的 `[mcp_servers.*]` | 先剥掉本机表，再追加分配到的 |
-| DeepSeek Harness | `home/coda-mcp.patch.yml` | `dsh-mcp-client` 覆盖层；SSE 不支持 |
+| DeepSeek Harness | `home/coda-mcp.patch.yml` | `dsh-mcp-client` 覆盖层；旧 SSE 明确不支持 |
+| Pi | `home/mcp.json` | `exposure=direct`；旧 SSE 明确不支持 |
+| Qwen Code | `home/mcp.json` | `--allowed-mcp-server-names` 白名单；仅配置证据标未验证 |
 | Hermes | `home/config.yaml` 的 `mcp_servers` | 整文件覆盖写 |
+| OpenClaw | `home/openclaw.json` 的 `mcp.servers` + `mcp.json` 审计副本 | 整文件每轮重建 |
 | OpenAI Harness | 不读配置；`home/mcp-servers.json` 只是无密钥清单 | `McpPool` 直接读 `ctx.mcp_servers`（stdio / HTTP / SSE） |
 | Antigravity CLI | — | 未接入（`agy mcp` 落盘格式未确认） |
 | 豆包 CLI | — | 未接入（二进制里没有本地 MCP 配置面） |
@@ -241,11 +244,23 @@ class SomeAgent(AgentDefinition):
   `env` / `headers` 明文只允许出现在物化产物里，接口只回掩码；
 - `home_name` 必须与 `skill_mount()` 一致：技能与 MCP 共用同一个「家」；
 - 声明 `mcp=True` 必须实现 `mcp_mount()`（有架构守卫测试）；
+- 能力三态只由适配器 `mcp_compatibility(transport, auth_mode)` 声明；共享 / 无鉴权未验证组合
+  保留兼容尝试并告警，独立身份或必需项未知 / 不支持时整批拒绝；
+- `McpMount.mounted_names` 上报实际挂载映射，框架写入前对照计划核实遗漏 / 多出 / 重名；
+- 批量只读预览 `POST /api/mcp-servers/route-preview` 与 `AgentMcpBrief.route_preview` 共用
+  `runtime/mcp_routing.py` 的纯决策与输出投影；
+- 旧 SSE 本机桥接试点由 `CODA_MCP_SSE_BRIDGE` 控制（默认关闭），只对已验证的本机受管 HTTP
+  入口声明开放；未验证的内核组合保持关闭；
 - 平台内部任务进度卡 MCP（slug `coda-task-card`）由运行层按轮追加，
   不需要分配；支持 MCP 的内核都能用；
 - 平台知识库（slug `basic-memory`）同样由运行层按智能体开关追加。
 - 三类来源（平台通用 / 内核扫描 / 平台内置）与编辑语义见
   [`docs/架构/architecture.md`](../架构/architecture.md) §6。
+
+可复现验证：`backend/.venv/bin/python scripts/verify_mcp_transports.py --json`
+默认只跑项目内模拟服务与进程内客户端（stdio / Streamable HTTP JSON / Streamable HTTP SSE /
+旧 SSE，另含诱饵服务）；显式加 `--kernel <id>` 时使用隔离 HOME / XDG / 工作目录与虚构环境，
+缺少 CLI 或无法观察工具调用时报告为未执行。
 
 ---
 

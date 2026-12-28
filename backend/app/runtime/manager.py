@@ -60,6 +60,8 @@ class ActiveRun:
     #: 未开调试时为 ``None``。记录网关转发时按 ``run_id`` 反查它，把 CLI 内核真实报文
     #: 补进同一条轨迹。只依赖叶子层的协议，不把轨迹的存储实现压进运行表。
     trace: "TraceSink | None" = None
+    #: 运行登记持有收尾任务，后台协程首次调度前取消或请求离开后仍能完成回收。
+    settlement_task: asyncio.Task[None] | None = field(default=None, repr=False)
 
     def snapshot(self) -> dict[str, Any]:
         return {

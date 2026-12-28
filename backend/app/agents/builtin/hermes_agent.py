@@ -16,8 +16,11 @@ from ..base import (
     ConfigField,
     FieldType,
     Invocation,
+    McpBridgeContext,
+    McpCompatibility,
     Runtime,
     RuntimeProvisioner,
+    declared_mcp_compatibility,
 )
 from ..events import (
     AgentEvent,
@@ -29,7 +32,13 @@ from ..events import (
     tool_result,
     usage_raw,
 )
-from ..mcp import McpMount, McpServerSpec, parse_json_servers, to_json_servers
+from ..mcp import (
+    McpMount,
+    McpServerSpec,
+    parse_json_servers,
+    to_json_servers,
+    to_json_servers_with_names,
+)
 from ..registry import register_agent
 from ..skills import (
     MARKET_SOURCE,
@@ -321,14 +330,39 @@ class HermesAgent(AgentDefinition):
         """
         import yaml
 
-        content = {
-            "mcp_servers": to_json_servers(ctx.mcp_servers),
-        }
+        servers, mounted = to_json_servers_with_names(ctx.mcp_servers)
+        content = {"mcp_servers": servers}
         return McpMount(
             home_name="hermes-home",
             files={
                 _CONFIG_FILE: yaml.dump(content, default_flow_style=False, allow_unicode=True),
             },
+            mounted_names=mounted,
+        )
+
+    def mcp_compatibility(
+        self,
+        transport: str,
+        auth_mode: str,
+        *,
+        bridge_context: McpBridgeContext | None = None,
+    ) -> McpCompatibility:
+        """Hermes 目前只有配置写入证据，所有组合都标未验证并保留原生尝试。"""
+        base = super().mcp_compatibility(transport, auth_mode)
+        if base.status == "unsupported":
+            return base
+        if bridge_context is not None:
+            return McpCompatibility(
+                "unknown",
+                "Hermes 尚未验证本机受管 HTTP 入口",
+            )
+        return declared_mcp_compatibility(
+            self.name,
+            transport,
+            auth_mode,
+            identity_reason=(
+                f"Hermes 还没有验证过「{transport} + 独立身份」的组合"
+            ),
         )
 
     # -- 隔离目录 ------------------------------------------------------------

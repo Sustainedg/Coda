@@ -274,6 +274,9 @@ pi --mode json
 - **SSE 不支持**：`McpServerSpec.transport == "sse"` 时跳过并在 `notes` 说明；
 - **server 名按 Pi 的规则再清洗**：只保留 `[A-Za-z0-9_-]`，`-` / `_` 归一后重名
   追加确定性后缀；任务卡 slug `coda-task-card` 本身合法。
+- 能力声明：共享 / 无鉴权 stdio、Streamable HTTP 为 `supported`，旧 SSE 明确
+  `unsupported`；独立身份所有组合保持 `unknown`（没有已验证的票据交付路径，桥接也不开放）；
+  `mounted_names` 上报清洗 / 去重后的实际配置键。
 
 ### 3.8 事件映射
 

@@ -272,6 +272,14 @@ Claude 侧只在 `settings.json.permissions.allow` 预允许
 MCP 的 `env` / `headers` 值由框架加密落库、运行时解密注入；写进隔离文件的权限是 0600。
 运行层会逐条事件擦除凭据值与网关密钥。
 
+### 8.4 路由与验证
+
+- 能力声明：共享 / 无鉴权支持 stdio、Streamable HTTP、旧 SSE；独立身份仅 HTTP + Bearer
+  `supported`，stdio / 旧 SSE 为 `unknown`；本机受管桥入口尚无真机证据，保持 `unknown`。
+- `mcp_mount()` 从同一生成循环上报 `mounted_names`（原始 slug → 配置键），供框架写入前核实；
+- 旧 SSE 不再被误报为普通 HTTP；预览接口与分配页显示逐项路径与原因；
+- 验证脚本：`backend/.venv/bin/python scripts/verify_mcp_transports.py --json`。
+
 ---
 
 ## 9. 权限与文件访问

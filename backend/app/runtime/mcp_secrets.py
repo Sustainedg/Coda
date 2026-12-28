@@ -41,18 +41,20 @@ class ManagedFile:
 
 @dataclass(slots=True)
 class CleanupRecord:
-    """仅记录文件归属，无配置正文。"""
+    """仅记录文件与桥接租约归属，无配置正文。"""
 
     execution_id: str
     home: str = ""
     files: list[ManagedFile] = field(default_factory=list)
+    #: 本轮创建的受管桥租约 id（独立于含密文件：没有文件也要回收）。
+    bridge_lease_ids: list[str] = field(default_factory=list)
     _guard: contextlib.ExitStack | None = field(default=None, repr=False, init=False)
 
     def relatives(self) -> list[str]:
         return [item.relative for item in self.files]
 
     def is_empty(self) -> bool:
-        return not self.files
+        return not self.files and not self.bridge_lease_ids
 
 
 @contextlib.contextmanager

@@ -326,6 +326,8 @@ export interface AgentMcpBrief {
   identity_state?: string | null
   /** 这个服务声明的知识库提供方（Memora 为 memora；普通服务为空） */
   memory_provider?: string | null
+  /** 按该智能体当前内核计算的静态路由预览（只读、无密；旧后端可能没有该字段） */
+  route_preview?: McpRoutePreviewItem | null
 }
 
 /** 一条「服务 + 独立身份」绑定（提交给 PUT /api/agents/{id}/mcp-servers 的 bindings 项）。 */
@@ -333,6 +335,63 @@ export interface AgentMcpBinding {
   mcp_server_id: string
   identity_id?: string | null
 }
+
+/** PUT /api/agents/{id}/mcp-servers 的请求体：整表替换绑定 + 版本 + 可选期望内核。 */
+export interface AgentMcpBindingsPut {
+  expected_revision: number
+  bindings: AgentMcpBinding[]
+  confirm_memory_switch: boolean
+  /** 当前已保存的内核标识：后端事务中核对，防止另一页面换核后仍按旧内核落库（旧客户端可省略） */
+  expected_type_id?: string
+}
+
+/** 静态路由预览的原因码（后端固定词表；未知值由界面回退为「无法判断」）。 */
+export type McpRouteReasonCode =
+  | 'native_supported'
+  | 'native_unverified'
+  | 'no_mcp'
+  | 'transport_unsupported'
+  | 'identity_unverified'
+  | 'source_mismatch'
+  | 'unavailable'
+  | 'internal_only'
+  | 'bridge_ready'
+
+/** 批量路由预览的一对「内核 + 服务」输入。 */
+export interface McpRoutePair {
+  type_id: string
+  mcp_server_id: string
+}
+
+/** 批量路由预览请求体（`POST /api/mcp-servers/route-preview`）。 */
+export interface McpRoutePreviewRequest {
+  pairs: McpRoutePair[]
+}
+
+/**
+ * 一条静态路由预览结果（与后端 `McpRoutePreviewItem` 字段一致）。
+ *
+ * 只代表当前设备的静态判断：不取密、不写库、不探测，也不代表实际运行结果。
+ */
+export interface McpRoutePreviewItem {
+  type_id: string
+  mcp_server_id: string
+  native_status: 'supported' | 'unsupported' | 'unknown'
+  route: 'direct' | 'blocked' | 'bridge'
+  target_transport: 'stdio' | 'http' | 'sse' | null
+  /** 固定词表见 McpRouteReasonCode；未知值由界面回退为「无法判断」 */
+  reason_code: McpRouteReasonCode | (string & {})
+  reason: string | null
+  can_add: boolean
+}
+
+/** 批量路由预览响应体。 */
+export interface McpRoutePreviewRead {
+  items: McpRoutePreviewItem[]
+}
+
+/** 响应类型的语义别名（与后端 Read 模型对应）。 */
+export type McpRoutePreviewResponse = McpRoutePreviewRead
 
 /** 智能体：人格 + 内核 + 网关 + 模型（原「角色」与「智能体实例」合并而来）。 */
 /** 凭据库里的凭据：全局一份，智能体按引用使用。值永不回传，只有掩码。 */

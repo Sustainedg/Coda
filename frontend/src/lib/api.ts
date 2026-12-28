@@ -12,9 +12,10 @@ import type {
   ContextSettings, ContextUsage,
   ConversationDetail, ConversationListSnapshot, ConversationModelOptions, Credential,
   Device, DeviceAgent, DeviceAuditEvent, DeviceList, DevicePairingCode,
-  Gateway, GatewayList, GatewayProbeResult, AgentMcpBinding, McpRescanResult, McpServer,
+  Gateway, GatewayList, GatewayProbeResult, AgentMcpBinding, AgentMcpBindingsPut, McpRescanResult, McpServer,
   McpCredentialCreatePayload, McpCredentialList, McpIdentity, McpIdentityCreatePayload,
   McpIdentityList, McpIdentityUpdatePayload, McpIdentityVerifyResult,
+  McpRoutePair, McpRoutePreviewRead,
   ReusableConversation,
   KernelNetwork,
   McpServerDetail, McpServerPayload, Overview, ProvisionEvent, RuntimeAuth, RuntimeLatest, Skill, UpdateEvent, UpdateStatus,
@@ -405,15 +406,19 @@ export const api = {
     bindings: AgentMcpBinding[],
     expectedRevision: number,
     confirmMemorySwitch = false,
-  ) =>
-    request<AgentProfile>(`/api/agents/${encodeURIComponent(id)}/mcp-servers`, {
+    expectedTypeId?: string | null,
+  ) => {
+    const body: AgentMcpBindingsPut = {
+      expected_revision: expectedRevision,
+      bindings,
+      confirm_memory_switch: confirmMemorySwitch,
+      ...(expectedTypeId ? { expected_type_id: expectedTypeId } : {}),
+    }
+    return request<AgentProfile>(`/api/agents/${encodeURIComponent(id)}/mcp-servers`, {
       method: 'PUT',
-      body: JSON.stringify({
-        expected_revision: expectedRevision,
-        bindings,
-        confirm_memory_switch: confirmMemorySwitch,
-      }),
-    }),
+      body: JSON.stringify(body),
+    })
+  },
 
   // --- 运行时（各 CLI 内核的安装 / 更新 / 卸载）-----------------------------
   listRuntimes: () => request<{ items: AgentRuntime[] }>('/api/runtimes').then((r) => r.items),
@@ -558,6 +563,12 @@ export const api = {
     request<McpServer>(mcpServerPath(id), { method: 'PATCH', body: JSON.stringify(body) }),
   deleteMcpServer: (id: string) => request<void>(mcpServerPath(id), { method: 'DELETE' }),
   rescanMcpServers: () => request<McpRescanResult>('/api/mcp-servers/rescan', { method: 'POST' }),
+  /** 批量只读路由预览：只回答「给定内核与可见服务是否匹配」，不写库、不取密、不探测。 */
+  previewMcpRoutes: (pairs: McpRoutePair[]) =>
+    request<McpRoutePreviewRead>('/api/mcp-servers/route-preview', {
+      method: 'POST',
+      body: JSON.stringify({ pairs }),
+    }).then((r) => r.items),
 
   // --- MCP 独立身份（读模型与含 token 的单次写请求分开）-----------------------------
   listMcpIdentities: (serverId: string) =>

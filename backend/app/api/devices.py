@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -39,7 +40,7 @@ from ..devices.tables import Device
 from ..models import AgentProfile, Conversation, User
 from ..runtime import registry
 from ..runtime.mcp_execution import McpScenario
-from ..runtime.service import new_conversation, prepare_run, start_run
+from ..runtime.service import abort_prepared, new_conversation, prepare_run, start_run
 from ..schemas import SendMessage
 from ..settings import get_settings
 from ..transport.sse import sse_stream
@@ -664,7 +665,13 @@ async def run_on_device(
         )
     except Exception as exc:  # noqa: BLE001 - 运行层的配置错误要变成可读的 409
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    start_run(prepared)
+    try:
+        start_run(prepared)
+    except BaseException as exc:
+        await abort_prepared(
+            prepared, cancelled=isinstance(exc, asyncio.CancelledError)
+        )
+        raise
 
     async def event_source() -> AsyncIterator[dict]:
         async for event in prepared.run.subscribe():

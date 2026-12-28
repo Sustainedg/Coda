@@ -243,6 +243,16 @@ Codex 自己会在约 90% 上限内再夹取。平台压缩与内核压缩并存
   http/sse：`url` / `[mcp_servers."slug".http_headers]`。
 - 工作目录里的项目级 Codex 配置，适配器未处理。
 
+### 8.1.1 能力与路由
+
+- 共享 / 无鉴权支持 stdio、Streamable HTTP；旧 SSE 明确 `unsupported`，`mcp_mount()` 直接
+  跳过并在 `notes` 说明，**不再把旧 SSE 当普通 URL 写成 `url`**；独立身份仅 HTTP + Bearer
+  `supported`（`bearer_token_env_var`，磁盘零明文），其余组合 `unknown`；
+- 两个启动模式（app-server / exec）共用同一份能力与挂载判断；`mounted_names` 只包含实际
+  写入 `[mcp_servers.*]` 的项；
+- 本机受管 HTTP 入口尚无真机证据，桥接声明保持 `unknown`；
+- 验证脚本：`backend/.venv/bin/python scripts/verify_mcp_transports.py --json`。
+
 ### 8.2 任务进度卡
 
 框架追加 slug `coda-task-card` 的 server 与 `CODA_TASK_CARD_HOME`。

@@ -1,11 +1,71 @@
 from __future__ import annotations
 
-__version__ = "V0.1.19"
+__version__ = "V0.1.20"
 
 #: 版本记录（最新在前）。版本号只在公开发版时递增，日常提交不动版本号。
 #: 版本号采用「V主.次.修订」三段式：V0.1 是首个公开版本，后续修订顺延。
 #: 此前的 V0.01–V0.43 为内部迭代编号，不再逐条单列。
 VERSION_HISTORY: tuple[dict[str, object], ...] = (
+    {
+        "version": "V0.1.20",
+        "date": "2026-12-28",
+        "title": "MCP 多身份与 Memora 接入 · 对外 MCP Server · 多内核 MCP 路由与桥接",
+        "highlights": (
+            "【功能】MCP 身份与多凭据体系：新增 mcp_identities / mcp_identity_credentials 两张表"
+            "——服务只保存地址，身份保存经核验的外部主体标识，一份身份可保存多枚凭据（同一主体"
+            "只留一枚 active、独占身份只允许一个智能体占用，均由条件唯一索引兜底）；mcp_servers "
+            "增 auth_mode / auth_schema / binding_policy / endpoint_revision，"
+            "agent_mcp_servers 增 identity_id / exclusive，agent_profiles 增 "
+            "memory_provider / mcp_revision。老库按 ADDITIVE_COLUMNS 增量补列、不重建库；旧 "
+            "mcp_ids 分配照旧可用，旧服务一律按 shared 处理，行为与升级前一致",
+            "【功能】MCP 兼容性收敛为唯一判据：新增 "
+            "AgentDefinition.mcp_compatibility(transport, auth_mode)，分配、换内核、运行与读模型"
+            "共用；默认「无 MCP 能力 = unsupported、独立身份未实测 = unknown」都阻止新增绑定与"
+            "运行，只有实测通过的组合（HTTP + Bearer + tools）开放。必需项连接失败 / 协议版本"
+            "未验证 / 工具额度被挤占时一律报错并停止模型请求，不降级为告警；执行范围只由后端按"
+            "对话归属与场景构造、选择阶段不解密，含密产物按 0700/0600 原子写入并在运行结束 / "
+            "取消 / 准备失败时清理",
+            "【功能】Memora 知识库接入：新增知识库提供方（basic_memory | memora），一个 Memora "
+            "身份可见私有与获授权的共享项目，按轮确认后拼装提示词；新增内置 Memora HTTP 服务与"
+            "主体核验器（一次只读项目列表请求、总超时、响应上限与严格校验），补齐首配 / 换址 / "
+            "待配置保护；切换知识库需显式确认，隔离旧 Basic Memory 预热与回填；双端记忆页接入"
+            "切换确认与影响提示",
+            "【功能】对外 MCP Server（Coda 作 Server 的入站 MCP）：新增物理隔离旁路域 "
+            "mcp_server/，提供 Streamable HTTP /api/mcp、独立 cmcp_ 令牌（只存 sha256，不接受 "
+            "JWT / PAT / 设备令牌 / URL query，桌面本机回环也不豁免）、五视图统一观测投影与只读 "
+            "Resources、协作编排，以及 stdio → HTTP 代理（scripts/mcp/coda_mcp_proxy.py）；配套 "
+            "/api/mcp-tokens 令牌管理与双端「外部 MCP」管理面板",
+            "【功能】四个 CLI 内核补齐 MCP 独立身份（全平台零明文）：Claude Code / Codex / "
+            "DeepSeek Harness / CodeBuddy CLI 支持 HTTP + 独立身份，令牌经子进程环境变量"
+            "（CODA_MCP_BEARER_n / CODA_MCP_HEADER_i_j）交付、落盘仅占位符；新增 "
+            "McpMount.secret_free_files 与 plan_required_http_env，框架仍逐字节扫描明文、发现"
+            "泄露立即 409；附 55 项单测与真机冒烟脚本",
+            "【功能】多内核 MCP 路由、挂载与双端预览：新增 runtime/mcp_routing.py 纯函数决策"
+            "（direct / blocked / bridge），用一个决策入口按「用户归属 · 有效绑定 · 协作覆盖 · "
+            "执行范围 · 能力判据」决定每项服务走哪条路径；新增只读批量预览接口与双端共享预览 "
+            "hook，换内核前列出受影响服务并区分「保留但本轮不可用 / 切换后移除扫描项 / 需先解绑"
+            "身份」。旧 SSE 桥接试点（CODA_MCP_SSE_BRIDGE）默认关闭，只对经验证的旧 SSE 工具"
+            "服务开放，关闭时等价于仅原生直连",
+            "【功能】运行一致性与路由写时快照：新增 runtime/profile_snapshot.py，编辑智能体内核 / "
+            "网关 / 模型前在同一事务为旧对话冻结 route_snapshot——历史对话按当时内核与选项运行、"
+            "权限仍用当前关系，换内核不再失忆也不误用新内核选项；主后端运行准备与终态释放收敛，"
+            "新增对话轮次完整性回归测试（test_turn_integrity）",
+            "【修复】Windows 上多行人格文本经 cmd.exe 被截断，导致 --resume / --mcp-config 等"
+            "后续参数静默丢失（表现为同一会话记不住上一条）：人格正文改写进本次运行的临时文件、"
+            "argv 只传路径，运行层统一物化 RUN_DIR 占位，经 cmd 的参数先折平换行（V0.1.19 分支"
+            "发版时未带上，本次补齐）；本机设备智能体名单与「智能体」页同口径（管理员看全部）",
+            "【文档】新增对外 MCP Server 功能文档、MCP 身份与 Memora 接入计划 / 工程实施手册 / "
+            "零基础交互演示、多内核 MCP 路由设计与实施手册 / 返工复验清单、四个 CLI 内核 MCP "
+            "独立身份方案、SDK 化与 SaaS 多租户架构审查；同步 architecture / ai-coding-standard / "
+            "AGENTS / 记忆系统 / 各 CLI 接入文档与 docs/README 索引",
+            "【验证】后端 pytest 2198 passed / 8 skipped（含架构守卫、MCP 多身份 / 令牌 / 路由 / "
+            "桥接 / 结算 / 事务负例、CLI 身份、Memora 知识库与文档一致性守卫）；前端 tsc --noEmit "
+            "与 npm run build 通过；移动端外壳随前端改动保持可用",
+            "【其他】桌面端与网页 / 后端同版本 0.1.20（desktop/package.json 与 package-lock "
+            "同步）；安装包由桌面 CI 追加到同一个 v0.1.20 Release，并刷新滚动 Release "
+            "desktop-latest",
+        ),
+    },
     {
         "version": "V0.1.19",
         "date": "2026-12-17",

@@ -16,7 +16,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from app import selfupdate
+from app import selfupdate, update_config, update_sources
 from app.selfupdate import (
     SelfUpdateError,
     _extract_sha256_from_notes,
@@ -26,6 +26,7 @@ from app.selfupdate import (
     version_eq,
     version_gt,
 )
+from app.settings import get_settings
 from db_reset import reset_database
 
 
@@ -124,17 +125,32 @@ def test_parse_release_rejects(payload: dict):
     assert parse_release(payload) is None
 
 
-async def test_check_latest_reports_version_release_without_asset():
+async def test_check_latest_reports_version_release_without_asset(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """最新 Release 是版本号但没带产物时，不能静默当成“没有新版”。
 
     GitHub 的 /releases/latest 会选中这个空 Release；以前 parse_release 返回 None，
     界面只显示当前版本、既不报错也不提示，看起来像检测功能失效。
+    这里关闭内置 R2 备用源以隔离单源 GitHub 路径，验证缺少 ``coda.tar.gz`` 报错能原样透传。
     """
+    settings = get_settings()
+    monkeypatch.setattr(settings, "update_r2_base_url", None)
+    monkeypatch.setattr(settings, "update_github_token", None)
+    monkeypatch.setattr(settings, "update_strategy", "github_first")
+    monkeypatch.setattr(settings, "update_sources", None)
+    monkeypatch.setattr(update_config, "DEFAULT_R2_BASE_URL", None)
+    update_sources.reset_update_state()
+    await reset_database()
+
     payload = _release_json("v0.1.5", with_asset=False)
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
-    async with httpx.AsyncClient(transport=transport) as client:
-        with pytest.raises(SelfUpdateError, match="coda.tar.gz"):
-            await selfupdate.check_latest(client=client)
+    try:
+        async with httpx.AsyncClient(transport=transport) as client:
+            with pytest.raises(SelfUpdateError, match="coda.tar.gz"):
+                await selfupdate.check_latest(client=client)
+    finally:
+        update_sources.reset_update_state()
 
 
 @pytest.mark.parametrize(

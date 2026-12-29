@@ -37,9 +37,10 @@ export const DEFAULT_GITHUB_UPDATE_URL =
 /**
  * 内置备用源：Cloudflare R2 / 静态对象存储的桌面端滚动目录。
  *
- * 官方域名就绪后填入（如 `https://dl.example.com/coda/desktop-latest`）；留 null 时仅走 GitHub。
+ * 公开自定义域名（匿名只读），用户无需在界面配置；GitHub 快就走 GitHub，
+ * 慢 / 不稳时自动切换到这里（与后端 `DEFAULT_R2_BASE_URL` 同源，仅路径多 `/desktop-latest`）。
  */
-export const DEFAULT_R2_UPDATE_URL: string | null = null;
+export const DEFAULT_R2_UPDATE_URL: string | null = 'https://git.nihilo.date/coda/desktop-latest';
 
 /** GitHub 快速探针的总超时（毫秒）：超过直接判不稳并切备用源，不让用户干等。 */
 export const GITHUB_PROBE_TIMEOUT_MS = 3_000;

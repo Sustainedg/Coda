@@ -30,8 +30,9 @@ DEFAULT_REPO = "Sustainedg/Coda"
 #: GitHub API 默认基址（私有 GitHub Enterprise 可用 ``CODA_UPDATE_GITHUB_API`` 覆盖）。
 DEFAULT_API_BASE = "https://api.github.com"
 
-#: 内置 Cloudflare R2 / 静态备用源基址：域名就绪后填 ``https://<domain>/coda``。
-DEFAULT_R2_BASE_URL: str | None = None
+#: 内置 Cloudflare R2 / 静态备用源基址（公开自定义域名，匿名只读）。
+#: 用户无需在界面配置；GitHub 快就不请求它，慢 / 不稳时自动切换。
+DEFAULT_R2_BASE_URL: str | None = "https://git.nihilo.date/coda"
 
 #: 选源策略枚举（默认 github_first：GitHub 快速稳定时不请求 R2）。
 STRATEGIES = ("github_first", "r2_first", "race")

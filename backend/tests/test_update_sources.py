@@ -171,6 +171,27 @@ def test_validate_update_base_url_rejects(raw: str) -> None:
         validate_update_base_url(raw)
 
 
+async def test_builtin_r2_is_official_public_domain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """官方内置 R2 基址已写入代码：无需界面配置、无需环境变量即可作为备用源。"""
+    settings = get_settings()
+    monkeypatch.setattr(settings, "update_r2_base_url", None)
+    monkeypatch.setattr(settings, "update_github_token", None)
+    monkeypatch.setattr(settings, "update_sources", None)
+
+    cfg = await update_config.read_effective_config()
+    assert cfg.r2_base_url == "https://git.nihilo.date/coda"
+    assert cfg.r2_source == "builtin"
+    assert cfg.default_r2_base_url == cfg.r2_base_url
+
+    sources = update_sources.build_sources(cfg)
+    assert [s.id for s in sources] == ["github", "r2"]
+    r2 = sources[1]
+    assert getattr(r2, "base_url") == "https://git.nihilo.date/coda"
+    assert r2.manifest_url() == "https://git.nihilo.date/coda/latest.json"
+
+
 async def test_config_priority_db_env_builtin(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

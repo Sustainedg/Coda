@@ -1,11 +1,63 @@
 from __future__ import annotations
 
-__version__ = "V0.1.20"
+__version__ = "V0.1.21"
 
 #: 版本记录（最新在前）。版本号只在公开发版时递增，日常提交不动版本号。
 #: 版本号采用「V主.次.修订」三段式：V0.1 是首个公开版本，后续修订顺延。
 #: 此前的 V0.01–V0.43 为内部迭代编号，不再逐条单列。
 VERSION_HISTORY: tuple[dict[str, object], ...] = (
+    {
+        "version": "V0.1.21",
+        "date": "2026-12-29",
+        "title": "DeepSeek Harness SDK 化 · 单一用量账本与性能重构 · 多源自更新 · 移除 Basic Memory 捆绑",
+        "highlights": (
+            "【功能】DeepSeek Harness 切换纯 SDK 双向 JSON-RPC：适配器改为 dsh sdk 常驻 JSON-RPC "
+            "状态机（initialize / session/resume / prompt|query / session/wait / shutdown），支持"
+            "真实上下文窗口、compaction-basic 原生压缩换算与 /compact 命令；补齐三层插件治理"
+            "（硬禁用 / disabled_tools 工具组 / enable_cordis 开关 + auxiliary 精简），技能严格"
+            "仅分配并编目包内置技能；修复嵌套 AssistantStreamRecord usage 解析、context.usage "
+            "重试窗口快照口径与 /compact 错误 finishReason 处理，metering 补 PROTOCOL_DEEPSEEK "
+            "响应形状",
+            "【功能】自更新多源分发：默认 github_first —— 先以 3s 总超时 / 1500ms 延迟阈值探测 "
+            "GitHub，快速稳定时零 R2 请求，慢 / 超时 / 403 自动切 Cloudflare R2 并冷却 10 分钟；"
+            "GitHub 去 403（Web Redirect 302 免 API、REST ETag/304、可选加密 Token、不再打 "
+            "tags API）；流式下载加体积 / 低速 / 断流守卫；新增更新配置 API 与加密存储、桌面端"
+            "测速回退与三端「更新设置」；发布脚本与桌面 CI 同步 R2，移除 OpenList，保留可选 "
+            "Ed25519 签名增强",
+            "【功能】移除外部模型 API，用量合账为单一账本并迁入用量页：启动一次性把历史 "
+            "messages.usage 回填到 usage_records（source=legacy），overview 只读账本；桶区分 "
+            "messages 轮次与 requests 请求数；records/CSV 支持时间 / 智能体 / 空行 / 来源过滤并"
+            "补 api_key_id；对话详情新增 usage_summary（排除在途 active_run），双端共用 "
+            "mergeConversationUsage；usage.ts 补齐 pi_camel / unknown 口径；下线 "
+            "/api/model-gateway 与 /api/api-keys 及设置页「外部 API」标签，账本明细与模型单价"
+            "迁入用量页（三视图、竞态守卫、刷新联动）；保留旧库 api_keys 表与 usage_records.origin "
+            "/ api_key_id 兼容列",
+            "【性能】用量页性能治理：新增 skill_usage_records 轻量索引（随助手消息同事务实时写入、"
+            "启动后台幂等回填、外键级联清理；回填完成后只聚合轻量表、不再扫描 messages.parts，"
+            "回填前走预筛回退并按 message_id 去重保证结果一致）；总览改标量聚合查询，双端用量页"
+            "共用 useUsageOverview 收敛重复请求与竞态；新增 test_usage_performance.py 性能护栏",
+            "【功能】移除 Basic Memory 捆绑，Memora 下沉为内置 MCP 与声明式 prompt_notice：删除"
+            "后端 knowledge_base / agent_memory / memory_http / memory_settings 与全部 "
+            "/api/system/memory/* 路由及旧 memory_* API/schema 字段（保留 agent_profiles 三个"
+            "废弃历史兼容列与默认值，旧库可继续写入）；新增 BuiltinServer.prompt_notice，运行层"
+            "与估算层只认声明并按最终实际挂载注入，辅助运行与协作 node.mcp_ids 排除不注入，"
+            "估算异常降级近似并脱敏记日志；双端「记忆」页极简为「核心记忆 + 用户偏好 + 保存」，"
+            "移除设置页「知识库」标签与 MemorySettingsPanel",
+            "【改进】放宽技能体积上限：单技能物化上限提升至 200 MB、技能导入压缩包上限提升至 "
+            "100 MB，后端适配器 / 运行时 / 技能市场与前端提示同步",
+            "【改进】Pi Coding Agent 更名为 Pi Agent（适配器展示名、文档、内核图标 aria-label "
+            "与内联 SVG 统一）；新增五份计划任务方案索引（DeepSeek Harness SDK 改造、Windows "
+            "桌面端初始化与启动优化、对外 MCP 局域网访问、SaaS SDK API、对话列表项目文件夹展示）",
+            "【文档】同步架构、AI 编码规范、AGENTS、功能文档（usage-gateway / 记忆系统 / "
+            "external-mcp-server 等）与 docs/README 索引",
+            "【验证】后端 pytest 全绿（含用量账本 / 性能护栏、DeepSeek Harness、MCP 与记忆回归、"
+            "架构守卫与文档一致性）；前端 tsc --noEmit 与 npm run build 通过；移动端外壳随前端"
+            "改动递增 PWA 缓存版本",
+            "【其他】桌面端与网页 / 后端同版本 0.1.21（desktop/package.json 与 package-lock "
+            "同步）；安装包由桌面 CI 追加到同一个 v0.1.21 Release（Win x64 与 macOS arm64 / "
+            "x64），并刷新滚动 Release desktop-latest",
+        ),
+    },
     {
         "version": "V0.1.20",
         "date": "2026-12-28",

@@ -33,7 +33,8 @@ export interface SpawnOptions {
    * 允许局域网访问：后端额外监听 0.0.0.0，让远端 Coda 能把对话派发到本机执行。
    *
    * 关（默认）时后端**只**监听 127.0.0.1，别的机器连不上。开了之后后端侧还有
-   * 一道闸门（``app/lan_guard.py``）：只对局域网开放设备域的少量接口，其余一律 403。
+   * 一道闸门（``app/lan_guard.py``）：对局域网放行设备域接口与对外 MCP 端点
+   * ``/api/mcp``（均需各自令牌鉴权；``/api/mcp-tokens`` 与其余接口一律 403）。
    */
   lanAccess?: boolean;
   /** 桌面壳版本（写进日志分隔头，方便对着 startup.log 找同一轮启动）。 */
@@ -171,12 +172,15 @@ export function spawnBackend(opts: SpawnOptions): BackendHandle {
         ...desktopRuntimeEnv(),
         CODA_PORT: String(opts.port),
         CODA_DATA_DIR: dataDir(),
-        // 桌面单机形态：后端只听本机，绝不对局域网暴露
+        // 平台本机回连地址（内置「系统管理 MCP」子进程用它访问管理接口）。
+        // 严禁改成局域网 IP：否则本机子进程会以非回环来源访问管理接口，被 lan_guard 403 拦截。
         CODA_PUBLIC_BASE_URL: `http://127.0.0.1:${opts.port}`,
         // 本机免登录：不关鉴权，只把「本机会话令牌」交给后端。
         CODA_DESKTOP_LOCAL: '1',
         CODA_DESKTOP_SESSION_TOKEN: opts.localSessionToken,
-        // 局域网暴露面闸门：只在允许局域网访问时打开（后端据此只放行设备域接口）。
+        // 局域网暴露面闸门：只在允许局域网访问时打开（后端据此放行设备域接口与
+        // 对外 MCP 端点 /api/mcp；/api/mcp-tokens 与其余接口仍一律 403）。
+        // 不硬编码 CODA_DESKTOP_LAN_MCP_ENABLED，保留外部环境变量设为 false 的关闭能力。
         CODA_DESKTOP_LAN: opts.lanAccess ? '1' : '0',
         CODA_REGISTRATION_OPEN: 'false',
         PYTHONUNBUFFERED: '1',

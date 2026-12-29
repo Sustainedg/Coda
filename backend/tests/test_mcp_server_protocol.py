@@ -30,6 +30,30 @@ async def test_initialize_negotiates_protocol_and_returns_session(client: httpx.
     assert latest["protocolVersion"] == "2025-03-26"
 
 
+async def test_mcp_cors_exposes_session_header(client: httpx.AsyncClient):
+    """浏览器类 MCP 客户端跨域访问时能读到 Mcp-Session-Id 会话头。"""
+    response = await client.post(
+        "/api/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "cors-test"},
+            },
+        },
+        headers={
+            "Accept": "application/json",
+            "Origin": "http://192.168.1.50:3000",
+        },
+    )
+    assert response.status_code == 200, response.text
+    expose = response.headers.get("access-control-expose-headers", "")
+    assert "mcp-session-id" in expose.lower()
+
+
 async def test_ping_notification_and_method_not_found(client: httpx.AsyncClient):
     ping = await rpc(client, "ping", request_id="p-1")
     assert ping.status_code == 200

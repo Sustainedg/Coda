@@ -52,6 +52,9 @@ services:
       CODA_REGISTRATION_OPEN: "${CODA_REGISTRATION_OPEN:-true}"
       # CODA_ADMIN_USERNAME: "admin"
       # CODA_ADMIN_PASSWORD: "change-me-please"
+      # 对外 MCP / 跨机器访问（可选）：平台对外地址与外部 MCP 总开关。
+      # CODA_PUBLIC_BASE_URL: "https://coda.example.com"
+      # CODA_MCP_SERVER_ENABLED: "true"
       # HOME 跟着数据卷走：npm 全局包、~/.claude、~/.codex、~/.hermes、~/.gemini
       # 都落在 /app/data/home，容器重建后不需要重新安装 / 登录。
       HOME: "/app/data/home"

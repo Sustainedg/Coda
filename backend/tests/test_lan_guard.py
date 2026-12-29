@@ -83,6 +83,33 @@ async def test_lan_guard_allows_health_for_lan_clients(lan_client, lan_enabled):
     assert response.status_code == 200, response.text
 
 
+async def test_lan_guard_allows_mcp_endpoint_but_blocks_token_management(
+    lan_client, lan_enabled, monkeypatch
+):
+    """局域网放行对外 MCP 端点，但令牌管理接口永远不放行。"""
+    # 鉴权关闭：/api/mcp 正常返回协议结果（不是闸门 403）
+    ping = await lan_client.post(
+        "/api/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        headers={"Accept": "application/json"},
+    )
+    assert ping.status_code == 200, ping.text
+    assert ping.json()["result"] == {}
+
+    tokens = await lan_client.get("/api/mcp-tokens")
+    assert tokens.status_code == 403
+    assert "局域网" in tokens.json()["detail"]
+
+    # 鉴权开启且无令牌：进入鉴权返回 401，而不是被闸门拦成 403
+    monkeypatch.setattr(get_settings(), "auth_enabled", True)
+    unauthorized = await lan_client.post(
+        "/api/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        headers={"Accept": "application/json"},
+    )
+    assert unauthorized.status_code == 401, unauthorized.text
+
+
 async def test_lan_client_can_pair_and_run_a_turn(client, lan_client, lan_enabled):
     """完整闭环：局域网里的远端用本机的配对码换令牌，再把一轮执行派发过来。
 

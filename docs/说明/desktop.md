@@ -93,7 +93,9 @@ Electron 主进程（薄壳）
   打开后才额外监听 `0.0.0.0`，开关存在 `desktop-settings.json`，**重启应用生效**。
 - 后端侧有一道闸门（`backend/app/lan_guard.py`）：非回环来源**只**放行设备域的少量接口
   （`/api/devices/info`、`/api/devices/pair`、`/api/devices/runs`、`/api/devices/agents`、
-  探活），登录 / 对话 / 凭据这些接口一律 403 —— 「开着」≠「把整个平台暴露出去」。
+  探活）与对外 MCP 端点 `/api/mcp`（随局域网开关默认放行，端点自身强制 `cmcp_` 令牌鉴权，
+  桌面端可用 `CODA_DESKTOP_LAN_MCP_ENABLED=false` 单独关闭），登录 / 对话 / 凭据与令牌管理
+  （`/api/mcp-tokens`）这些接口一律 403 —— 「开着」≠「把整个平台暴露出去」。
 - 令牌按 `senderFrame.url` 的 origin 发放：本机页面给一次性会话令牌，当前激活的
   远端 origin 给设备令牌，其它 origin 一律 `null`。
 - 连接管理器是独立窗口（`/connect`，始终由**本机**后端提供）：桌面连上远端后主窗口

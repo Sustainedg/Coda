@@ -1,10 +1,19 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { api, ApiError } from '../lib/api'
 import { copyText } from '../lib/clipboard'
+import { desktopLan } from '../lib/desktop'
+import {
+  buildMcpClientConfig,
+  extractProxyScriptPath,
+  isLoopbackEndpoint,
+  normalizeMcpEndpoint,
+} from '../lib/mcpClientConfig'
 import { useAuth } from './AuthGate'
 import type {
   AgentProfile,
   CollabTeam,
+  DesktopLanInfo,
   McpAccessTokenRow,
   McpScopeMeta,
   McpTokenCreateResult,
@@ -19,11 +28,17 @@ import type {
  */
 export function ExternalMcpPanel() {
   const { user } = useAuth()
+  const navigate = useNavigate()
   const currentOwnerId = user && user.id !== '__system__' ? user.id : null
   const [tokens, setTokens] = useState<McpAccessTokenRow[]>([])
   const [scopesMeta, setScopesMeta] = useState<McpScopeMeta[]>([])
   const [endpoint, setEndpoint] = useState('')
   const [serverEnabled, setServerEnabled] = useState(true)
+  const [desktopLocal, setDesktopLocal] = useState(false)
+  const [desktopLanEnabled, setDesktopLanEnabled] = useState(false)
+  const [desktopLanMcpEnabled, setDesktopLanMcpEnabled] = useState(true)
+  const [lanMcpAccessible, setLanMcpAccessible] = useState(false)
+  const [lanEndpoints, setLanEndpoints] = useState<string[]>([])
   const [agents, setAgents] = useState<AgentProfile[]>([])
   const [teams, setTeams] = useState<CollabTeam[]>([])
   const [loading, setLoading] = useState(true)
@@ -40,6 +55,7 @@ export function ExternalMcpPanel() {
   const [saving, setSaving] = useState(false)
 
   const [newToken, setNewToken] = useState<McpTokenCreateResult | null>(null)
+  const [configEndpoint, setConfigEndpoint] = useState('')
   const [configTab, setConfigTab] = useState<'claude' | 'cursor' | 'stdio'>('claude')
   const [copied, setCopied] = useState('')
 
@@ -80,15 +96,32 @@ export function ExternalMcpPanel() {
   const reload = async () => {
     setLoading(true)
     try {
-      const [tokenData, agentList, teamList] = await Promise.all([
+      const lanBridge = desktopLan()
+      const [tokenData, agentList, teamList, lanInfo] = await Promise.all([
         api.listMcpTokens(),
         api.listAgents().catch(() => [] as AgentProfile[]),
         api.listCollabTeams().catch(() => [] as CollabTeam[]),
+        lanBridge ? lanBridge.get().catch(() => null) : Promise.resolve(null),
       ])
       setTokens(tokenData.tokens)
       setScopesMeta(tokenData.available_scopes)
       setEndpoint(tokenData.endpoint_url)
       setServerEnabled(tokenData.server_enabled)
+      setDesktopLocal(tokenData.desktop_local ?? false)
+      setDesktopLanEnabled(tokenData.desktop_lan_enabled ?? false)
+      setDesktopLanMcpEnabled(tokenData.desktop_lan_mcp_enabled ?? true)
+      setLanMcpAccessible(tokenData.lan_mcp_accessible ?? false)
+      const nextLanEndpoints: string[] = []
+      if (lanInfo && 'enabled' in lanInfo && lanInfo.enabled) {
+        const info = lanInfo as DesktopLanInfo
+        if (Array.isArray(info.addresses)) {
+          for (const address of info.addresses) {
+            const trimmed = address.replace(/\/+$/, '')
+            if (trimmed) nextLanEndpoints.push(`${trimmed}/api/mcp`)
+          }
+        }
+      }
+      setLanEndpoints(Array.from(new Set(nextLanEndpoints)))
       setAgents(agentList)
       setTeams(teamList)
       setError(null)
@@ -161,6 +194,9 @@ export function ExternalMcpPanel() {
           expires_in_days: days && Number.isFinite(days) ? Math.floor(days) : null,
         })
         setNewToken(result)
+        setConfigEndpoint(
+          lanMcpAccessible && lanEndpoints.length > 0 ? lanEndpoints[0] : result.endpoint_url,
+        )
         setConfigTab('claude')
         setCopied('')
       }
@@ -210,13 +246,38 @@ export function ExternalMcpPanel() {
     if (ok) window.setTimeout(() => setCopied(''), 1600)
   }
 
-  const configText = newToken
-    ? configTab === 'claude'
-      ? newToken.client_config.claude_code
-      : configTab === 'cursor'
-        ? newToken.client_config.mcp_json
-        : newToken.client_config.stdio_proxy
-    : ''
+  const endpointCandidates = useMemo(() => {
+    if (!newToken) return []
+    const list = [...lanEndpoints, newToken.endpoint_url].filter((item) => Boolean(item))
+    return Array.from(new Set(list))
+  }, [lanEndpoints, newToken])
+
+  const effectiveConfigEndpoint = useMemo(
+    () => normalizeMcpEndpoint(configEndpoint, newToken?.endpoint_url ?? endpoint),
+    [configEndpoint, newToken, endpoint],
+  )
+
+  const proxyScriptPath = useMemo(
+    () => (newToken ? extractProxyScriptPath(newToken.client_config.stdio_proxy) : null),
+    [newToken],
+  )
+
+  const configText = useMemo(() => {
+    if (!newToken) return ''
+    const config = buildMcpClientConfig(
+      effectiveConfigEndpoint,
+      newToken.token,
+      proxyScriptPath,
+    )
+    if (configTab === 'claude') return config.claude_code
+    if (configTab === 'cursor') return config.mcp_json
+    return config.stdio_proxy
+  }, [newToken, effectiveConfigEndpoint, proxyScriptPath, configTab])
+
+  const desktopLanOff = desktopLocal && !desktopLanEnabled
+  const lanMcpDisabledByEnv =
+    desktopLocal && desktopLanEnabled && desktopLanMcpEnabled === false
+  const desktopLanReady = desktopLocal && desktopLanEnabled && lanMcpAccessible
 
   return (
     <section className="stack">
@@ -238,12 +299,94 @@ export function ExternalMcpPanel() {
         <div className="banner warn">对外 MCP Server 当前已关闭（/api/mcp 会返回 404），可在环境变量中开启。</div>
       )}
 
-      <div className="banner info">
-        外部客户端通过 <code className="mono-sm">Streamable HTTP</code> 调用
-        <code className="mono-sm"> {endpoint || '/api/mcp'}</code>，请求头带
-        <code className="mono-sm"> Authorization: Bearer cmcp_…</code>。
-        令牌只存 sha256 哈希，明文只在签发时显示一次；对话 / 运行日志严格按令牌归属校验。
-      </div>
+      {desktopLanOff && (
+        <div className="banner warn stack" style={{ gap: 8 }}>
+          <span>
+            当前桌面端仅允许本机（127.0.0.1）访问外部 MCP，局域网与外部设备无法连接。
+            如需对外开放，请先开启「允许局域网访问」（重启生效）。
+          </span>
+          <div>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => navigate('/settings?tab=devices')}
+            >
+              前往开启局域网访问
+            </button>
+          </div>
+        </div>
+      )}
+
+      {lanMcpDisabledByEnv && (
+        <div className="banner warn">
+          局域网访问已开启，但当前环境变量 CODA_DESKTOP_LAN_MCP_ENABLED=false 禁止了局域网访问
+          /api/mcp，外部设备会收到 403，仅本机可用。
+        </div>
+      )}
+
+      {desktopLanReady && (
+        <div className="banner info stack" style={{ gap: 8 }}>
+          <div>
+            外部客户端通过 <code className="mono-sm">Streamable HTTP</code> 调用以下端点，请求头带
+            <code className="mono-sm"> Authorization: Bearer cmcp_…</code>。
+            令牌只存 sha256 哈希，明文只在签发时显示一次；对话 / 运行日志严格按令牌归属校验。
+          </div>
+          <div className="row wrap" style={{ gap: 8, alignItems: 'center' }}>
+            <span className="dim small">本机端点</span>
+            <code className="mono-sm">{endpoint || '/api/mcp'}</code>
+          </div>
+          <div className="stack" style={{ gap: 6 }}>
+            <span className="dim small">局域网端点</span>
+            {lanEndpoints.length === 0 ? (
+              <span className="dim small">未检测到可用局域网网卡地址，请检查网络连接</span>
+            ) : (
+              <div className="row wrap" style={{ gap: 8 }}>
+                {lanEndpoints.map((item) => (
+                  <button
+                    key={item}
+                    type="button"
+                    className="btn sm"
+                    onClick={() => void copy(`lan:${item}`, item)}
+                  >
+                    {copied === `lan:${item}` ? '已复制 ✓' : item}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="dim small">
+            首次对外开放时，请确保系统防火墙放行专用网络端口；管理接口 /api/mcp-tokens 仍仅限本机访问。
+          </div>
+        </div>
+      )}
+
+      {!desktopLocal && (
+        <div className="banner info stack" style={{ gap: 8 }}>
+          <div>
+            外部客户端通过 <code className="mono-sm">Streamable HTTP</code> 调用
+            <code className="mono-sm"> {endpoint || '/api/mcp'}</code>，请求头带
+            <code className="mono-sm"> Authorization: Bearer cmcp_…</code>。
+            令牌只存 sha256 哈希，明文只在签发时显示一次；对话 / 运行日志严格按令牌归属校验。
+          </div>
+          {isLoopbackEndpoint(endpoint) && (
+            <div className="dim small">
+              当前页面通过本机地址访问；跨机器调用请将下方配置中的地址替换为服务器局域网 IP / 域名（或设置环境变量
+              CODA_PUBLIC_BASE_URL），并确认服务以 --host 0.0.0.0 启动。
+            </div>
+          )}
+        </div>
+      )}
+
+      {desktopLocal && desktopLanEnabled && !lanMcpDisabledByEnv && !desktopLanReady && (
+        <div className="banner info stack" style={{ gap: 8 }}>
+          <div>
+            外部客户端通过 <code className="mono-sm">Streamable HTTP</code> 调用
+            <code className="mono-sm"> {endpoint || '/api/mcp'}</code>，请求头带
+            <code className="mono-sm"> Authorization: Bearer cmcp_…</code>。
+            令牌只存 sha256 哈希，明文只在签发时显示一次；对话 / 运行日志严格按令牌归属校验。
+          </div>
+        </div>
+      )}
 
       {newToken && (
         <article className="card stack">
@@ -259,6 +402,37 @@ export function ExternalMcpPanel() {
             <button className="btn sm" onClick={() => void copy('token', newToken.token)}>
               {copied === 'token' ? '已复制' : '复制令牌'}
             </button>
+          </div>
+          <div className="field">
+            <label className="field-label">目标端点地址</label>
+            {endpointCandidates.length > 1 && (
+              <div className="row wrap" style={{ gap: 6 }}>
+                {endpointCandidates.map((candidate) => {
+                  const label = lanEndpoints.includes(candidate)
+                    ? '局域网'
+                    : isLoopbackEndpoint(candidate)
+                      ? '本机'
+                      : '默认'
+                  const active = effectiveConfigEndpoint === candidate
+                  return (
+                    <button
+                      key={candidate}
+                      type="button"
+                      className={`btn sm${active ? ' primary' : ''}`}
+                      onClick={() => setConfigEndpoint(candidate)}
+                    >
+                      {label} · {candidate}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+            <input
+              className="input mono-sm"
+              value={configEndpoint}
+              onChange={(e) => setConfigEndpoint(e.target.value)}
+              placeholder="例如 http://192.168.1.10:8010/api/mcp 或 https://coda.example.com/api/mcp"
+            />
           </div>
           <div className="row" style={{ gap: 8 }}>
             <button
@@ -284,6 +458,12 @@ export function ExternalMcpPanel() {
               {copied === 'config' ? '已复制' : '复制配置'}
             </button>
           </div>
+          {configTab === 'stdio' && !isLoopbackEndpoint(effectiveConfigEndpoint) && (
+            <div className="dim small">
+              纯 stdio 代理依赖本机 Python 脚本路径；跨机器调用推荐直接使用上方的 Claude Code CLI 或
+              Cursor / 通用 mcp.json（Streamable HTTP）。
+            </div>
+          )}
           <pre className="code-block" style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
             {configText}
           </pre>

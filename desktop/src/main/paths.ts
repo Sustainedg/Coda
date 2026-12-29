@@ -72,8 +72,9 @@ function readShellSettings(): ShellSettings {
  * 是否允许局域网访问本机后端。
  *
  * 关（默认）：后端只监听 127.0.0.1，别的机器连不上。
- * 开：后端额外监听 0.0.0.0，但**只**对局域网开放设备域的少量接口
- * （配对 / 执行 / 探活），其余接口一律 403 —— 见后端 ``app/lan_guard.py``。
+ * 开：后端额外监听 0.0.0.0，对局域网放行设备域接口（配对 / 执行 / 探活）与
+ * 对外 MCP 端点 ``/api/mcp``（均需各自令牌鉴权；``/api/mcp-tokens`` 与其余接口
+ * 一律 403）—— 见后端 ``app/lan_guard.py``。
  */
 export function lanAccessEnabled(): boolean {
   return readShellSettings().lanAccess === true;

@@ -201,6 +201,14 @@ async def list_mcp_tokens(
     rows = (
         await session.execute(stmt.order_by(McpAccessToken.created_at.desc()))
     ).scalars().all()
+    settings = get_settings()
+    lan_mcp_accessible = bool(
+        settings.mcp_server_enabled
+        and (
+            not settings.desktop_local
+            or (settings.desktop_lan and settings.desktop_lan_mcp_enabled)
+        )
+    )
     return {
         "tokens": [_token_view(row) for row in rows],
         "endpoint_url": _endpoint_url(request),
@@ -213,7 +221,11 @@ async def list_mcp_tokens(
             }
             for scope, meta in KNOWN_SCOPES.items()
         ],
-        "server_enabled": bool(get_settings().mcp_server_enabled),
+        "server_enabled": bool(settings.mcp_server_enabled),
+        "desktop_local": bool(settings.desktop_local),
+        "desktop_lan_enabled": bool(settings.desktop_lan),
+        "desktop_lan_mcp_enabled": bool(settings.desktop_lan_mcp_enabled),
+        "lan_mcp_accessible": lan_mcp_accessible,
     }
 
 

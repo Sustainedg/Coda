@@ -17,6 +17,9 @@
 * ``POST /api/devices/runs/{id}/cancel`` —— 设备令牌：取消那一轮
 * ``GET  /api/devices/agents``  —— 设备令牌：读这台机器上的智能体名单
   （「选了设备就选那台设备的智能体」要靠它；名单只含归属用户自己的智能体）
+* ``/api/mcp``                  —— 对外 MCP 端点（Streamable HTTP）。受
+  ``desktop_lan_mcp_enabled`` 控制，默认随 ``desktop_lan`` 放行；端点自身强制校验
+  ``cmcp_`` 令牌（回环亦不豁免）。管理接口 ``/api/mcp-tokens`` 永远不放行。
 
 这些接口**自己**还有一层鉴权（配对码 / 设备令牌），本闸门只负责「别的不给碰」。
 
@@ -86,17 +89,18 @@ class LanGuardMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope.get("type") == "http" and get_settings().desktop_lan:
+        settings = get_settings()
+        if scope.get("type") == "http" and settings.desktop_lan:
             client = scope.get("client")
             host = client[0] if client else None
             if not is_loopback(host) and not allows_lan_path(scope.get("path", "")):
-                response = JSONResponse(
-                    status_code=403,
-                    content={
-                        "detail": "本机只对局域网开放设备配对接口（/api/devices/*），"
-                        "其余接口不对外。",
-                    },
+                detail = (
+                    "本机只对局域网开放设备配对接口（/api/devices/*）与外部 MCP 端点（/api/mcp），"
+                    "其余接口不对外。"
+                    if settings.desktop_lan_mcp_enabled
+                    else "本机只对局域网开放设备配对接口（/api/devices/*），其余接口不对外。"
                 )
+                response = JSONResponse(status_code=403, content={"detail": detail})
                 await response(scope, receive, send)
                 return
         await self.app(scope, receive, send)

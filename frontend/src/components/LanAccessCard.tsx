@@ -9,8 +9,9 @@ import type { DesktopLanInfo } from '../lib/types'
  * 执行（远端 → 本机这条链路），本机得先能被连上。
  *
  * 开启后的暴露面由**后端**收窄（``app/lan_guard.py``）：只对局域网开放设备域的少量
- * 接口（配对 / 执行 / 探活），登录、对话、凭据这些接口一律 403 —— 所以「开着」并不
- * 等于「把整个平台暴露出去」。
+ * 接口（配对 / 执行 / 探活）与外部 MCP 端点（``/api/mcp``，需 ``cmcp_`` 令牌），
+ * 登录、对话、凭据与令牌管理（``/api/mcp-tokens``）这些接口一律 403 —— 所以「开着」
+ * 并不等于「把整个平台暴露出去」。
  *
  * 改动要重启应用才生效（监听地址在 spawn 后端时定死）。
  */
@@ -79,8 +80,9 @@ export function LanAccessCard() {
         <h2 className="card-section-title">允许局域网访问</h2>
         <p className="dim small" style={{ marginTop: 6 }}>
           关着时本机只允许本机访问，局域网连不上。开着后远端 Coda 才能把对话派发到
-          这台机器执行；此时本机在局域网里**只**额外开放设备配对与执行接口，
-          登录 / 对话 / 凭据这些接口不对外。
+          这台机器执行；此时本机在局域网里开放设备配对与执行接口（<code>/api/devices/*</code>）
+          及外部 MCP 端点（<code>/api/mcp</code>，需 <code>cmcp_</code> 令牌），
+          登录 / 对话 / 凭据 / 令牌管理（<code>/api/mcp-tokens</code>）等其余接口一律不对外。
         </p>
       </div>
 
@@ -106,7 +108,9 @@ export function LanAccessCard() {
 
       {info?.enabled && (
         <div className="stack" style={{ gap: 6 }}>
-          <span className="dim small">本机地址（填到远端的「配对新设备」里）</span>
+          <span className="dim small">
+            本机地址（填到远端的「配对新设备」，或拼接 /api/mcp 供局域网客户端调用外部 MCP）
+          </span>
           {info.addresses.length === 0 ? (
             <span className="dim small">没有找到局域网地址（可能没连网或网卡被禁用）。</span>
           ) : (

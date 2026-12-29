@@ -248,7 +248,12 @@ async def test_run_resources_and_conversation_workspace_sandbox(
     (hidden / "config").write_text("secret", encoding="utf-8")
     outside = tmp_path / "outside.txt"
     outside.write_text("outside secret", encoding="utf-8")
-    (workspace / "escape.txt").symlink_to(outside)
+    # Windows 非提权环境可能没有创建符号链接的权限（WinError 1314）：该环境下跳过逃逸链接断言
+    symlink_created = True
+    try:
+        (workspace / "escape.txt").symlink_to(outside)
+    except OSError:
+        symlink_created = False
 
     is_error, listed, _ = await call_tool(
         client,
@@ -280,7 +285,10 @@ async def test_run_resources_and_conversation_workspace_sandbox(
     assert binary["binary"] is True
     assert binary["content"] is None
 
-    for bad_path in ("../../etc/passwd", "escape.txt", ".git/config"):
+    bad_paths = ["../../etc/passwd", ".git/config"]
+    if symlink_created:
+        bad_paths.insert(1, "escape.txt")
+    for bad_path in bad_paths:
         is_error, payload, _ = await call_tool(
             client,
             "coda_read_workspace_file",

@@ -85,9 +85,10 @@ class Settings(BaseSettings):
     mcp_server_enabled: bool = True
     #: 对外 MCP 防递归回环的最大跳数（请求头 ``X-Coda-Hop-Count``）。
     mcp_server_max_hop_depth: int = 2
-    #: 桌面端「允许局域网连接」时是否额外放行 ``/api/mcp``；默认关闭。
-    #: 管理接口 ``/api/mcp-tokens`` 永远不随局域网放行。
-    desktop_lan_mcp_enabled: bool = False
+    #: 桌面端「允许局域网连接」时是否一并放行对外 MCP 端点 ``/api/mcp``；默认开启。
+    #: 该端点自身强制校验 ``cmcp_`` 令牌（回环亦不豁免）；如需仅开放设备配对、关闭局域网 MCP，
+    #: 可显式设为 false。管理接口 ``/api/mcp-tokens`` 永远不随局域网放行。
+    desktop_lan_mcp_enabled: bool = True
     # ---- 多用户系统 -------------------------------------------------------
     #: 是否开启鉴权。默认开启（多用户形态）；空库首启可用 CODA_ADMIN_* 建管理员，
     #: 不配置时第一个注册的账号自动成为管理员。想要单用户开箱即用可显式设为 false。
@@ -110,9 +111,9 @@ class Settings(BaseSettings):
     desktop_session_token: str | None = None
     #: 桌面端「允许局域网连接」：本机后端被远端 Coda 当执行端调用时置 1。
     #:
-    #: 置 1 时**只**额外开放一小撮设备域接口给局域网来源（``/api/devices/info``、
-    #: ``/api/devices/pair``、``/api/devices/runs``），其余接口对非回环来源一律 403 ——
-    #: 详见 ``app.lan_guard``。网页 / Docker / 移动端不置这个值。
+    #: 置 1 时对局域网来源放行设备域接口（``/api/devices/*``）与（未显式禁用时的）
+    #: 对外 MCP 端点（``/api/mcp``，受 ``desktop_lan_mcp_enabled`` 控制），其余接口对
+    #: 非回环来源一律 403 —— 详见 ``app.lan_guard``。网页 / Docker / 移动端不置这个值。
     desktop_lan: bool = False
 
     @field_validator("run_timeout_seconds", mode="before")

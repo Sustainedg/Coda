@@ -56,9 +56,17 @@ Coda 作为标准 **MCP Server** 对外提供服务，让 Cursor、Claude Code�
 ### 3.3 桌面端局域网与回环
 
 - `CODA_MCP_SERVER_ENABLED`（默认 `true`）：关闭时 `/api/mcp` 返回 `404`。
-- `CODA_DESKTOP_LAN_MCP_ENABLED`（默认 `false`）：桌面端「允许局域网连接」时，仅当它为真才额外放行 `/api/mcp`；`/api/mcp-tokens` 永不随局域网放行。
+- `CODA_DESKTOP_LAN_MCP_ENABLED`（默认 `true`）：桌面端开启「允许局域网连接」时默认一并放行 `/api/mcp`（端点自身强制 `cmcp_` 令牌鉴权，回环亦不豁免）；设为 `false` 可单独关闭局域网访问 `/api/mcp`。管理接口 `/api/mcp-tokens` 永不随局域网放行。
 - `CODA_MCP_SERVER_MAX_HOP_DEPTH`（默认 `2`）：读取 `X-Coda-Hop-Count`，达到上限时 `tools/call` 返回 `isError: true` 拦截疑似回环。
 - **已知边界**：当前只做入站跳数校验；出站 HTTP MCP 客户端尚未自动递增并透传 `X-Coda-Hop-Count`。
+
+### 3.4 跨机器 / Docker / 直接运行接入说明
+
+- 服务监听：直接运行或容器部署需监听 `0.0.0.0`（`scripts/serve.sh`、`docker/docker-compose.yml` 默认如此，或 `uvicorn --host 0.0.0.0 --port 8010`）。
+- 对外地址：设置 `CODA_PUBLIC_BASE_URL`（例如 `https://coda.example.com` 或 `http://192.168.1.10:8010`），管理接口返回的端点与客户端配置片段会读取该地址；未设置时回退当前请求来源，本机以 `127.0.0.1` 打开页面时前端可手动改成服务器 IP / 域名。
+- 反向代理：关闭响应缓冲（如 Nginx `proxy_buffering off`）并透传 `Mcp-Session-Id` 请求 / 响应头，避免 SSE 进度与心跳被攒到收尾。
+- 防火墙：跨机器访问时需放行服务器专用网络端口；管理接口 `/api/mcp-tokens` 仍按用户鉴权，不随桌面局域网放行。
+- 浏览器跨域客户端：`CORSMiddleware` 已暴露 `Mcp-Session-Id` 响应头，跨域请求可读取会话头。
 
 ## 4. 令牌、作用域与归属
 
@@ -152,9 +160,9 @@ Coda 作为标准 **MCP Server** 对外提供服务，让 Cursor、Claude Code�
 | --- | --- | --- |
 | `mcp_server_enabled` | `true` | 对外 MCP 总开关；关闭时 `/api/mcp` 返回 404 |
 | `mcp_server_max_hop_depth` | `2` | 入站 hop 深度上限 |
-| `desktop_lan_mcp_enabled` | `false` | 桌面局域网是否额外放行 `/api/mcp` |
+| `desktop_lan_mcp_enabled` | `true` | 桌面局域网是否一并放行 `/api/mcp`（强制 `cmcp_` 令牌鉴权，`/api/mcp-tokens` 永不放行）；设为 `false` 可单独关闭 |
 
-前端入口：设置页「外部 MCP」标签（`ExternalMcpPanel.tsx`）：令牌列表、新建/编辑、作用域多选、智能体/协作组白名单（按令牌归属用户过滤）、并发上限、有效期、启停/吊销/删除，以及签发后一次性明文与 Claude Code / Cursor / stdio 代理三种配置片段复制。
+前端入口：设置页「外部 MCP」标签（`ExternalMcpPanel.tsx`）：令牌列表、新建/编辑、作用域多选、智能体/协作组白名单（按令牌归属用户过滤）、并发上限、有效期、启停/吊销/删除，以及签发后一次性明文与 Claude Code / Cursor / stdio 代理三种配置片段复制。桌面端开启局域网访问时展示本机与全部局域网端点，新令牌配置支持切换局域网 / 本机端点或自定义编辑地址后实时重算配置（纯函数在 `frontend/src/lib/mcpClientConfig.ts`）。
 
 ## 9. 验证
 

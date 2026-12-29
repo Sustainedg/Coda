@@ -1,6 +1,7 @@
 """对外 MCP 的独立令牌鉴权、作用域 / 白名单、归属隔离与局域网闸门。"""
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -89,7 +90,9 @@ async def test_issue_token_returns_plaintext_once_and_stores_hash_only(
         / "mcp"
         / "coda_mcp_proxy.py"
     )
-    assert str(proxy_path) in created["client_config"]["stdio_proxy"]
+    # 解析 JSON 后比较路径值：Windows 路径在 JSON 里反斜杠会被转义，直接子串匹配会误报
+    proxy_config = json.loads(created["client_config"]["stdio_proxy"])
+    assert proxy_config["mcpServers"]["coda"]["args"][0] == str(proxy_path)
     assert created["endpoint_url"].endswith("/api/mcp")
 
     async with SessionLocal() as session:
@@ -380,7 +383,7 @@ async def test_agent_whitelist_blocks_list_and_existing_conversation(
     assert "白名单" in str(payload)
 
 
-async def test_lan_guard_blocks_mcp_by_default_and_management_always(
+async def test_lan_guard_allows_mcp_by_default_and_blocks_management_always(
     mcp_auth_client: httpx.AsyncClient, monkeypatch
 ):
     alice = await register(mcp_auth_client, "alice")
@@ -389,26 +392,85 @@ async def test_lan_guard_blocks_mcp_by_default_and_management_always(
             mcp_auth_client, headers=auth_header(alice["access_token"])
         )
     )["token"]
-    monkeypatch.setattr(get_settings(), "desktop_lan", True)
-    monkeypatch.setattr(get_settings(), "desktop_lan_mcp_enabled", False)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "desktop_lan", True)
+    # 默认值即为放行（不显式修改 desktop_lan_mcp_enabled）
+    assert settings.desktop_lan_mcp_enabled is True
     lan_transport = httpx.ASGITransport(app=app, client=("192.168.1.50", 5555))
     async with httpx.AsyncClient(transport=lan_transport, base_url="http://test") as lan:
-        blocked = await rpc(lan, "ping", token=token)
-        assert blocked.status_code == 403
-        tokens_blocked = await lan.get("/api/mcp-tokens")
-        assert tokens_blocked.status_code == 403
-        health = await lan.get("/api/health")
-        assert health.status_code == 200
-
-        monkeypatch.setattr(get_settings(), "desktop_lan_mcp_enabled", True)
-        # 放行 /api/mcp，但仍要求 cmcp_ 鉴权
+        # 无令牌 → 过了闸门，进入 MCP 鉴权（401 而不是 403）
         no_token = await rpc(lan, "ping")
         assert no_token.status_code == 401
         allowed = await rpc(lan, "ping", token=token)
         assert allowed.status_code == 200
+        # 带尾斜杠同样不被闸门 403 拦截（是否重定向或落到路由层错误不是本用例关注点）
+        trailing = await lan.post(
+            "/api/mcp/",
+            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        assert trailing.status_code != 403, trailing.text
         # 管理接口绝不随局域网放行
-        still_blocked = await lan.get("/api/mcp-tokens")
-        assert still_blocked.status_code == 403
+        tokens_blocked = await lan.get("/api/mcp-tokens")
+        assert tokens_blocked.status_code == 403
+        me_blocked = await lan.get("/api/auth/me")
+        assert me_blocked.status_code == 403
+        assert "局域网" in me_blocked.json()["detail"]
+        health = await lan.get("/api/health")
+        assert health.status_code == 200
+
+        # 显式关闭逃生阀：即便开启局域网访问，/api/mcp 仍返回 403
+        monkeypatch.setattr(settings, "desktop_lan_mcp_enabled", False)
+        blocked = await rpc(lan, "ping", token=token)
+        assert blocked.status_code == 403
+
+        # 总开关关闭：/api/mcp 返回 404
+        monkeypatch.setattr(settings, "desktop_lan_mcp_enabled", True)
+        monkeypatch.setattr(settings, "mcp_server_enabled", False)
+        disabled = await rpc(lan, "ping", token=token)
+        assert disabled.status_code == 404
+
+
+async def test_list_mcp_tokens_reports_lan_accessibility_flags(
+    mcp_auth_client: httpx.AsyncClient, monkeypatch
+):
+    alice = await register(mcp_auth_client, "alice")
+    headers = auth_header(alice["access_token"])
+    settings = get_settings()
+    monkeypatch.setattr(settings, "mcp_server_enabled", True)
+
+    # 1. 非桌面模式（Docker / 网页 / 直接运行）：天然对外可访问
+    monkeypatch.setattr(settings, "desktop_local", False)
+    monkeypatch.setattr(settings, "desktop_lan", False)
+    monkeypatch.setattr(settings, "desktop_lan_mcp_enabled", True)
+    data = (await mcp_auth_client.get("/api/mcp-tokens", headers=headers)).json()
+    assert data["desktop_local"] is False
+    assert data["lan_mcp_accessible"] is True
+
+    # 2. 桌面模式未开启局域网访问：不可达
+    monkeypatch.setattr(settings, "desktop_local", True)
+    monkeypatch.setattr(settings, "desktop_lan", False)
+    data = (await mcp_auth_client.get("/api/mcp-tokens", headers=headers)).json()
+    assert data["desktop_local"] is True
+    assert data["desktop_lan_enabled"] is False
+    assert data["lan_mcp_accessible"] is False
+
+    # 3. 桌面模式开启局域网访问且默认放行 /api/mcp：可达
+    monkeypatch.setattr(settings, "desktop_lan", True)
+    monkeypatch.setattr(settings, "desktop_lan_mcp_enabled", True)
+    data = (await mcp_auth_client.get("/api/mcp-tokens", headers=headers)).json()
+    assert data["desktop_lan_enabled"] is True
+    assert data["desktop_lan_mcp_enabled"] is True
+    assert data["lan_mcp_accessible"] is True
+
+    # 4. 桌面模式开启局域网访问但显式禁用 LAN MCP：不可达
+    monkeypatch.setattr(settings, "desktop_lan_mcp_enabled", False)
+    data = (await mcp_auth_client.get("/api/mcp-tokens", headers=headers)).json()
+    assert data["desktop_lan_mcp_enabled"] is False
+    assert data["lan_mcp_accessible"] is False
 
 
 async def test_device_token_cannot_manage_mcp_tokens(

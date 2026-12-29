@@ -1351,6 +1351,10 @@ export interface McpTokenListResult {
   endpoint_url: string
   available_scopes: McpScopeMeta[]
   server_enabled: boolean
+  desktop_local?: boolean
+  desktop_lan_enabled?: boolean
+  desktop_lan_mcp_enabled?: boolean
+  lan_mcp_accessible?: boolean
 }
 
 /** 签发响应：含一次性明文令牌与客户端配置片段。 */

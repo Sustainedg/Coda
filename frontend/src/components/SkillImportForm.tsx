@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, ApiError } from '../lib/api'
 import type { MarketKernel, SkillTransferResult } from '../lib/types'
-import { readFileAsBase64, validateSkillArchive } from '../lib/skillFiles'
+import { MAX_SKILL_ARCHIVE_BYTES, readFileAsBase64, validateSkillArchive } from '../lib/skillFiles'
 
 /**
  * 导入技能表单（两端共用）：选择目标内核 + 选择一个 zip 压缩包。
@@ -94,7 +94,8 @@ export function SkillImportForm({
           }}
         />
         <span className="field-help">
-          支持 .zip，包内需要有 SKILL.md（推荐放一层同名目录）。单个技能不超过 20 MB。
+          支持 .zip，包内需要有 SKILL.md（推荐放一层同名目录）。单个技能不超过{' '}
+          {MAX_SKILL_ARCHIVE_BYTES / 1024 / 1024} MB。
         </span>
       </label>
 

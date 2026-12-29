@@ -8,7 +8,7 @@
 
 
 /** 单个技能压缩包上限，与后端 `app/skillhub.py:MAX_ARCHIVE_BYTES` 对齐。 */
-export const MAX_SKILL_ARCHIVE_BYTES = 20 * 1024 * 1024
+export const MAX_SKILL_ARCHIVE_BYTES = 100 * 1024 * 1024
 
 /** 上传前的本地校验：返回给用户看的中文原因，通过时返回 `null`。 */
 export function validateSkillArchive(file: File): string | null {

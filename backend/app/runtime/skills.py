@@ -835,8 +835,10 @@ def materialize(home: Path, mount: SkillMount, specs: Iterable[SkillSpec]) -> li
             warnings.append(f"技能「{spec.name}」的源目录已不存在：{spec.path}")
             continue
         if spec.total_bytes > MAX_SKILL_BYTES:
+            limit_mb = MAX_SKILL_BYTES // 1024 // 1024
             warnings.append(
-                f"技能「{spec.name}」约 {spec.total_bytes // 1024} KB，超过单技能上限，已跳过"
+                f"技能「{spec.name}」约 {spec.total_bytes // 1024} KB，"
+                f"超过单技能上限（{limit_mb} MB），已跳过"
             )
             continue
         # 签名必须在复制**之前**采集：复制与统计之间源目录若被改动，

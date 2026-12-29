@@ -264,6 +264,29 @@ def test_materialize_skips_unsafe_and_missing_skills(tmp_path: Path):
     assert not (tmp_path / "逃逸").exists()
 
 
+def test_materialize_skips_oversized_skill_with_limit_in_warning(tmp_path: Path):
+    """超限技能被跳过时，告警应写明当前单技能上限（MB），且物化上限不得小于导入上限。"""
+    from app import skillhub
+    from app.agents.skills import MAX_SKILL_BYTES, MAX_SKILL_FILES
+
+    assert MAX_SKILL_BYTES == 200 * 1024 * 1024
+    assert skillhub.MAX_ARCHIVE_BYTES == 100 * 1024 * 1024
+    assert MAX_SKILL_BYTES >= skillhub.MAX_ARCHIVE_BYTES
+    assert MAX_SKILL_FILES == 1000
+    assert skillhub.MAX_ARCHIVE_FILES == 1000
+
+    source = tmp_path / "source"
+    write_skill(source, "alpha")
+    oversized = spec_for(source / "alpha")
+    oversized.total_bytes = MAX_SKILL_BYTES + 1024
+
+    home = tmp_path / "home"
+    warnings = skill_service.materialize(home, SkillMount(home_name="claude-home"), [oversized])
+    assert len(warnings) == 1
+    assert "超过单技能上限（200 MB）" in warnings[0]
+    assert not (home / "skills" / "alpha").exists()
+
+
 def test_materialize_rejects_carry_path_traversal(tmp_path: Path):
     outside = tmp_path / "outside.json"
     outside.write_text("{}", encoding="utf-8")

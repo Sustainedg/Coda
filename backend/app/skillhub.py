@@ -27,9 +27,10 @@ SORT_FIELDS = ("score", "downloads", "updated", "stars")
 MAX_PAGE_SIZE = 60
 #: 联网超时
 TIMEOUT = httpx.Timeout(30.0, connect=10.0)
-#: 允许解压的额度：与内核技能体量上限对齐
-MAX_ARCHIVE_BYTES = 20 * 1024 * 1024
-MAX_ARCHIVE_FILES = 500
+#: 压缩包下载 / 导入 / 导出与解压上限（兼顾字体与素材类技能及当前内存/base64 传输方式，
+#: 且不得大于运行时物化上限 MAX_SKILL_BYTES，避免装进来后运行时被跳过）
+MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
+MAX_ARCHIVE_FILES = 1000
 
 
 class SkillHubError(Exception):
@@ -278,7 +279,9 @@ async def download_skill(
     if not content:
         raise SkillHubError("技能市场返回了空的压缩包")
     if len(content) > MAX_ARCHIVE_BYTES:
-        raise SkillHubError("技能压缩包过大，已拒绝下载")
+        raise SkillHubError(
+            f"技能压缩包超过 {MAX_ARCHIVE_BYTES // 1024 // 1024} MB，已拒绝下载"
+        )
     return content
 
 
@@ -300,10 +303,12 @@ def extract_skill_archive(archive: bytes, target: str | Path) -> int:
         if not infos:
             raise SkillHubError("压缩包里没有文件")
         if len(infos) > MAX_ARCHIVE_FILES:
-            raise SkillHubError("技能文件过多，已拒绝安装")
+            raise SkillHubError(f"技能文件超过 {MAX_ARCHIVE_FILES} 个，已拒绝安装")
         total = sum(info.file_size for info in infos)
         if total > MAX_ARCHIVE_BYTES:
-            raise SkillHubError("技能解压后体积过大，已拒绝安装")
+            raise SkillHubError(
+                f"技能解压后超过 {MAX_ARCHIVE_BYTES // 1024 // 1024} MB，已拒绝安装"
+            )
 
         tops: set[str] = set()
         nested = False

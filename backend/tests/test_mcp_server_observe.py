@@ -341,7 +341,8 @@ def test_old_messages_table_gets_run_id_column_and_index():
     with engine.begin() as conn:
         conn.exec_driver_sql(
             "CREATE TABLE messages ("
-            "id TEXT PRIMARY KEY, conversation_id TEXT, created_at DATETIME)"
+            "id TEXT PRIMARY KEY, conversation_id TEXT, "
+            "role TEXT NOT NULL DEFAULT 'user', created_at DATETIME)"
         )
         conn.exec_driver_sql(
             "INSERT INTO messages (id, conversation_id, created_at) "
@@ -360,6 +361,7 @@ def test_old_messages_table_gets_run_id_column_and_index():
             row[1] for row in conn.exec_driver_sql("PRAGMA index_list(messages)").all()
         }
         assert "ix_messages_run_id" in indexes
+        assert "ix_messages_role_created" in indexes
         old = conn.exec_driver_sql(
             "SELECT id, run_id FROM messages WHERE id = 'old-1'"
         ).one()

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { api } from '../../lib/api'
 import { useAuth } from '../../components/AuthGate'
@@ -7,11 +7,24 @@ import {
   runningConversationIds,
   sortConversationsByRecent,
 } from '../../lib/conversations'
+import {
+  autoExpandActiveFolder,
+  clearFolderOrder,
+  conversationFolderKey,
+  groupConversationsByProject,
+  isFolderExpanded,
+  readConversationViewMode,
+  readFolderExpandedOverrides,
+  readFolderOrder,
+  toggleFolderExpanded,
+  writeConversationViewMode,
+  writeFolderExpandedOverrides,
+  type ConversationViewMode,
+} from '../../lib/conversationGroups'
 import { formatListTime } from '../../lib/datetime'
 import {
   AUTO_DEVICE_ID,
   LOCAL_DEVICE_ID,
-  sameDevice,
   toPickerAgents,
 } from '../../lib/devices'
 import type { Conversation, AgentProfile, DeviceAgent, PickerAgent } from '../../lib/types'
@@ -21,7 +34,16 @@ import { BrandMark } from '../../components/BrandMark'
 import { UserAvatar } from '../../components/UserAvatar'
 import { AgentAvatar } from '../../components/AgentAvatar'
 import { ConversationAvatar } from '../../components/ConversationAvatar'
-import { NavIcon, LogoutIcon, PlusIcon, SettingsIcon, type NavIconName } from '../../components/Icons'
+import {
+  FolderIcon,
+  ListViewIcon,
+  NavIcon,
+  LogoutIcon,
+  PlusIcon,
+  RefreshIcon,
+  SettingsIcon,
+  type NavIconName,
+} from '../../components/Icons'
 import { MobileDeviceSheet } from './MobileDeviceSheet'
 
 /**
@@ -49,6 +71,10 @@ interface Props {
  * 移动端只有这一处主导航 —— 底部的 Tab 栏因此取消，把屏幕高度让给内容；
  * 对话列表也从聊天页里挪到这里，聊天页打开就是聊天。
  *
+ * 对话列表默认以「项目文件夹」展示（与桌面端共用 `lib/conversationGroups.ts` 的分组、
+ * 排序、展开状态与视图偏好），标题栏可切到时间平铺；文件夹标题行右侧常驻精简「＋」，
+ * 点击带上该项目的 `workspace_dir` 直接新建。
+ *
  * 每个对话行右侧的「⋯」是会话级操作（重新生成 / 重置记忆 / 复制工作目录 / 删除）的入口：
  * 它把信号（路由 state）交给聊天页去弹面板 —— 那几件事要用到那边的消息与会话状态。
  *
@@ -71,12 +97,14 @@ export function MobileDrawer({ open, onClose, version }: Props) {
   /**
    * true 时下半部分换成「选智能体新建对话」。
    *
-   * 这只是**兜底**：正常情况下「＋ 新建」直接用默认智能体开一条对话，
+   * 这只是**兜底**：正常情况下「＋」直接用默认智能体开一条对话，
    * 只有还没设过默认（且可选智能体不止一个）时才退回来让用户挑一个。
    */
   const [pickerOpen, setPickerOpen] = useState(false)
   /** 方案 07：选执行端的弹层（新建对话的第一步）。 */
   const [deviceSheetOpen, setDeviceSheetOpen] = useState(false)
+  /** 从某个项目文件夹点「＋」进来时记下的工作目录；普通新建为 undefined。 */
+  const [pendingWorkspaceDir, setPendingWorkspaceDir] = useState<string | undefined>(undefined)
   /** 已经选好的执行端（选完设备、还要挑智能体时先记着）。 */
   const [pendingDeviceId, setPendingDeviceId] = useState<string | undefined>(undefined)
   /** 那台**远程**设备上的智能体名单（挑智能体时要列它那边的，不是本机的）。 */
@@ -84,7 +112,18 @@ export function MobileDrawer({ open, onClose, version }: Props) {
   /** 左下角账号菜单：平时只有头像 + 用户名，点开才有「设置 / 退出登录」 */
   const [accountOpen, setAccountOpen] = useState(false)
 
+  /** 列表视图偏好（与桌面端共用同一个 localStorage 键）。 */
+  const [viewMode, setViewMode] = useState<ConversationViewMode>(() => readConversationViewMode())
+  /** 用户手动展开 / 折叠覆盖表（与桌面端共用）。 */
+  const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>(() =>
+    readFolderExpandedOverrides(),
+  )
+  /** 桌面端拖拽保存的文件夹顺序（移动端直接消费同一份，并提供恢复排序入口）。 */
+  const [folderOrder, setFolderOrder] = useState<string[]>(() => readFolderOrder())
+
   const activeId = /^\/chat\/([^/]+)/.exec(pathname)?.[1] ?? null
+  const activeConversation = conversations.find((item) => item.id === activeId) ?? null
+  const activeFolderKey = activeConversation ? conversationFolderKey(activeConversation) : null
 
   const load = useCallback(async () => {
     try {
@@ -110,11 +149,13 @@ export function MobileDrawer({ open, onClose, version }: Props) {
   // 抽屉开着时保持最新：另一台设备新发的消息会让标题、条数与时间自己变。
   useAutoRefresh(load, { intervalMs: 8000, enabled: open })
 
-  // 收起后回到对话列表，下次打开不会停在上次的「选智能体」那一步；账号菜单也一并收起。
+  // 收起后回到对话列表，下次打开不会停在上次的「选智能体」那一步；账号菜单与上次项目目录一并清掉。
   useEffect(() => {
     if (!open) {
       setPickerOpen(false)
       setAccountOpen(false)
+      setDeviceSheetOpen(false)
+      setPendingWorkspaceDir(undefined)
     }
   }, [open])
 
@@ -127,28 +168,101 @@ export function MobileDrawer({ open, onClose, version }: Props) {
     return () => window.removeEventListener('keydown', onKey)
   }, [open, onClose])
 
+  // 抽屉打开、路由切入另一条对话或修改当前对话工作目录后：重读本机偏好并自动展开目标文件夹。
+  // 抽屉保持挂载，所以重开时要顺手同步同源桌面标签页刚改过的视图 / 排序 / 展开覆盖。
+  // 用户手动收起当前对话所在文件夹时 id 与目录都没变，这里不会跟用户对着干。
+  const prevActiveRef = useRef<{ id: string | null; folderKey: string | null }>({
+    id: null,
+    folderKey: null,
+  })
+  useEffect(() => {
+    if (!open) return
+    setViewMode(readConversationViewMode())
+    setFolderOrder(readFolderOrder())
+    let storedOverrides = readFolderExpandedOverrides()
+    const prev = prevActiveRef.current
+    if (prev.id !== activeId || prev.folderKey !== activeFolderKey) {
+      prevActiveRef.current = { id: activeId, folderKey: activeFolderKey }
+      const next = autoExpandActiveFolder(storedOverrides, activeFolderKey)
+      if (next) {
+        storedOverrides = next
+        writeFolderExpandedOverrides(next)
+      }
+    }
+    setExpandedOverrides(storedOverrides)
+  }, [open, activeId, activeFolderKey])
+
+  const groups = useMemo(
+    () =>
+      groupConversationsByProject(conversations, runningIds, {
+        activeId,
+        manualOrder: folderOrder,
+      }),
+    [conversations, runningIds, activeId, folderOrder],
+  )
+
+  const toggleFolder = (key: string) => {
+    const expanded = isFolderExpanded(key, expandedOverrides, activeFolderKey)
+    const next = toggleFolderExpanded(expandedOverrides, key, expanded)
+    writeFolderExpandedOverrides(next)
+    setExpandedOverrides(next)
+  }
+
+  const toggleViewMode = () => {
+    const next: ConversationViewMode = viewMode === 'project' ? 'flat' : 'project'
+    writeConversationViewMode(next)
+    setViewMode(next)
+  }
+
+  const resetFolderOrder = () => {
+    clearFolderOrder()
+    setFolderOrder([])
+  }
+
+  /**
+   * 新建对话入口：先选执行端，选完再开对话。
+   * 传 `workspaceDir` 表示从某个项目文件夹里点「＋」进来（普通新建留空）。
+   */
+  const startNewConversation = (workspaceDir?: string) => {
+    setPendingWorkspaceDir(workspaceDir)
+    setDeviceSheetOpen(true)
+  }
+
   /**
    * 新建对话。
    *
-   * 不带智能体 = 用「默认智能体」（智能体卡片右上角那颗五角星），工作目录也先留空
-   * （进去后在输入框上方那两个小图标里随时改）—— 所以点一下「＋ 新建」就能直接说话。
+   * 不带智能体 = 用「默认智能体」（智能体卡片右上角那颗五角星），工作目录按调用方传入
+   * （项目文件夹的「＋」带该目录，标题栏的「＋ 新建」留空）—— 进去后在输入框上方还能改。
    *
    * 方案 07：执行端是**新建的第一步** —— 选完设备才开对话；
-   * 空对话的**执行端也要一样**才能复用（绑在别的设备上的空对话不能挪过来）。
+   * 空对话的**执行端与工作目录都要一样**才能复用（绑在别的设备上的、或属于别的项目目录的
+   * 空对话都不能挪过来）。
    */
-  const start = async (agentId?: string, deviceId?: string, deviceAgentId?: string | null) => {
+  const start = async (
+    agentId?: string,
+    deviceId?: string,
+    deviceAgentId?: string | null,
+    workspaceDir?: string,
+  ) => {
     setCreating(true)
     setError(null)
     try {
       if (!deviceId) {
         // 还没选执行端：先弹设备选择（新建对话的第一步）。
+        setPendingWorkspaceDir(workspaceDir)
         setDeviceSheetOpen(true)
         return
       }
       if (!agentId && !deviceAgentId) {
-        const unused = findUnusedConversation(conversations)
-        if (unused && sameDevice(unused.device_id, deviceId)) {
+        // 复用空对话：与桌面端同一条路，问后端要候选，并按「设备 + 工作目录」精确匹配。
+        const candidates = await api.listReusableConversations()
+        const unused = findUnusedConversation(candidates, {
+          deviceId,
+          workspaceDir: workspaceDir ?? null,
+        })
+        if (unused) {
           setPickerOpen(false)
+          setPendingWorkspaceDir(undefined)
           onClose()
           navigate(`/chat/${unused.id}`)
           return
@@ -159,12 +273,15 @@ export function MobileDrawer({ open, onClose, version }: Props) {
         agent_profile_id: deviceAgentId ? undefined : agentId,
         device_id: deviceId,
         device_agent_profile_id: deviceAgentId ?? undefined,
+        workspace_dir: workspaceDir,
       })
       setPickerOpen(false)
+      setPendingWorkspaceDir(undefined)
       onClose()
       navigate(`/chat/${conversation.id}`)
     } catch (e) {
       // 还没设过默认智能体（或者一个智能体都没有）：退回「挑一个」的老路径，并把原因说清楚。
+      // 保留 pendingWorkspaceDir：挑智能体后仍要带上这个项目目录。
       setError(describeError(e))
       setPickerOpen(true)
     } finally {
@@ -179,6 +296,67 @@ export function MobileDrawer({ open, onClose, version }: Props) {
   const remotePickerAgents = toPickerAgents(pendingDeviceAgents)
   const pickerAgents: PickerAgent[] =
     remotePickerAgents.length > 0 ? remotePickerAgents : agents
+
+  /** 单条对话行：时间平铺视图与项目文件夹内容区共用这一份渲染。 */
+  const renderConversationRow = (conversation: Conversation) => {
+    const running = runningIds.has(conversation.id)
+    // 当前打开的那条正在看，不亮未读；正在回复时以动画优先。
+    const unread = Boolean(conversation.unread) && !running && conversation.id !== activeId
+    return (
+      // 一行里两个按钮（打开对话 / 会话操作），button 不能嵌套，所以拆成两段。
+      <div
+        key={conversation.id}
+        className={`m-item m-conv-row${conversation.id === activeId ? ' active' : ''}`}
+      >
+        <button
+          className="m-conv-main"
+          onClick={() => {
+            onClose()
+            navigate(`/chat/${conversation.id}`)
+          }}
+        >
+          <ConversationAvatar conversation={conversation} />
+          <span className="m-item-main">
+            <span className="m-item-head">
+              {running ? (
+                <span
+                  className="m-item-state running"
+                  role="img"
+                  aria-label="智能体正在回复"
+                  title="智能体正在回复…"
+                />
+              ) : unread ? (
+                <span
+                  className="m-item-state unread"
+                  role="img"
+                  aria-label="有未读回复"
+                  title="有未读回复"
+                />
+              ) : null}
+              <span className="m-item-title">{conversation.title}</span>
+            </span>
+            <span className="m-item-sub m-item-sub-row">
+              <span className="m-item-meta">
+                {conversation.agent_name} · {conversation.message_count} 条
+              </span>
+              <span className="m-item-time">{formatListTime(conversation.updated_at)}</span>
+            </span>
+          </span>
+        </button>
+        <button
+          className="m-conv-more"
+          aria-label={`对话「${conversation.title}」的操作`}
+          title="重新生成 / 重置记忆 / 复制工作目录 / 删除"
+          onClick={() => {
+            onClose()
+            navigate(`/chat/${conversation.id}`, { state: { openActions: true } })
+          }}
+        >
+          ⋯
+        </button>
+      </div>
+    )
+  }
 
   if (!open) return null
 
@@ -206,32 +384,16 @@ export function MobileDrawer({ open, onClose, version }: Props) {
 
         <nav className="m-drawer-nav">
           {NAV.map((item) => (
-            /* 每行包一层：按钮不能塞进 <a> 里，「＋」要跟链接平级地挂在行尾。 */
-            <div key={item.to} className="m-drawer-nav-item">
-              <NavLink
-                to={item.to}
-                className={({ isActive }) => `m-drawer-link${isActive ? ' active' : ''}`}
-                onClick={onClose}
-              >
-                <span className="m-drawer-link-icon"><NavIcon name={item.icon} size={20} /></span>
-                <span>{item.label}</span>
-                <span className="m-drawer-chevron">›</span>
-              </NavLink>
-              {/* 「对话」行尾的「＋」：与桌面侧栏同一位置、同一动作（新建一条对话）。
-                  抽屉下半部分还有一枚「＋ 新建」，两处都能开新对话，不冲突。 */}
-              {item.to === '/chat' && (
-                <button
-                  type="button"
-                  className="m-drawer-new-btn"
-                  onClick={() => void start()}
-                  disabled={creating}
-                  aria-label="新建对话"
-                  title="用默认智能体开一条新对话（智能体与工作目录进去后还能改）"
-                >
-                  <PlusIcon size={16} />
-                </button>
-              )}
-            </div>
+            <NavLink
+              key={item.to}
+              to={item.to}
+              className={({ isActive }) => `m-drawer-link${isActive ? ' active' : ''}`}
+              onClick={onClose}
+            >
+              <span className="m-drawer-link-icon"><NavIcon name={item.icon} size={20} /></span>
+              <span>{item.label}</span>
+              <span className="m-drawer-chevron">›</span>
+            </NavLink>
           ))}
         </nav>
 
@@ -240,7 +402,14 @@ export function MobileDrawer({ open, onClose, version }: Props) {
             <>
               <div className="m-drawer-section-head">
                 <span>选择智能体</span>
-                <button className="m-icon-btn" onClick={() => setPickerOpen(false)} aria-label="返回对话列表">
+                <button
+                  className="m-icon-btn"
+                  onClick={() => {
+                    setPickerOpen(false)
+                    setPendingWorkspaceDir(undefined)
+                  }}
+                  aria-label="返回对话列表"
+                >
                   ‹
                 </button>
               </div>
@@ -262,6 +431,7 @@ export function MobileDrawer({ open, onClose, version }: Props) {
                             remotePickerAgents.length > 0 ? undefined : agent.id,
                             pendingDeviceId,
                             remotePickerAgents.length > 0 ? agent.id : undefined,
+                            pendingWorkspaceDir,
                           )
                         }
                       >
@@ -286,10 +456,35 @@ export function MobileDrawer({ open, onClose, version }: Props) {
             <>
               <div className="m-drawer-section-head">
                 <span>对话</span>
+                {viewMode === 'project' && folderOrder.length > 0 && (
+                  <button
+                    type="button"
+                    className="m-drawer-head-btn"
+                    onClick={resetFolderOrder}
+                    aria-label="恢复按活跃度自动排序"
+                    title="恢复按活跃度自动排序"
+                  >
+                    <RefreshIcon size={16} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="m-drawer-head-btn"
+                  onClick={toggleViewMode}
+                  aria-label={
+                    viewMode === 'project' ? '切换为按时间平铺' : '切换为按项目文件夹显示'
+                  }
+                  title={
+                    viewMode === 'project' ? '切换为按时间平铺' : '切换为按项目文件夹显示'
+                  }
+                >
+                  {viewMode === 'project' ? <ListViewIcon size={16} /> : <FolderIcon size={16} />}
+                </button>
                 <button
                   className="btn sm primary"
                   disabled={creating}
-                  onClick={() => void start()}
+                  onClick={() => startNewConversation()}
+                  aria-label="新建对话"
                   title="用默认智能体开一条新对话（智能体与工作目录进去后还能改）"
                 >
                   ＋ 新建
@@ -303,69 +498,87 @@ export function MobileDrawer({ open, onClose, version }: Props) {
                   <p className="dim small">
                     还没有对话：点「＋ 新建」直接用默认智能体开始，进去后还能在输入框上方换智能体与工作目录。
                   </p>
-                ) : (
+                ) : viewMode === 'project' ? (
                   <div className="m-list">
-                    {conversations.map((conversation) => {
-                      const running = runningIds.has(conversation.id)
-                      // 当前打开的那条正在看，不亮未读；正在回复时以动画优先。
-                      const unread =
-                        Boolean(conversation.unread) && !running && conversation.id !== activeId
+                    {groups.map((group) => {
+                      const expanded = isFolderExpanded(
+                        group.key,
+                        expandedOverrides,
+                        activeFolderKey,
+                      )
+                      const hasActive = group.items.some((item) => item.id === activeId)
+                      const headClassName = [
+                        'm-conv-folder-head',
+                        expanded ? 'open' : '',
+                        hasActive ? 'has-active' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')
                       return (
-                        // 一行里两个按钮（打开对话 / 会话操作），button 不能嵌套，所以拆成两段。
-                        <div
-                          key={conversation.id}
-                          className={`m-item m-conv-row${conversation.id === activeId ? ' active' : ''}`}
-                        >
-                          <button
-                            className="m-conv-main"
-                            onClick={() => {
-                              onClose()
-                              navigate(`/chat/${conversation.id}`)
-                            }}
-                          >
-                            <ConversationAvatar conversation={conversation} />
-                            <span className="m-item-main">
-                              <span className="m-item-head">
-                                {running ? (
-                                  <span
-                                    className="m-item-state running"
-                                    role="img"
-                                    aria-label="智能体正在回复"
-                                    title="智能体正在回复…"
-                                  />
-                                ) : unread ? (
-                                  <span
-                                    className="m-item-state unread"
-                                    role="img"
-                                    aria-label="有未读回复"
-                                    title="有未读回复"
-                                  />
-                                ) : null}
-                                <span className="m-item-title">{conversation.title}</span>
+                        <div key={group.key} className="m-conv-folder">
+                          <div className={headClassName}>
+                            {/* 展开 / 折叠主按钮 + 右侧常驻精简「＋」：两个平级按钮，不能嵌套。 */}
+                            <button
+                              type="button"
+                              className="m-conv-folder-toggle"
+                              aria-expanded={expanded}
+                              onClick={() => toggleFolder(group.key)}
+                              title={group.fullPath ?? '未指定项目目录的普通对话'}
+                            >
+                              <span className="m-conv-folder-caret" aria-hidden="true">
+                                ▶
                               </span>
-                              <span className="m-item-sub m-item-sub-row">
-                                <span className="m-item-meta">
-                                  {conversation.agent_name} · {conversation.message_count} 条
-                                </span>
-                                <span className="m-item-time">{formatListTime(conversation.updated_at)}</span>
-                              </span>
-                            </span>
-                          </button>
-                          <button
-                            className="m-conv-more"
-                            aria-label={`对话「${conversation.title}」的操作`}
-                            title="重新生成 / 重置记忆 / 复制工作目录 / 删除"
-                            onClick={() => {
-                              onClose()
-                              navigate(`/chat/${conversation.id}`, { state: { openActions: true } })
-                            }}
-                          >
-                            ⋯
-                          </button>
+                              <FolderIcon size={15} className="m-conv-folder-icon" />
+                              <span className="m-conv-folder-name">{group.label}</span>
+                              {!expanded && group.hasRunning ? (
+                                <span
+                                  className="m-item-state running"
+                                  role="img"
+                                  aria-label="智能体正在回复"
+                                  title="智能体正在回复…"
+                                />
+                              ) : !expanded && group.hasUnread ? (
+                                <span
+                                  className="m-item-state unread"
+                                  role="img"
+                                  aria-label="有未读回复"
+                                  title="有未读回复"
+                                />
+                              ) : null}
+                              <span className="m-conv-folder-count">{group.items.length}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="m-conv-folder-new"
+                              disabled={creating}
+                              onClick={() =>
+                                startNewConversation(group.fullPath ?? undefined)
+                              }
+                              title={
+                                group.fullPath
+                                  ? `在「${group.label}」中新建对话`
+                                  : '在「默认」中新建一条普通对话'
+                              }
+                              aria-label={
+                                group.fullPath
+                                  ? `在「${group.label}」中新建对话`
+                                  : '在「默认」中新建对话'
+                              }
+                            >
+                              <PlusIcon size={15} />
+                            </button>
+                          </div>
+                          {expanded && (
+                            <div className="m-conv-folder-items">
+                              {group.items.map(renderConversationRow)}
+                            </div>
+                          )}
                         </div>
                       )
                     })}
                   </div>
+                ) : (
+                  <div className="m-list">{conversations.map(renderConversationRow)}</div>
                 )}
               </div>
             </>
@@ -416,7 +629,7 @@ export function MobileDrawer({ open, onClose, version }: Props) {
           </div>
         </div>
       </aside>
-      {/* 方案 07：新建对话的第一步 —— 选执行端。 */}
+      {/* 方案 07：新建对话的第一步 —— 选执行端。取消时清掉上次项目目录，避免残留。 */}
       {deviceSheetOpen && (
         <MobileDeviceSheet
           mode="create"
@@ -424,7 +637,7 @@ export function MobileDrawer({ open, onClose, version }: Props) {
             setDeviceSheetOpen(false)
             setPendingDeviceId(deviceId)
             if (deviceAgentId) {
-              void start(undefined, deviceId, deviceAgentId)
+              void start(undefined, deviceId, deviceAgentId, pendingWorkspaceDir)
               return
             }
             // 远程设备：先把那边的智能体名单拉回来（挑智能体时要列它）。
@@ -436,9 +649,12 @@ export function MobileDrawer({ open, onClose, version }: Props) {
             } else {
               setPendingDeviceAgents([])
             }
-            void start(undefined, deviceId)
+            void start(undefined, deviceId, undefined, pendingWorkspaceDir)
           }}
-          onClose={() => setDeviceSheetOpen(false)}
+          onClose={() => {
+            setDeviceSheetOpen(false)
+            setPendingWorkspaceDir(undefined)
+          }}
         />
       )}
     </div>

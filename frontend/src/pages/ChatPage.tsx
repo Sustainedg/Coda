@@ -29,7 +29,7 @@ import { api, ApiError, conversationFileUrl, isNetworkError, streamGet, streamPo
 import { useComposerDraft } from '../lib/composerDraft'
 import { contextRefreshKey, useContextMeter } from '../lib/contextUsage'
 import { notifyConversationsChanged, findUnusedConversation } from '../lib/conversations'
-import { AUTO_DEVICE_ID, LOCAL_DEVICE_ID, sameDevice } from '../lib/devices'
+import { AUTO_DEVICE_ID, LOCAL_DEVICE_ID } from '../lib/devices'
 import { formatListTime } from '../lib/datetime'
 import { MediaUrlProvider, composeWithAttachments } from '../lib/media'
 import { shortPath } from '../lib/paths'
@@ -738,8 +738,11 @@ export function ChatPage() {
     setCreating(true)
     setError(null)
     try {
-      const unused = findUnusedConversation(await api.listReusableConversations())
-      if (unused && sameDevice(unused.device_id, deviceId)) {
+      const unused = findUnusedConversation(await api.listReusableConversations(), {
+        deviceId,
+        workspaceDir: null,
+      })
+      if (unused) {
         navigate(`/chat/${unused.id}`)
         return
       }

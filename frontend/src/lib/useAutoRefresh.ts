@@ -91,7 +91,8 @@ export function sameConversationList(left: Conversation[], right: Conversation[]
       conversation.updated_at === next.updated_at &&
       conversation.message_count === next.message_count &&
       conversation.title === next.title &&
-      Boolean(conversation.unread) === Boolean(next.unread)
+      Boolean(conversation.unread) === Boolean(next.unread) &&
+      (conversation.workspace_dir ?? null) === (next.workspace_dir ?? null)
     )
   })
 }

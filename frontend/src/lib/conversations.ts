@@ -6,6 +6,8 @@
  */
 import { useEffect } from 'react'
 import { draftOwnerIds } from './composerDraft'
+import { sameDevice } from './devices'
+import { sameWorkspace } from './paths'
 import type { Conversation, ReusableConversation } from './types'
 
 const EVENT = 'coda:conversations-changed'
@@ -57,6 +59,12 @@ export function notifyConversationsChanged(): void {
  */
 export type UnusedConversationCandidate = ReusableConversation
 
+/** 复用空对话时的匹配条件（设备一致 + 工作目录一致）。 */
+export interface ReuseConversationMatch {
+  deviceId?: string | null
+  workspaceDir?: string | null
+}
+
 /**
  * 从候选里挑一条「从未被使用」的空对话：连点「新建对话」时直接跳回它，不再堆出一排
  * 「新对话」。判定标准（须同时满足）：
@@ -71,15 +79,30 @@ export type UnusedConversationCandidate = ReusableConversation
  *
  * 候选最好来自 ``GET /api/conversations/reusable``（后端已按前两条筛过）——
  * **不必**为此拉全量列表：对话一多那一次全量查询就要好几秒。
+ *
+ * 传了 `match` 时在循环内同时校验「执行端一致 + 工作目录一致」：
+ * 绑在别的设备上的空对话不能挪过来，项目文件夹里的空对话也不能被普通新建抢走。
  */
 export function findUnusedConversation(
   items: UnusedConversationCandidate[],
+  match?: ReuseConversationMatch,
 ): UnusedConversationCandidate | null {
   const drafted = draftOwnerIds()
   for (const conversation of items) {
     if (conversation.message_count > 0) continue
     if (conversation.title !== NEW_CONVERSATION_TITLE) continue
     if (drafted.has(conversation.id)) continue
+    if (match) {
+      if (match.deviceId !== undefined && !sameDevice(conversation.device_id, match.deviceId)) {
+        continue
+      }
+      if (
+        match.workspaceDir !== undefined &&
+        !sameWorkspace(conversation.workspace_dir, match.workspaceDir)
+      ) {
+        continue
+      }
+    }
     return conversation
   }
   return null

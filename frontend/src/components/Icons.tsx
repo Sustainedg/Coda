@@ -149,6 +149,20 @@ export function MenuIcon(props: IconProps) {
   )
 }
 
+/** 列表视图：左侧三个圆点 + 右侧三条横线（与汉堡菜单区分，表示「按时间平铺」）。 */
+export function ListViewIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M4.5 6.5h.01" />
+      <path d="M4.5 12h.01" />
+      <path d="M4.5 17.5h.01" />
+      <path d="M8.5 6.5h11.5" />
+      <path d="M8.5 12h11.5" />
+      <path d="M8.5 17.5h11.5" />
+    </Icon>
+  )
+}
+
 /** 新建对话：对话气泡 + 气泡内一枚加号（顶栏「新建对话」）。 */
 export function ChatPlusIcon(props: IconProps) {
   return (

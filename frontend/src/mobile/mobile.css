@@ -391,20 +391,6 @@ code, pre, .mono { font-family: var(--mono); }
 .m-drawer-title { display: flex; align-items: center; gap: calc(6px * var(--sbs)); font-size: calc(15px * var(--sbs)); font-weight: 650; }
 .m-drawer-sub { font-size: calc(11px * var(--sbs)); color: var(--text-dim); }
 .m-drawer-nav { flex: none; display: flex; flex-direction: column; gap: 2px; padding: calc(8px * var(--sbs)) calc(6px * var(--sbs)); }
-/* 导航行包一层：让「对话」行尾能挂一枚独立的「＋」（按钮不能塞进 <a> 里）。
-   链接自己占满剩余宽度，箭头依旧贴在最右。 */
-.m-drawer-nav-item { display: flex; align-items: center; gap: calc(2px * var(--sbs)); }
-.m-drawer-nav-item .m-drawer-link { flex: 1; min-width: 0; }
-/* 行尾的「＋」：与桌面侧栏同一位置、同一动作（新建一条对话），触屏上按得更大一点。 */
-.m-drawer-new-btn {
-  flex: none; width: 34px; height: 34px; border-radius: 10px;
-  display: grid; place-items: center;
-  border: 1px solid transparent; background: none;
-  color: var(--brand); cursor: pointer;
-  transition: background 0.15s, color 0.15s;
-}
-.m-drawer-new-btn:active { background: var(--brand-soft); }
-.m-drawer-new-btn:disabled { opacity: 0.4; }
 .m-drawer-link {
   display: flex; align-items: center; gap: calc(10px * var(--sbs));
   padding: calc(10px * var(--sbs)) calc(12px * var(--sbs));
@@ -424,6 +410,15 @@ code, pre, .mono { font-family: var(--mono); }
   font-size: calc(11px * var(--sbs)); font-weight: 600; letter-spacing: 0.07em; color: var(--text-dim);
 }
 .m-drawer-section-head > span:first-child { flex: 1; }
+/* 对话列表标题栏里的精简图标按钮（视图切换 / 恢复排序）：与「＋ 新建」同一行。 */
+.m-drawer-head-btn {
+  flex: none; width: 34px; height: 34px; border-radius: 10px;
+  display: grid; place-items: center;
+  border: 1px solid transparent; background: none;
+  color: var(--text-muted); cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.m-drawer-head-btn:active { background: var(--bg-hover); color: var(--text); }
 .m-drawer-scroll {
   flex: 1; min-height: 0; overflow-y: auto;
   padding: calc(6px * var(--sbs)) calc(12px * var(--sbs)) calc(14px * var(--sbs));
@@ -481,6 +476,42 @@ code, pre, .mono { font-family: var(--mono); }
 .m-conv-row .m-item-title { font-size: calc(13.5px * var(--sbs, 1)); }
 .m-conv-row .m-item-sub { font-size: calc(11px * var(--sbs, 1)); }
 .m-conv-main:active { background: var(--bg-hover); }
+
+/* ---------- 对话列表：项目文件夹树（与桌面侧栏同构，业务逻辑共用 conversationGroups） ---------- */
+.m-conv-folder { display: flex; flex-direction: column; gap: calc(4px * var(--sbs)); }
+.m-conv-folder-head {
+  display: flex; align-items: center; border-radius: var(--radius-sm);
+  background: var(--bg-panel); border: 1px solid var(--border);
+}
+.m-conv-folder-head.has-active:not(.open) {
+  background: var(--brand-soft);
+}
+.m-conv-folder-toggle {
+  flex: 1; min-width: 0; min-height: 34px; display: flex; align-items: center;
+  gap: calc(6px * var(--sbs)); padding: calc(6px * var(--sbs)) calc(10px * var(--sbs));
+  border: none; background: none; color: var(--text-muted); font: inherit;
+  font-size: calc(12.5px * var(--sbs)); font-weight: 600; text-align: left; cursor: pointer;
+}
+.m-conv-folder-toggle:active { background: var(--bg-hover); }
+.m-conv-folder-caret { flex: none; font-size: 9px; color: var(--text-dim); transition: transform 0.15s; }
+.m-conv-folder-head.open .m-conv-folder-caret { transform: rotate(90deg); }
+.m-conv-folder-icon { flex: none; color: var(--text-dim); }
+.m-conv-folder-head.open .m-conv-folder-icon { color: var(--brand); }
+.m-conv-folder-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-conv-folder-count { flex: none; font-size: calc(10.5px * var(--sbs)); font-weight: 500; color: var(--text-dim); }
+/* 触屏没有 hover：文件夹右侧「＋」常驻显示，触控目标高度与标题行对齐。 */
+.m-conv-folder-new {
+  flex: none; width: 34px; height: 34px; border-radius: 8px;
+  display: grid; place-items: center;
+  border: none; background: none; color: var(--brand); cursor: pointer;
+}
+.m-conv-folder-new:active { background: var(--brand-soft); }
+.m-conv-folder-new:disabled { opacity: 0.4; }
+.m-conv-folder-items {
+  display: flex; flex-direction: column; gap: calc(4px * var(--sbs));
+  margin-left: calc(8px * var(--sbs)); padding-left: calc(6px * var(--sbs));
+  border-left: 1px solid var(--border);
+}
 
 /* 行首头像：单聊一枚；用过 @ 召唤的对话按群聊样式叠成一摞（与桌面侧栏同一套 <ConversationAvatar>）。 */
 .conv-avatars { flex: none; display: inline-flex; align-items: center; }

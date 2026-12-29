@@ -2385,10 +2385,12 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
 
 
 def new_conversation(profile: AgentProfile, title: str | None, workspace_dir: str | None) -> Conversation:
+    # 工作目录统一清洗：空白串视为「未指定」（与 PATCH /api/conversations/{id} 口径一致）。
+    normalized_workspace = (workspace_dir or "").strip() or None
     return Conversation(
         title=(title or DEFAULT_TITLE).strip() or DEFAULT_TITLE,
         agent_profile_id=profile.id,
-        workspace_dir=workspace_dir,
+        workspace_dir=normalized_workspace,
         # 新建即视为已读：之后只有智能体真回复了，才可能变成未读。
         last_read_at=datetime.now(timezone.utc),
     )

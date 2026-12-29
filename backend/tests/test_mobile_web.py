@@ -1027,33 +1027,79 @@ def test_main_nav_is_the_same_menu_on_both_ends():
 
 
 @needs_frontend
-def test_new_conversation_entry_sits_beside_the_chat_nav_item_on_both_ends():
-    """「新建对话」的入口在**主导航「对话」那一行的行尾**，两端都在。
+def test_new_conversation_entry_lives_in_conversation_list_head_on_both_ends():
+    """「新建对话」入口收口到对话列表标题行，主导航「对话」行尾不再重复挂「＋」。
 
-    桌面端侧栏（`App.tsx`）与移动端抽屉（`MobileDrawer.tsx`）是同一份菜单，
-    「新建对话」这枚按钮也得在同一个位置（`/chat` 那一行行尾）——
-    否则用户在手机上找「＋」会扑空（两端功能对齐，见 AGENTS.md §4.7）。
-
-    **新建的实现仍各端一份**（桌面 `components/ConversationList.tsx`、移动端抽屉），
-    这条只管**入口位置**：两端都在 `/chat` 导航项行尾渲染一枚按钮。
+    桌面端（`components/ConversationList.tsx`）与移动端抽屉（`components/MobileDrawer.tsx`）
+    各保留一份列表标题栏入口；`App.tsx` 侧栏导航里原本的 `.sidebar-new-btn` 与
+    `lib/newConversation.ts` 广播模块已经删除，导航行也不再需要外层容器。
     """
-    desktop = (FRONTEND / "src" / "App.tsx").read_text(encoding="utf-8")
-    mobile = (MOBILE_SRC / "components" / "MobileDrawer.tsx").read_text(encoding="utf-8")
+    desktop_app = (FRONTEND / "src" / "App.tsx").read_text(encoding="utf-8")
+    desktop_list = (FRONTEND / "src" / "components" / "ConversationList.tsx").read_text(
+        encoding="utf-8"
+    )
+    mobile_drawer = (MOBILE_SRC / "components" / "MobileDrawer.tsx").read_text(encoding="utf-8")
 
-    for name, source in (("桌面端", desktop), ("移动端", mobile)):
-        # 按钮挂在 `/chat` 那一行（`item.to === '/chat'`）的行尾。
-        assert "item.to === '/chat'" in source, f"{name}的「新建对话」按钮要挂在主导航「对话」那一行"
-        # 按钮本体：真实 <button>（不是塞进 <a> 里的伪链接），带无障碍标签。
+    # 主导航不再有重复「＋」，也不需要行包装容器。
+    for name, source in (("桌面端", desktop_app), ("移动端", mobile_drawer)):
+        assert "item.to === '/chat'" not in source, f"{name}主导航「对话」行尾不再挂新建按钮"
+        assert "newConversation" not in source, f"{name}不再依赖已删除的 lib/newConversation 广播"
+    assert 'className="nav-item"' not in desktop_app, "桌面端导航行不再包 .nav-item 容器"
+    assert 'className="m-drawer-nav-item"' not in mobile_drawer, (
+        "移动端导航行不再包 .m-drawer-nav-item 容器"
+    )
+
+    # 两端对话列表标题栏各有一枚真正的新建入口。
+    for name, source in (("桌面端列表", desktop_list), ("移动端抽屉", mobile_drawer)):
         assert 'aria-label="新建对话"' in source, f"{name}的新建按钮要带 aria-label"
         assert "PlusIcon" in source, f"{name}的新建按钮用线条 SVG 图标（components/Icons.tsx）"
+        assert "startNewConversation" in source, f"{name}的新建按钮要走统一的选执行端入口"
 
-    # 行尾按钮与链接平级：导航行要包一层容器（<a> 里不能塞 <button>）。
-    assert 'className="nav-item"' in desktop, "桌面端导航行要包一层容器（.nav-item）"
-    assert 'className="m-drawer-nav-item"' in mobile, "移动端导航行要包一层容器（.m-drawer-nav-item）"
+    # 孤立模块与死样式清理干净。
+    assert not (FRONTEND / "src" / "lib" / "newConversation.ts").exists(), (
+        "lib/newConversation.ts 已删除，不应再存在"
+    )
+    assert ".nav-item" not in (FRONTEND / "src" / "index.css").read_text(encoding="utf-8")
+    mobile_css = (MOBILE_SRC / "mobile.css").read_text(encoding="utf-8")
+    assert ".m-drawer-nav-item" not in mobile_css
+    assert ".m-drawer-new-btn" not in mobile_css
 
-    # 两端各自的样式表各写一份（移动端不加载 index.css）。
-    assert ".nav-item" in (FRONTEND / "src" / "index.css").read_text(encoding="utf-8")
-    assert ".m-drawer-nav-item" in (MOBILE_SRC / "mobile.css").read_text(encoding="utf-8")
+
+@needs_frontend
+def test_conversation_folders_share_one_logic_on_both_ends():
+    """项目文件夹的分组 / 排序 / 持久化只写在 lib/conversationGroups.ts，两端只做 UI 绑定。"""
+    lib = (FRONTEND / "src" / "lib" / "conversationGroups.ts").read_text(encoding="utf-8")
+    for symbol in (
+        "DEFAULT_PROJECT_KEY",
+        "normalizeWorkspaceKey",
+        "sameWorkspace",
+        "groupConversationsByProject",
+        "reorderFolderKeys",
+        "isFolderExpanded",
+        "readConversationViewMode",
+        "writeConversationViewMode",
+        "readFolderExpandedOverrides",
+        "writeFolderExpandedOverrides",
+        "readFolderOrder",
+        "writeFolderOrder",
+        "clearFolderOrder",
+    ):
+        assert symbol in lib, f"lib/conversationGroups.ts 缺少 {symbol}"
+    for key in (
+        "coda.conversationView",
+        "coda.conversationFolderExpanded",
+        "coda.conversationFolderOrder",
+    ):
+        assert key in lib, f"lib/conversationGroups.ts 缺少持久化键 {key}"
+    # 路径规范化放在叶子模块 paths.ts，避免 ESM 循环引用。
+    paths = (FRONTEND / "src" / "lib" / "paths.ts").read_text(encoding="utf-8")
+    assert "DEFAULT_PROJECT_KEY" in paths and "normalizeWorkspaceKey" in paths
+    for name, source in (
+        ("ConversationList.tsx", (FRONTEND / "src" / "components" / "ConversationList.tsx").read_text(encoding="utf-8")),
+        ("MobileDrawer.tsx", (MOBILE_SRC / "components" / "MobileDrawer.tsx").read_text(encoding="utf-8")),
+    ):
+        assert "lib/conversationGroups" in source, f"{name} 要复用共享分组逻辑"
+        assert "localStorage." not in source, f"{name} 不要在组件里各写一份 localStorage 读写"
 
 
 @needs_frontend

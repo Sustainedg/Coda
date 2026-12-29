@@ -1144,6 +1144,8 @@ export interface ReusableConversation {
   message_count: number
   /** 绑定的执行端（设备 id）；为空 = 本机。复用前要确认它与新选的一致 */
   device_id?: string | null
+  /** 绑定的工作目录；为空 = 默认目录。复用空对话前需与目标项目目录一致 */
+  workspace_dir?: string | null
 }
 
 /**

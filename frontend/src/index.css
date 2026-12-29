@@ -381,10 +381,6 @@ code, pre, .mono { font-family: var(--mono); }
 .nav-link.active .nav-icon { color: var(--brand); }
 .nav-chevron { margin-left: auto; color: var(--text-dim); }
 .nav-badge { margin-left: auto; font-size: calc(10px * var(--sbs)); padding: 1px calc(7px * var(--sbs)); border-radius: 20px; background: var(--bg-hover); color: var(--text-muted); }
-/* 导航行包一层：让「对话」行尾能挂一枚独立的「＋」（按钮不能塞进 <a> 里）。
-   链接自己占满剩余宽度，箭头依旧贴在最右。 */
-.nav-item { display: flex; align-items: center; gap: calc(2px * var(--sbs)); }
-.nav-item .nav-link { flex: 1; min-width: 0; }
 
 /* 左侧栏下半部分的对话列表（与移动端抽屉同构：导航在上、列表在下） */
 .sidebar-conversations {
@@ -392,8 +388,18 @@ code, pre, .mono { font-family: var(--mono); }
   margin-top: calc(10px * var(--sbs)); padding-top: calc(10px * var(--sbs)); border-top: 1px solid var(--border);
 }
 .sidebar-section-head { display: flex; align-items: center; justify-content: space-between; gap: calc(6px * var(--sbs)); padding: 0 calc(4px * var(--sbs)); }
-/* 侧栏里的「＋」按钮（对话列表标题右侧那枚、导航「对话」行尾那枚）：品牌色小方钮。
-   两处同一颗按钮，沿用同一个 class —— 别再各写一份样式。 */
+.sidebar-head-actions { display: flex; align-items: center; gap: 2px; }
+/* 对话列表标题右侧的轻量图标按钮（视图切换 / 恢复自动排序）：默认低对比，hover 才提亮。 */
+.sidebar-head-btn {
+  flex: none; width: 26px; height: 26px;
+  display: grid; place-items: center;
+  border: 1px solid transparent; border-radius: 8px; background: none;
+  color: var(--text-muted); cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.sidebar-head-btn:hover { background: var(--bg-hover); color: var(--text); }
+.sidebar-head-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+/* 对话列表标题右侧的「＋」：品牌色小方钮（新建先选执行端）。 */
 .sidebar-new-btn {
   flex: none; width: 26px; height: 26px;
   display: grid; place-items: center;
@@ -408,6 +414,64 @@ code, pre, .mono { font-family: var(--mono); }
 .sidebar-empty { display: flex; flex-direction: column; align-items: flex-start; gap: calc(8px * var(--sbs)); padding: calc(8px * var(--sbs)) calc(8px * var(--sbs)) calc(4px * var(--sbs)); line-height: 1.6; }
 .sidebar-scroll { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: calc(4px * var(--sbs)); }
 .sidebar-picker { display: flex; flex-direction: column; gap: calc(4px * var(--sbs)); }
+
+/* ---------- 对话列表：项目文件夹树（与移动端抽屉同构，业务逻辑共用 conversationGroups） ---------- */
+.conv-folder { position: relative; display: flex; flex-direction: column; gap: calc(2px * var(--sbs)); }
+.conv-folder-head {
+  position: relative; display: flex; align-items: center;
+  border-radius: var(--radius-sm);
+  transition: background 0.15s, opacity 0.15s;
+}
+.conv-folder-head:hover { background: var(--bg-hover); }
+.conv-folder-head.dragging { opacity: 0.45; }
+.conv-folder-head.drop-before::before,
+.conv-folder-head.drop-after::after {
+  content: ''; position: absolute; left: calc(6px * var(--sbs)); right: calc(6px * var(--sbs));
+  height: 2px; border-radius: 2px; background: var(--brand); pointer-events: none;
+}
+.conv-folder-head.drop-before::before { top: 0; }
+.conv-folder-head.drop-after::after { bottom: 0; }
+/* 展开态文件夹作为 drop-after 目标时，落点线画在整个文件夹底部，而不是标题行底边。 */
+.conv-folder.drop-after::after {
+  content: ''; position: absolute; left: calc(6px * var(--sbs)); right: calc(6px * var(--sbs));
+  bottom: 0; height: 2px; border-radius: 2px; background: var(--brand); pointer-events: none;
+}
+/* 含当前打开对话且折叠时给浅品牌底色，便于定位当前对话在哪一夹。 */
+.conv-folder-head.has-active:not(.open) { background: var(--brand-soft); }
+.conv-folder-head.has-active:not(.open) .conv-folder-name { color: var(--text); }
+.conv-folder-toggle {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: calc(6px * var(--sbs));
+  padding: calc(5px * var(--sbs)) calc(6px * var(--sbs));
+  border: none; background: none; color: var(--text-muted);
+  font: inherit; font-size: calc(12px * var(--sbs)); font-weight: 600;
+  text-align: left; cursor: pointer;
+}
+.conv-folder-caret { flex: none; font-size: 9px; color: var(--text-dim); transition: transform 0.15s; }
+.conv-folder-head.open .conv-folder-caret { transform: rotate(90deg); }
+.conv-folder-icon { flex: none; color: var(--text-dim); }
+.conv-folder-head:hover .conv-folder-icon,
+.conv-folder-head.open .conv-folder-icon { color: var(--brand); }
+.conv-folder-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conv-folder-count { flex: none; font-size: calc(10.5px * var(--sbs)); font-weight: 500; color: var(--text-dim); }
+/* 悬停「＋」用固定宽度 + opacity 切换：不会把右侧数字挤得来回跳。 */
+.conv-folder-new {
+  flex: none; width: 22px; height: 22px; margin-right: calc(2px * var(--sbs));
+  display: grid; place-items: center;
+  border: none; border-radius: 6px; background: none;
+  color: var(--brand); cursor: pointer;
+  opacity: 0; pointer-events: none;
+  transition: opacity 0.15s, background 0.15s, color 0.15s;
+}
+.conv-folder-head:hover .conv-folder-new,
+.conv-folder-head:focus-within .conv-folder-new { opacity: 1; pointer-events: auto; }
+.conv-folder-new:hover { background: var(--brand-soft); }
+.conv-folder-new:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+.conv-folder-new:disabled { opacity: 0.4; cursor: default; }
+.conv-folder-items {
+  display: flex; flex-direction: column; gap: calc(2px * var(--sbs));
+  margin-left: calc(10px * var(--sbs)); padding-left: calc(6px * var(--sbs));
+  border-left: 1px solid var(--border);
+}
 
 .sidebar-footer {
   margin-top: auto; padding: calc(8px * var(--sbs)) 0 calc(2px * var(--sbs));
@@ -507,8 +571,7 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .app-shell.collapsed .brand-text,
 .app-shell.collapsed .nav-link .nav-label,
-.app-shell.collapsed .nav-chevron,
-.app-shell.collapsed .nav-item .sidebar-new-btn { display: none; }
+.app-shell.collapsed .nav-chevron { display: none; }
 /* 菜单栏折叠成图标列时，下半部分的对话列表一并收起（68px 放不下）。 */
 .app-shell.collapsed .sidebar-conversations { display: none; }
 /* 折叠态的导航图标：行距放大（呼吸感），图标 hover 弹大一档，名字气泡从右侧滑入。

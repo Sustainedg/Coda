@@ -222,7 +222,15 @@ async def list_reusable_conversations(
         "items": [
             # 带出绑定的执行端：前端复用空对话前要确认「执行端也一样」，
             # 绑在别的设备上的空对话不能挪过来（那会把「在哪台机器上干活」弄错）。
-            {"id": row.id, "title": row.title, "message_count": 0, "device_id": row.device_id}
+            # 同时带出工作目录：项目文件夹内新建不能误复用「默认」文件夹里的空对话，
+            # 普通新建也不能误复用项目里的空对话。
+            {
+                "id": row.id,
+                "title": row.title,
+                "message_count": 0,
+                "device_id": row.device_id,
+                "workspace_dir": row.workspace_dir,
+            }
             for row in rows
         ]
     }

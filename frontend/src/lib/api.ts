@@ -18,7 +18,8 @@ import type {
   McpRoutePair, McpRoutePreviewRead,
   ReusableConversation,
   KernelNetwork,
-  McpServerDetail, McpServerPayload, Overview, ProvisionEvent, RuntimeAuth, RuntimeLatest, Skill, UpdateEvent, UpdateStatus,
+  McpServerDetail, McpServerPayload, Overview, ProvisionEvent, RuntimeAuth, RuntimeLatest, Skill, UpdateConfig,
+  UpdateConfigSavePayload, UpdateEvent, UpdateStatus,
   ProvisionJobInfo,
   MarketInstallInput,
   MarketInstallResult,
@@ -308,6 +309,10 @@ export const api = {
   /** 「设置 → 关于」的版本更新：检测（GitHub Release）、本地状态。 */
   updateCheck: () => request<UpdateStatus>('/api/update/check'),
   updateStatus: () => request<UpdateStatus>('/api/update/status'),
+  /** 「更新设置」的配置读写（管理员）：备用高速更新源 + 可选 GitHub Token。 */
+  updateConfig: () => request<UpdateConfig>('/api/update/config'),
+  saveUpdateConfig: (body: UpdateConfigSavePayload) =>
+    request<UpdateConfig>('/api/update/config', { method: 'PUT', body: JSON.stringify(body) }),
 
   // --- WebDAV 备份（管理员） -----------------------------------------------
   backupConfig: () => request<BackupConfigView>('/api/backup/config'),

@@ -60,6 +60,13 @@ interface DesktopUpdateState {
   error: string | null;
 }
 
+/** 与 `main/updater.ts` 的 DesktopUpdateConfig 保持一致（preload 不能 import 主进程模块）。 */
+interface DesktopUpdateConfig {
+  update_base_url: string | null;
+  source: 'settings' | 'env' | 'builtin' | 'none';
+  env_override: boolean;
+}
+
 /** 与 `main/connections.ts` 的公开类型保持一致（preload 不能 import 主进程模块）。 */
 interface ConnectionProfile {
   id: string;
@@ -169,6 +176,15 @@ contextBridge.exposeInMainWorld('codaDesktop', {
           check: (): Promise<DesktopUpdateState> => ipcRenderer.invoke('desktop-update:check'),
           /** 下载完成后重启安装（等价于托盘弹窗里的「立即重启安装」）。 */
           install: (): Promise<void> => ipcRenderer.invoke('desktop-update:install'),
+          /** 读取当前更新源配置（本机页面专用；被拒时返回 { error }）。 */
+          getConfig: (): Promise<DesktopUpdateConfig | { error: string }> =>
+            ipcRenderer.invoke('desktop-update:get-config'),
+          /** 保存更新源配置；成功返回最新配置，校验失败返回中文错误。 */
+          setConfig: (input: {
+            update_base_url: string | null;
+          }): Promise<
+            { ok: true; config: DesktopUpdateConfig } | { ok: false; error: string }
+          > => ipcRenderer.invoke('desktop-update:set-config', input),
           /** 订阅状态变化；返回取消订阅函数。 */
           onState: (callback: (state: DesktopUpdateState) => void): (() => void) => {
             const listener = (

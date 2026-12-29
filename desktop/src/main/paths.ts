@@ -30,6 +30,8 @@ interface ShellSettings {
   dataDir?: string;
   /** 是否允许局域网访问本机后端（远端把对话派发到本机执行）。 */
   lanAccess?: boolean;
+  /** 用户自定义的 Cloudflare R2 / 静态备用更新源基址（留空使用内置默认）。 */
+  updateBaseUrl?: string;
 }
 
 /**
@@ -53,10 +55,13 @@ function readShellSettings(): ShellSettings {
     const parsed = JSON.parse(text) as unknown;
     if (!parsed || typeof parsed !== 'object') return {};
     // 文件是用户可改的：字段类型不对就当没配，别让一个手滑的 JSON 拦住启动。
-    const value = parsed as { dataDir?: unknown; lanAccess?: unknown };
+    const value = parsed as { dataDir?: unknown; lanAccess?: unknown; updateBaseUrl?: unknown };
     const result: ShellSettings = {};
     if (typeof value.dataDir === 'string') result.dataDir = value.dataDir;
     if (value.lanAccess === true) result.lanAccess = true;
+    if (typeof value.updateBaseUrl === 'string' && value.updateBaseUrl.trim()) {
+      result.updateBaseUrl = value.updateBaseUrl.trim();
+    }
     return result;
   } catch {
     return {};
@@ -79,6 +84,26 @@ export function saveLanAccess(enabled: boolean): void {
   const settings = readShellSettings();
   if (enabled) settings.lanAccess = true;
   else delete settings.lanAccess;
+  const file = shellSettingsPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`, {
+    encoding: 'utf-8',
+    mode: 0o600,
+  });
+}
+
+/** 本机保存的备用更新源地址；未配置或为空串时返回 null。 */
+export function desktopUpdateBaseUrl(): string | null {
+  const saved = (readShellSettings().updateBaseUrl ?? '').trim();
+  return saved || null;
+}
+
+/** 保存备用更新源地址；传 null / 空串表示清除自定义项、回退到默认策略。 */
+export function saveDesktopUpdateBaseUrl(url: string | null): void {
+  const settings = readShellSettings();
+  const value = (url ?? '').trim();
+  if (value) settings.updateBaseUrl = value;
+  else delete settings.updateBaseUrl;
   const file = shellSettingsPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`, {

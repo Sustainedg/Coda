@@ -278,3 +278,26 @@ jobs:
           fi
           gh release upload "$ROLLING" dist/* --clobber
           echo "✓ 已刷新滚动 Release：$ROLLING"
+
+      # Cloudflare R2 同步：仅在仓库 Secrets 配齐 4 个 R2 凭据时执行；
+      # 未配置时只输出一行提示并跳过，绝不阻断已有 GitHub 发布。
+      # 凭据只通过 env 传给脚本，严禁 echo / 打印任何密钥值。
+      - name: 同步桌面端产物到 Cloudflare R2
+        env:
+          CODA_R2_ENDPOINT: ${{ secrets.CODA_R2_ENDPOINT }}
+          CODA_R2_BUCKET: ${{ secrets.CODA_R2_BUCKET }}
+          CODA_R2_ACCESS_KEY_ID: ${{ secrets.CODA_R2_ACCESS_KEY_ID }}
+          CODA_R2_SECRET_ACCESS_KEY: ${{ secrets.CODA_R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CODA_R2_ENDPOINT:-}" ] || [ -z "${CODA_R2_BUCKET:-}" ] || \
+             [ -z "${CODA_R2_ACCESS_KEY_ID:-}" ] || [ -z "${CODA_R2_SECRET_ACCESS_KEY:-}" ]; then
+            echo "未配置 Cloudflare R2 发布凭据（CODA_R2_ENDPOINT / CODA_R2_BUCKET / CODA_R2_ACCESS_KEY_ID / CODA_R2_SECRET_ACCESS_KEY），跳过 R2 同步"
+            exit 0
+          fi
+          if [ ! -f scripts/publish_r2.sh ]; then
+            echo "✗ 缺少 scripts/publish_r2.sh，无法同步桌面端产物到 Cloudflare R2" >&2
+            exit 1
+          fi
+          bash scripts/publish_r2.sh desktop dist
+          echo "✓ 已同步桌面端产物到 Cloudflare R2"

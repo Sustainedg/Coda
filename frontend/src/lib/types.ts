@@ -1459,6 +1459,35 @@ export interface UpdateStatus {
   pending_restart: { action: string; version: string; from_version: string; at: number } | null
 }
 
+/** 更新源 / GitHub Token 的来源：界面自定义设置 / 环境变量 / 官方内置默认 / 未配置。 */
+export type UpdateConfigSource = 'settings' | 'env' | 'builtin' | 'none'
+
+/** `GET /api/update/config` 的返回（永不包含明文 Token）。 */
+export interface UpdateConfig {
+  /** 当前生效的备用更新源基址（未配置时为 null） */
+  r2_base_url: string | null
+  r2_source: UpdateConfigSource
+  /** 官方内置默认基址（域名就绪后由后端填入；未填为 null） */
+  default_r2_base_url: string | null
+  /** 选源策略：github_first（默认）/ r2_first / race */
+  strategy: string
+  github_token_configured: boolean
+  /** Token 掩码（如 ghp_…9f2c）；未配置时为 null */
+  github_token_masked: string | null
+  github_token_source: UpdateConfigSource
+  has_custom_sources: boolean
+}
+
+/** `PUT /api/update/config` 的请求体：未传字段保持不动。 */
+export interface UpdateConfigSavePayload {
+  /** 传 null / 空串 = 清除自定义配置，回退默认 */
+  r2_base_url?: string | null
+  /** 非空 = 设置新 Token；空串且未清除时后端保持原值不变 */
+  github_token?: string | null
+  /** 显式清除已保存的 Token */
+  clear_github_token?: boolean
+}
+
 /** 一键更新 / 回滚的 SSE 事件（`update.*` 信封，见 `api/update.py`）。 */
 export type UpdateEvent =
   | { type: 'update.started'; current: string }
@@ -1494,12 +1523,27 @@ export interface DesktopUpdateState {
   error: string | null
 }
 
+/** 桌面壳更新源配置（preload 的 `desktop-update:get-config` 返回形状）。 */
+export interface DesktopUpdateConfig {
+  /** 当前生效的备用更新源基址（未配置时为 null） */
+  update_base_url: string | null
+  source: UpdateConfigSource
+  /** 是否由环境变量 CODA_DESKTOP_UPDATE_URL 接管（此时界面不让改） */
+  env_override: boolean
+}
+
 /** preload 暴露的壳更新 API（`window.codaDesktop.updates`）。 */
 export interface DesktopUpdateBridge {
   status: () => Promise<DesktopUpdateState>
   check: () => Promise<DesktopUpdateState>
   install: () => Promise<void>
   onState: (callback: (state: DesktopUpdateState) => void) => () => void
+  getConfig: () => Promise<DesktopUpdateConfig | { error: string }>
+  setConfig: (input: { update_base_url: string | null }) => Promise<{
+    ok?: boolean
+    error?: string
+    config?: DesktopUpdateConfig
+  }>
 }
 
 /** 数据目录是谁定的：默认 / 设置页自选 / 环境变量 / 默认位置不可写后的回退。 */

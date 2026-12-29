@@ -1199,10 +1199,15 @@ im_chats(id, connection_id→im_connections, chat_key, kind(direct|group), title
 | 换掉存储（SQLite→Postgres） | 只改 `settings.database_url` 与 `db.py` |
 | 发布一个新版本 | 改 `backend/app/__init__.py` 的 `__version__`（唯一版本源；**只在公开发版时递增**，日常提交不动）→ 提交 → `bash scripts/release.sh`（构建前端、打 tar.gz、`gh release create`）；运行端在「设置 → 关于」一键更新 |
 
-### 8.1 平台自更新（版本级 · GitHub Release）
+### 8.1 平台自更新（版本级 · GitHub 优先测速 + Cloudflare R2 自适应）
 
-「设置 → 关于」的检测更新吃的是 **GitHub Release**，不是 main 分支 —— 版本级发布才构成
-一次更新，日常 commit 不算。两种部署形态：
+「设置 → 关于」的检测更新吃的是**版本发布**（GitHub Release / R2 静态清单），不是 main 分支
+—— 版本级发布才构成一次更新，日常 commit 不算。默认策略 `github_first`（省钱自适应）：
+先对 GitHub 做短预算探测（总超时 3s、延迟阈值 1500ms）；**快速稳定时直接用 GitHub，全程
+0 次请求 R2**；慢 / 超时 / 403 限流 / 连接失败时自动切 Cloudflare R2 并把 GitHub 记入内存
+不稳冷却（默认 10 分钟）；GitHub 偏慢但拿到有效结果、而 R2 也挂时兜底复用慢 GitHub 结果。
+另支持 `r2_first` / `race` 策略；未配置 R2 时只走 GitHub 完整预算（20s），与既有行为一致。
+两种部署形态：
 
 - **托管模式**（Docker / 任意进程管理器）：`releases/` 下按版本各占一个子目录，
   `current` 软链指向正在运行的版本。更新 = 下载 Release 产物包（`coda.tar.gz`，
@@ -1214,16 +1219,44 @@ im_chats(id, connection_id→im_connections, chat_key, kind(direct|group), title
   运行的代码本身，开发机上由 git 管。
 
 ```
-GitHub Release ──/releases/latest──▶ app/selfupdate.check_latest()   （代理走 platform_settings.proxy_url）
-        │
-        └─/coda.tar.gz（+.sha256）─▶ install_release()：下载 → 校验 → 安全解压（防穿越/跳链接）
-                                            → releases/<版本>/ → 原子切 current → os.execv 重启
+GitHub（Web Redirect 302 免 API / REST ETag 304 / 可选加密 Token）
+   │ 快速（3s / 1500ms）→ 直接用 GitHub（0 次 R2 请求）
+   │ 慢 / 超时 / 403 → 冷却 10 分钟，切 Cloudflare R2 latest.json
+   ▼
+SourceManager（app/update_sources.py）：检测选源 → 流式下载（分块 / 体积上限 / 5s·128KB/s 低速守卫）
+   │ 主源下载失败或龟速 → 延迟解析备用源同版本（版本一致 + sha256 冲突拦截）
+   ▼
+check_latest() / install_release()（app/selfupdate.py）：下载 → 安全解压（防穿越/跳链接）
+   → releases/<版本>/ → 原子切 current → os.execv 重启
 界面（关于页 UpdatePanel）：SSE 收 update.* 事件 → 轮询 /api/health 等版本号变化 → 整页重载
 ```
 
-实现在 `app/selfupdate.py`（叶子模块：标准库 + httpx + settings，不碰数据库以外的层），
-路由在 `api/update.py`（`update.*` SSE 信封是本模块自有的，不属于适配器事件协议）。
-发布侧 `scripts/release.sh`；Docker 形态 `docker/Dockerfile` + `docker/entrypoint.sh`。
+GitHub 去 API 403 三重防线：Web Redirect 免 API 探测（默认主通道）、REST API `ETag` /
+`If-None-Match` 304 缓存、`resolve_sha256` 走版本内 `sha256_candidates` / 正文 / 产物
+`.sha256`（不再打 tags API）；可选 GitHub Token 只经 `security` 加密入库、掩码回传、仅发往
+GitHub API 主机，绝不发给 R2。
+静态清单（`latest.json` / `coda-release.json` v1）字段扁平：
+`schema/version/tag/title/notes/published_at/asset_name/asset_size/sha256/asset_url/sha256_url`；
+`sha256` 必填、`asset_size` 正整数且不超过 `MAX_ARCHIVE_BYTES`，相对地址按清单 URL 解析。
+`app/update_manifest.py` 提供规范化 JSON 与可选 Ed25519 签名校验（`scripts/update_signing.py`
+为可选安全增强，非日常发布必需）。
+配置层 `app/update_config.py`：`PlatformSetting（界面保存） > 环境变量 > 内置默认`；代理直接
+读 `PlatformSetting.proxy_url`（无 `api.system` 反向导入）；新增 `GET/PUT /api/update/config`
+（管理员，Token 只回掩码、非法值 422 不落盘、保存后清理 ETag 缓存与冷却）。配置隐藏：
+`/api/update/check`、`/api/update/status` 与 `Release.to_dict()` 不返回 `source_id` /
+`candidates` / `asset_url` 等内部调度字段；面向用户的错误文案不带源地址。
+实现在 `app/update_sources.py` + `app/update_config.py` + `app/selfupdate.py`（叶子层，不 import
+`app.api.*` / `app.runtime.*`），路由在 `api/update.py`（`update.*` SSE 信封是本模块自有的，
+不属于适配器事件协议）。
+发布侧 `scripts/release.sh` 生成 `coda-release.json`（随 GitHub Release 上传）与 `latest.json`，
+若配置 `CODA_R2_ENDPOINT` / `CODA_R2_BUCKET`（及访问密钥）则调用 `scripts/publish_r2.sh server`
+先传不可变 `V<版本>/coda.tar.gz(.sha256)` / `coda-release.json`，最后覆盖 `latest.json`；
+`latest.json` / `latest*.yml` 用 `no-cache, no-store, must-revalidate`，不可变产物长缓存
+`immutable`。`.github/workflows/desktop.yml` publish job 在滚动 Release 后以同样顺序把桌面安装包
+与 `latest*.yml` 同步到 R2 `desktop-latest/`（未配置 Secrets 自动跳过）。桌面端 `electron-updater`
+先 3s / 1500ms 探针测 GitHub 健康度（快速走 GitHub、不稳切 R2，10 分钟冷却，失败自动回退）；
+网页端 / 桌面端 / 移动端「更新设置」支持备用源地址与可选 GitHub Token。
+Docker 形态 `docker/Dockerfile` + `docker/entrypoint.sh`（空卷 bootstrap 本期仍单源，不变）。
 **源码在构建时打进镜像**（`/image-app`），`/app` 卷只存版本目录与 venv：空卷首启直接用
 镜像自带代码落一个版本，即「构建什么就运行什么」；`CODA_FETCH_RELEASE_ON_EMPTY=1`
 才恢复「空卷先联网拉最新 Release」的旧行为。后续升级统一走上面的更新机制。

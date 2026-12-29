@@ -2,7 +2,7 @@
 
 服务对象是 **Docker / 网页部署**：桌面端的更新由 Electron 壳的完整安装包通道接管，
 不再经过这里（见 ``desktop/src/main/updater.ts``）。
-界面入口在「设置 → 关于」：检测更新（查 GitHub 最新 Release）→ 更新（下载、解压、
+界面入口在「设置 → 关于」：检测更新（查更新源最新版本）→ 更新（下载、解压、
 切指针、原地重启）。本层保持薄：动作全在 :mod:`app.selfupdate`，这里只做状态码
 翻与 SSE 封装。
 
@@ -19,8 +19,9 @@ from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
-from .. import __version__, selfupdate
+from .. import __version__, selfupdate, update_config, update_sources
 from ..selfupdate import SelfUpdateError
 from .auth import require_admin
 
@@ -40,9 +41,41 @@ def _line(payload: dict[str, Any]) -> bytes:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
 
 
+class UpdateConfigPayload(BaseModel):
+    """更新设置保存请求：未传字段保持不动，显式传空用于清除。"""
+
+    r2_base_url: str | None = None
+    github_token: str | None = None
+    clear_github_token: bool = False
+
+
+@router.get("/config")
+async def get_update_config() -> dict:
+    """读取当前生效的更新配置（永不返回明文 Token）。"""
+    cfg = await update_config.read_effective_config()
+    return update_config.config_view(cfg)
+
+
+@router.put("/config")
+async def put_update_config(payload: UpdateConfigPayload) -> dict:
+    """保存更新配置：先全量校验，非法返回 422 且不落盘；保存后清理进程内缓存。"""
+    fields = payload.model_fields_set
+    kwargs: dict[str, Any] = {"clear_github_token": payload.clear_github_token}
+    if "r2_base_url" in fields:
+        kwargs["r2_base_url"] = payload.r2_base_url
+    if "github_token" in fields:
+        kwargs["github_token"] = payload.github_token
+    try:
+        cfg = await update_config.save_update_config(**kwargs)
+    except update_config.UpdateConfigError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    update_sources.reset_update_state()
+    return update_config.config_view(cfg)
+
+
 @router.get("/check")
 async def check() -> dict:
-    """检测 GitHub 最新 Release；返回更新面板要的完整状态。"""
+    """检测最新版本；返回更新面板要的完整状态（不携带任何源诊断信息）。"""
     try:
         release = await selfupdate.check_latest()
     except SelfUpdateError as exc:
@@ -68,7 +101,12 @@ async def install() -> StreamingResponse:
                 return
             release = await selfupdate.check_latest()
             if release is None:
-                yield _line(_event("error", message="最新 Release 不是版本发布（缺 tag 或产物包），无法安装"))
+                yield _line(
+                    _event(
+                        "error",
+                        message="更新源没有可安装的版本（缺 tag 或产物包），无法安装",
+                    )
+                )
                 return
             if selfupdate.version_eq(release.version, __version__):
                 yield _line(_event("error", message=f"{release.version} 就是当前版本，无需更新"))
@@ -120,7 +158,7 @@ async def rollback() -> StreamingResponse:
 
 @router.get("/status")
 async def update_status() -> dict:
-    """本地状态（不查 GitHub）：模式、已装版本、可否回滚、上次重启记录。"""
+    """本地状态（不查更新源）：模式、已装版本、可否回滚、上次重启记录。"""
     try:
         return selfupdate.status()
     except Exception as exc:  # noqa: BLE001 - 状态接口不该 500

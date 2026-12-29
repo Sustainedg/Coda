@@ -55,3 +55,6 @@ npm-debug.log*
 # 交互原型沙盘（device-hub / device-entry-design 等）：本地演示用的独立服务，
 # 不参与主工程构建与发布，留在本机即可
 /demo/
+
+# 可选更新清单签名脚本的本地输出目录（不进仓库）
+/dist-publish/

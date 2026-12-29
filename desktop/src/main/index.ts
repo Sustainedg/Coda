@@ -687,7 +687,7 @@ async function main(): Promise<void> {
     onSwitchLocal: switchToLocal,
   });
   // 「设置 → 关于」的更新入口：与托盘菜单共用 electron-updater（下载完整安装包）
-  registerUpdateIpc();
+  registerUpdateIpc(() => backendPort);
 
   if (smokeMode) {
     // 不建窗口；只给整条链路一个总时限（依赖安装 + 首启可能花几分钟）

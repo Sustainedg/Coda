@@ -2873,6 +2873,16 @@ code, pre, .mono { font-family: var(--mono); }
 .m-update-toggle-title { display: block; font-size: 14px; font-weight: 600; color: var(--text); }
 .m-update-toggle-sub { display: block; font-size: 12px; line-height: 1.5; color: var(--text-dim); }
 .m-update-toggle input[type='checkbox'] { flex: none; width: 20px; height: 20px; accent-color: var(--brand); cursor: pointer; }
+/* 更新设置弹层的新增分区（备用更新源 / GitHub Token）：标题 + 说明 + 输入框 */
+.m-update-section {
+  display: flex; flex-direction: column; gap: 8px;
+  padding-top: 12px; border-top: 1px solid var(--border);
+}
+.m-update-section-title { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.m-update-desc { margin: 0; font-size: 12.5px; line-height: 1.6; color: var(--text-dim); }
+.m-update-source { font-size: 12px; line-height: 1.5; color: var(--text-muted); }
+.m-update-token-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.m-update-token-row .m-update-source { flex: 1; min-width: 180px; }
 
 @media (prefers-reduced-motion: reduce) {
   .m-update-progress,

@@ -1,4 +1,4 @@
-"""平台自更新：从 GitHub Release 检测、安装新版本，并原地重启进程。
+"""平台自更新：从多个更新源检测、安装新版本，并原地重启进程。
 
 部署形态只有两种，本模块对两种都成立：
 
@@ -10,56 +10,59 @@
 * **源码模式**（开发者直接在仓库里跑，没有 ``current`` 指针）：更新只检测不安装
   ——升级要动正在运行的代码本身，开发机上由 git 管，一键更新没有意义。
 
-版本级更新的口径：**只有 GitHub Release（tag 名去掉 ``v`` 前缀后等于
-``__version__``）才算一个版本**，main 上的日常 commit 不构成更新。产物包是
-``release.sh`` 打的 tar.gz（backend/ 源码 + 预构建 frontend/dist + requirements.txt），
-随 Release 附 SHA256 校验值。
+版本级更新的口径：**只有版本发布（tag 名去掉 ``v`` 前缀后等于 ``__version__``）
+才算一个版本**，main 上的日常 commit 不构成更新。产物包是 ``release.sh`` 打的
+tar.gz（backend/ 源码 + 预构建 frontend/dist + requirements.txt），随发布附
+SHA256 校验值。检测默认采用 GitHub 优先测速（3s / 1500ms）：GitHub 快速稳定时直接走
+GitHub，慢 / 超时 / 403 时自动切 R2 静态清单源并冷却；下载采用流式分块读取与低速 /
+断流守卫，必要时延迟回退到备用源同版本包。
 
 发布地址、代理注入与 ``runtime/provisioning.py`` 同一套：GitHub 不是每个环境都直连
 得通，代理设置（``platform_settings.proxy_url``）对更新生效。
 
 回滚：``releases/`` 里保留历史版本，回滚 = 指针切回旧目录 + 同样 ``execv`` 重启。
-它是叶子模块：只依赖标准库、``httpx`` 与 ``settings``，不认识数据库以外的任何层。
+它是叶子模块：只依赖标准库、``httpx``、``settings``、``update_sources`` 与
+``update_manifest``，不认识数据库以外的任何层。
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import io
 import json
 import logging
 import os
-import re
 import shutil
 import sys
 import tarfile
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from . import __version__
+from . import update_config
 from .settings import get_settings
+from .update_sources import (
+    CHECK_TIMEOUT,
+    DEFAULT_API_BASE,
+    DEFAULT_REPO,
+    MAX_ARCHIVE_BYTES,
+    Release,
+    SelfUpdateError,
+    SourceManager,
+    _extract_sha256_from_notes,
+    _normalize_version,
+    _version_sort_key,
+    parse_release,
+    version_eq,
+    version_gt,
+)
 
 logger = logging.getLogger("coda.selfupdate")
-
-#: 默认仓库。私有部署可用 ``CODA_UPDATE_REPO`` 指到自己的 fork（owner/repo）。
-DEFAULT_REPO = "Sustainedg/Coda"
-
-#: GitHub API 基址。自建 GitHub Enterprise 可换 ``CODA_UPDATE_GITHUB_API``。
-DEFAULT_API_BASE = "https://api.github.com"
-
-#: 一次检测 / 下载请求的预算。检测是小请求，下载的读超时放宽（大包在慢链路上要跑几分钟）。
-CHECK_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
-DOWNLOAD_TIMEOUT = httpx.Timeout(600.0, connect=10.0, read=120.0)
-
-#: 产物包体积上限：backend 源码 + dist 也就几十 MB，给三倍余量防失控下载。
-MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 
 #: 解压出的文件数上限（与 skillhub 同一档安全约束）。
 MAX_ARCHIVE_FILES = 20_000
@@ -68,44 +71,10 @@ MAX_ARCHIVE_FILES = 20_000
 #: main.py 必须在：缺了它新版本起不来（execv 后直接 Error loading ASGI app）。
 _PAYLOAD_MARKERS = ("backend/app/__init__.py", "backend/app/main.py", "frontend/dist/index.html")
 
-#: 下载产物包时优先选的文件名（release.sh 打包固定的名字），找不到再按扩展名兜底。
-_ASSET_NAME = "coda.tar.gz"
-
-#: 版本号里允许的字符（tag 形如 v0.44 / V0.44，目录名要拿它拼，不能放任任意串）。
-_VERSION_RE = re.compile(r"^[vV]\d+(?:\.\d+)*$")
-
 #: 更新锁：install/rollback 是“改磁盘 + 重启进程”的长动作，同一时刻只允许一个。
 _lock = asyncio.Lock()
 #: 正在进行中的动作描述（界面上展示“正在安装 V0.44…”用）。
 _busy: str | None = None
-
-
-class SelfUpdateError(Exception):
-    """自更新失败。message 面向用户，可直接透传到界面。"""
-
-
-@dataclass(frozen=True)
-class Release:
-    """一个 GitHub Release 的可安装摘要。"""
-
-    tag: str
-    version: str
-    title: str
-    notes: str
-    published_at: str
-    asset_url: str
-    asset_size: int
-    sha256: str | None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "tag": self.tag,
-            "version": self.version,
-            "title": self.title,
-            "notes": self.notes,
-            "published_at": self.published_at,
-            "asset_size": self.asset_size,
-        }
 
 
 def repo_slug() -> str:
@@ -116,82 +85,6 @@ def repo_slug() -> str:
 def api_base() -> str:
     """GitHub API 基址（无末尾斜杠）。"""
     return (get_settings().update_github_api or DEFAULT_API_BASE).rstrip("/")
-
-
-async def _client_kwargs() -> dict[str, Any]:
-    """httpx 客户端参数：走设置里的代理（与内核安装/更新同一套出口）。"""
-    kwargs: dict[str, Any] = {"follow_redirects": True}
-    # 运行在测试里时拿不到数据库里的代理设置，保持直连即可
-    from .api.system import get_proxy_url  # 局部导入避免环：api → 本模块 → api
-
-    try:
-        proxy = await get_proxy_url()
-    except Exception:  # noqa: BLE001 - 测试 / 数据库未就绪时按无代理处理
-        proxy = None
-    if proxy:
-        kwargs["proxy"] = proxy
-    return kwargs
-
-
-def _normalize_version(tag: str) -> str | None:
-    """tag → 本项目口径的版本号（``v0.44`` → ``V0.44``）；不是版本 tag 则 None。
-
-    项目的 ``__version__`` 形如 ``V0.43``（大写 V + 数字），发版 tag 用 ``v0.44``；
-    两种写法都认，统一成大写 V 前缀再比较，发版时就不必纠结大小写。
-    """
-    if not _VERSION_RE.match(tag or ""):
-        return None
-    return f"V{tag[1:]}"
-
-
-def _fetch_dict(data: dict[str, Any], key: str) -> str:
-    """从 Release JSON 里取字符串字段（缺了给空串，调用方自己决定是否可用）。"""
-    value = data.get(key)
-    return value if isinstance(value, str) else ""
-
-
-def parse_release(data: dict[str, Any]) -> Release | None:
-    """把 GitHub Release JSON 翻成 :class:`Release`；不是版本 tag 或没有产物包则 None。
-
-    SHA256 从两个地方找：资产名 ``coda.tar.gz.sha256`` 的内容，或 Release 正文里
-    ``sha256: <hex>`` 行 —— ``release.sh`` 两处都会写，先到先得。
-    """
-    tag = _fetch_dict(data, "tag_name")
-    version = _normalize_version(tag)
-    if version is None:
-        return None
-    assets = data.get("assets")
-    if not isinstance(assets, list):
-        return None
-    target = None
-    for item in assets:
-        if not isinstance(item, dict):
-            continue
-        if _fetch_dict(item, "name") == _ASSET_NAME:
-            target = item
-    if target is None:
-        return None
-    size = target.get("size")
-    return Release(
-        tag=tag,
-        version=version,
-        title=_fetch_dict(data, "name") or tag,
-        notes=_fetch_dict(data, "body"),
-        published_at=_fetch_dict(data, "published_at"),
-        asset_url=_fetch_dict(target, "browser_download_url"),
-        asset_size=size if isinstance(size, int) else 0,
-        sha256=None,  # 校验值单独取（要下载 .sha256 资产或解析正文，见 _resolve_sha256）
-    )
-
-
-def _extract_sha256_from_notes(notes: str) -> str | None:
-    """从 Release 正文里找 ``sha256: <64 位 hex>``。
-
-    ``release.sh`` 把校验值写成正文里的一行（冒号中英文都认、大小写都认）；
-    找不到返回 None —— 没有校验值时安装照常进行，只是跳过校验。
-    """
-    match = re.search(r"sha256\s*[:：]\s*([0-9a-fA-F]{64})", (notes or ""), re.IGNORECASE)
-    return match.group(1).lower() if match else None
 
 
 def _app_root() -> Path:
@@ -255,30 +148,6 @@ def installed_versions() -> list[str]:
     return sorted(versions, key=_version_sort_key, reverse=True)
 
 
-def _version_sort_key(version: str) -> tuple[int, ...]:
-    """``V0.43`` → ``(0, 43)``、``V0.1.1`` → ``(0, 1, 1)``，用于版本排序。
-
-    按语义化版本逐段比较，但**缺失的段补 0**：``V0.44`` 与 ``V0.44.0`` 视为同一个版本。
-    不补 0 的话 ``(0, 44) < (0, 44, 0)``，同一个版本会被判成「旧版」，更新器会反复
-    提示有新版却装不上。
-
-    注意：``V0.1.1`` 的数值小于 ``V0.11``（第二段 1 < 11），这是语义化版本的既定规则。
-    """
-    parts = [int(part) for part in version.lstrip("vV").split(".")]
-    # 去掉末尾的 0 段，让 V0.44 与 V0.44.0 得到同一个键；全是 0 时保留一段。
-    while len(parts) > 1 and parts[-1] == 0:
-        parts.pop()
-    return tuple(parts)
-
-
-def version_gt(a: str, b: str) -> bool:
-    return _version_sort_key(a) > _version_sort_key(b)
-
-
-def version_eq(a: str, b: str) -> bool:
-    return _version_sort_key(a) == _version_sort_key(b)
-
-
 def deployment_mode() -> str:
     """当前部署形态：``managed``（托管，可一键更新）/ ``source``（源码，只检测）。"""
     return "managed" if managed_root() is not None else "source"
@@ -303,91 +172,10 @@ def restart_command() -> list[str]:
 
 
 async def check_latest(*, client: httpx.AsyncClient | None = None) -> Release | None:
-    """查询 GitHub 最新 Release；网络失败抛 :class:`SelfUpdateError`。
-
-    返回 None 表示“最新 Release 不是版本发布”（tag 不是版本号）；
-    版本 tag 存在但产物缺失时抛错，避免把发布事故伪装成“没有新版”。
-    """
-    url = f"{api_base()}/repos/{repo_slug()}/releases/latest"
-    kwargs = await _client_kwargs() if client is None else {}
-    try:
-        if client is not None:
-            response = await client.get(url)
-        else:
-            async with httpx.AsyncClient(timeout=CHECK_TIMEOUT, **kwargs) as http:
-                response = await http.get(url)
-        if response.status_code == 404:
-            raise SelfUpdateError("发布仓库还没有任何 Release（先去 GitHub 上发一个版本）")
-        response.raise_for_status()
-        data = response.json()
-    except httpx.HTTPError as exc:
-        raise SelfUpdateError(f"访问 GitHub 失败：{exc}") from None
-    if not isinstance(data, dict):
-        raise SelfUpdateError("GitHub 返回了意外的数据结构")
-    release = parse_release(data)
-    if release is None:
-        # 版本 tag 已经发出来、却没有 coda.tar.gz，说明发布只完成了一半。
-        # 此时返回 None 会让界面看起来“没有新版”，把发布事故伪装成已是最新；
-        # 直接报出缺什么，用户与维护者都能立刻定位。
-        tag = _fetch_dict(data, "tag_name")
-        if _normalize_version(tag):
-            raise SelfUpdateError(
-                f"最新 Release {tag} 缺少 {_ASSET_NAME}（或产物名不正确），可能发布尚未完成；"
-                "请维护者补传更新包与 .sha256 后再检测"
-            )
-    return release
-
-
-async def _resolve_sha256(release: Release, *, client: httpx.AsyncClient | None) -> str | None:
-    """取产物包的 SHA256：先下载 ``.sha256`` 资产，没有再解析正文。"""
-    url = f"{api_base()}/repos/{repo_slug()}/releases/tags/{release.tag}"
-    try:
-        if client is not None:
-            response = await client.get(url)
-        else:
-            async with httpx.AsyncClient(timeout=CHECK_TIMEOUT, **await _client_kwargs()) as http:
-                response = await http.get(url)
-        assets = response.json().get("assets", []) if response.status_code == 200 else []
-    except httpx.HTTPError:
-        assets = []
-    for item in assets:
-        if isinstance(item, dict) and item.get("name") == f"{_ASSET_NAME}.sha256":
-            try:
-                download_url = item["browser_download_url"]
-                if client is not None:
-                    content = (await client.get(download_url)).text
-                else:
-                    async with httpx.AsyncClient(timeout=CHECK_TIMEOUT, **await _client_kwargs()) as http:
-                        content = (await http.get(download_url)).text
-                match = re.search(r"[0-9a-fA-F]{64}", content)
-                if match:
-                    return match.group(0).lower()
-            except (httpx.HTTPError, KeyError):
-                continue
-    return _extract_sha256_from_notes(release.notes)
-
-
-async def _download_asset(url: str, expected_sha256: str | None) -> bytes:
-    """下载产物包并校验 SHA256（有校验值时）。"""
-    kwargs = await _client_kwargs()
-    try:
-        async with httpx.AsyncClient(timeout=DOWNLOAD_TIMEOUT, **kwargs) as http:
-            response = await http.get(url)
-            response.raise_for_status()
-    except httpx.HTTPError as exc:
-        raise SelfUpdateError(f"下载更新包失败：{exc}") from None
-    archive = response.content
-    if not archive:
-        raise SelfUpdateError("下载到的更新包是空的")
-    if len(archive) > MAX_ARCHIVE_BYTES:
-        raise SelfUpdateError("更新包体积异常，已拒绝安装")
-    if expected_sha256:
-        digest = hashlib.sha256(archive).hexdigest()
-        if digest != expected_sha256:
-            raise SelfUpdateError(
-                f"更新包校验失败（sha256 不匹配：期望 {expected_sha256[:12]}…，实际 {digest[:12]}…）"
-            )
-    return archive
+    """按当前生效配置探测最新版本（默认 GitHub 优先测速 + R2 自适应切换）。"""
+    cfg = await update_config.read_effective_config()
+    manager = SourceManager(cfg)
+    return await manager.check_latest(client=client)
 
 
 def _safe_extract(archive: bytes, dest: Path) -> None:
@@ -470,8 +258,9 @@ async def _install_locked(release: Release, *, keep: int) -> dict[str, Any]:
         raise SelfUpdateError(f"{release.version} 就是当前正在运行的版本")
 
     logger.info("自更新：开始安装 %s（%s 字节）", release.version, release.asset_size)
-    sha = await _resolve_sha256(release, client=None)
-    archive = await _download_asset(release.asset_url, sha)
+    cfg = await update_config.read_effective_config()
+    manager = SourceManager(cfg)
+    archive = await manager.download_release(release)
 
     # 先落到临时目录、验证通过后原子改名成正式目录：中途失败不留半成品
     tmp_dir = Path(tempfile.mkdtemp(prefix=".update-", dir=root))
@@ -598,7 +387,7 @@ def schedule_restart(delay_seconds: float = 0.8) -> None:
 
 
 def status(current_release: Release | None = None) -> dict[str, Any]:
-    """更新面板的完整状态（检测由调用方先做，结果传进来避免重复请求 GitHub）。"""
+    """更新面板的完整状态（检测由调用方先做，结果传进来避免重复请求更新源）。"""
     managed = managed_root() is not None
     installed = installed_versions()
     pending = None

@@ -744,4 +744,11 @@ curl -s http://127.0.0.1:8010/api/health
 - 部署配置与仓库分离：真实内网地址（代理、图床、网关）只写在部署侧 compose（不入 git），
   仓库模板一律用 `<placeholder>`。镜像源/代理都用环境变量注入，不改代码。
 - 源码模式（仓库里直接跑）：关于页只提示新版本，不给一键更新按钮 —— 升级走 git。
-- 仓库与 API 可用 `CODA_UPDATE_REPO` / `CODA_UPDATE_GITHUB_API` 覆盖（fork / GHE 部署）。
+- 多源更新：默认 `github_first` —— 先以 3s 总超时 / 1500ms 延迟阈值探测 GitHub，快速稳定时
+  直接走 GitHub（0 次 R2 请求），慢 / 超时 / 403 / 下载低速断流自动切 Cloudflare R2 并冷却
+  10 分钟；可选 `CODA_UPDATE_STRATEGY=r2_first|race`。GitHub 去 403：Web Redirect 302 免 API、
+  REST `ETag/304`、不再打 tags API、可选加密 GitHub Token（只发 GitHub API 主机）。
+  R2 基址 `CODA_UPDATE_R2_BASE_URL` / 界面「更新设置」；发布侧 `release.sh` 生成
+  `coda-release.json` + `latest.json`，`scripts/publish_r2.sh server|desktop` 同步（`CODA_R2_*`
+  未配置自动跳过），`.github/workflows/desktop.yml` 同步桌面产物；详见
+  `docs/计划任务/自更新多源架构与R2分发方案.md`。

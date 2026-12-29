@@ -1568,6 +1568,17 @@ code, pre, .mono { font-family: var(--mono); }
   transition: color 0.15s, border-color 0.15s;
 }
 .update-hour-step:hover { color: var(--text); border-color: var(--border-strong); }
+/* 更新设置弹窗的新增分区（备用更新源 / GitHub Token）：标题 + 说明 + 输入框 */
+.update-settings-section {
+  display: flex; flex-direction: column; gap: 8px;
+  padding-top: 12px; border-top: 1px solid var(--border);
+}
+.update-settings-section-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.update-settings-desc { margin: 0; font-size: 12px; line-height: 1.6; color: var(--text-dim); }
+.update-settings-source { font-size: 12px; line-height: 1.5; color: var(--text-muted); }
+.update-settings-hint-inline { font-size: 12px; line-height: 1.5; color: var(--text-dim); }
+.update-settings-token-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.update-settings-token-row .update-settings-source { flex: 1; min-width: 180px; }
 /* 降低动效：动画一律停下（无障碍） */
 @media (prefers-reduced-motion: reduce) {
   .update-card-progress,

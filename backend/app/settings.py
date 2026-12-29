@@ -48,6 +48,25 @@ class Settings(BaseSettings):
     update_repo: str | None = None
     #: GitHub API 基址；GitHub Enterprise 部署可换自己的域名
     update_github_api: str | None = None
+    #: Cloudflare R2 / 静态备用更新源基址（如 https://dl.example.com/coda）；
+    #: 留空用内置默认，设 off/disabled 显式关闭内置 R2
+    update_r2_base_url: str | None = None
+    #: 可选 GitHub Token（只读；仅发往 GitHub API 主机，界面保存时经 security 加密入库）
+    update_github_token: str | None = None
+    #: 选源策略：github_first（默认，GitHub 快速稳定时不请求 R2）/ r2_first / race
+    update_strategy: str = "github_first"
+    #: GitHub 快速探测总超时（秒）；超过即判定不稳并切换备用源
+    update_github_fast_timeout: float = 3.0
+    #: GitHub 视为「快速」的延迟阈值（毫秒）
+    update_github_latency_ms: float = 1500.0
+    #: GitHub 判定不稳后的冷却时长（秒）
+    update_github_cooldown_seconds: float = 600.0
+    #: GitHub 下载最低速度守卫（B/s，持续 5 秒低于该值则中止并切换备用源）
+    update_min_download_bps: int = 131072
+    #: 自更新源表覆盖（JSON 数组）；私有部署 / fork 用，留空时使用内置源表
+    update_sources: str | None = None
+    #: 更新清单验签公钥（逗号分隔 base64）；支持轮换，留空使用内置公钥
+    update_pubkeys: str | None = None
     #: 需要取回对话工作区的图片 URL 前缀（逗号分隔），例如 MCP 网关图床
     #: ``https://img.example.com``。命中前缀的图片会在助手消息落库前下载到
     #: ``generated-images/`` 并改写为相对路径，让对话历史自包含。

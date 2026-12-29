@@ -22,7 +22,6 @@ from .auth import hash_password
 from .devices import service as device_service
 from .models import (
     AgentProfile,
-    ApiKey,
     Conversation,
     Credential,
     Gateway,
@@ -381,7 +380,7 @@ async def backfill_ownership(session: AsyncSession, admin: User) -> None:
     # 否则开启鉴权后非管理员看不到自己的历史用量。
     # 注意 ``usage_pricing``：它的 ``owner_id IS NULL`` 是「平台级」语义，不是老库无主，
 # **不能**回填给管理员，否则全局价会变成管理员私有。
-    for model in (Gateway, AgentProfile, Conversation, Credential, McpServer, UsageRecord, ApiKey):
+    for model in (Gateway, AgentProfile, Conversation, Credential, McpServer, UsageRecord):
         table_name = model.__tablename__  # type: ignore[attr-defined]
         await session.execute(
             # SQLModel 的表名稳定，这里用 text 走原生 SQL 最直接。

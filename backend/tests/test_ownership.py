@@ -26,6 +26,7 @@ from app.auth import pat_hash
 from app.settings import get_settings
 from db_reset import reset_database
 from app.runtime import mcp as mcp_service
+from app.runtime import usage_ledger
 
 
 @pytest_asyncio.fixture
@@ -317,6 +318,7 @@ async def test_usage_only_counts_own_conversations(client):
 
     async with SessionLocal() as session:
         for conv_id, tokens in ((alice_conv["id"], 100), (bob_conv["id"], 7)):
+            conversation = await session.get(Conversation, conv_id)
             session.add(
                 Message(
                     conversation_id=conv_id,
@@ -325,6 +327,19 @@ async def test_usage_only_counts_own_conversations(client):
                     usage={"input_tokens": tokens},
                     created_at=utcnow(),
                 )
+            )
+            # 用量总览只读统一账本：把同样的计数落成账本行（带归属，供按用户过滤）。
+            await usage_ledger.record(
+                session,
+                usage_ledger.build_record(
+                    run_id=f"own-{conv_id}",
+                    request_id=f"own-{conv_id}",
+                    source=usage_ledger.SOURCE_GATEWAY,
+                    counts=usage_ledger.normalize_usage({"input_tokens": tokens}),
+                    owner_id=conversation.owner_id,
+                    conversation_id=conv_id,
+                    agent_profile_id=conversation.agent_profile_id,
+                ),
             )
         await session.commit()
 
@@ -401,6 +416,7 @@ async def test_admin_usage_keeps_totals_but_not_other_conversation_titles(client
     alice_conv = await _create_conversation(client, alice["access_token"], alice_agent["id"])
 
     async with SessionLocal() as session:
+        conversation = await session.get(Conversation, alice_conv["id"])
         session.add(
             Message(
                 conversation_id=alice_conv["id"],
@@ -409,6 +425,18 @@ async def test_admin_usage_keeps_totals_but_not_other_conversation_titles(client
                 usage={"input_tokens": 42},
                 created_at=utcnow(),
             )
+        )
+        await usage_ledger.record(
+            session,
+            usage_ledger.build_record(
+                run_id="admin-usage",
+                request_id="admin-usage",
+                source=usage_ledger.SOURCE_GATEWAY,
+                counts=usage_ledger.normalize_usage({"input_tokens": 42}),
+                owner_id=conversation.owner_id,
+                conversation_id=alice_conv["id"],
+                agent_profile_id=conversation.agent_profile_id,
+            ),
         )
         await session.commit()
 

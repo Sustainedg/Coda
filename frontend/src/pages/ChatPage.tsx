@@ -56,12 +56,13 @@ import type {
   Conversation,
   ConversationDetail,
   ConversationModelOptions,
+  ConversationUsageSummary,
   Message,
   TaskCard,
 } from '../lib/types'
 import { useConversationQueue } from '../lib/useConversationQueue'
 import { sameMessageList, sameTaskCard, useAutoRefresh } from '../lib/useAutoRefresh'
-import { summarizeUsage } from '../lib/usage'
+import { mergeConversationUsage } from '../lib/usage'
 
 interface LiveTurn extends AgentStreamState {
   userText: string
@@ -115,6 +116,8 @@ export function ChatPage() {
 
   const [messages, setMessages] = useState<Message[]>([])
   const [active, setActive] = useState<Conversation | null>(null)
+  /** 整段对话的账本用量（随详情返回）；流式进行中再由前端叠加实时增量。 */
+  const [conversationUsage, setConversationUsage] = useState<ConversationUsageSummary | null>(null)
   /** 任务进度卡片（对话级对象，只读）：随详情返回，按锚点插进消息流 */
   const [taskCard, setTaskCard] = useState<TaskCard | null>(null)
   const [live, setLive] = useState<LiveTurn | null>(null)
@@ -237,6 +240,7 @@ export function ChatPage() {
   const applyDetail = useCallback((detail: ConversationDetail, resetLive: boolean) => {
     setMessages((prev) => (sameMessageList(prev, detail.messages) ? prev : detail.messages))
     applyTaskCard(detail.task_card ?? null)
+    setConversationUsage(detail.usage_summary ?? null)
     setActive(detail.conversation)
     if (resetLive) {
       // 主动重开 / 刷新这条对话：旧的实时卡片先撤掉，若仍在运行则让订阅 effect 重新连一次。
@@ -296,6 +300,7 @@ export function ChatPage() {
       else {
         setActive(null)
         setMessages([])
+        setConversationUsage(null)
         navigate('/chat', { replace: true })
       }
     } catch (e) {
@@ -317,6 +322,7 @@ export function ChatPage() {
         else {
           setActive(null)
           setMessages([])
+          setConversationUsage(null)
         }
       } catch (e) {
         setError(describe(e))
@@ -1126,14 +1132,9 @@ export function ChatPage() {
 
   // 整段对话（含正在流式输出的这一轮）累计的 token 消耗。
   const usageSummary = useMemo(() => {
-    const assistants = messages.filter((m) => m.role === 'assistant')
-    return summarizeUsage(
-      [...assistants.map((m) => m.usage), live?.usage],
-      // 流式那一轮还没落库，没有可信的协议快照：走字段兜底；
-      // 落库后以消息上的 usage_protocol 为准。
-      [...assistants.map((m) => m.usage_protocol), undefined],
-    )
-  }, [messages, live?.usage])
+    // 已落库部分与「用量」页同源（后端账本汇总），只在流式进行中叠加前端实时增量。
+    return mergeConversationUsage(conversationUsage, messages, live?.usage)
+  }, [conversationUsage, messages, live?.usage])
 
   // 气泡与输入区里的图片（附件缩略图、智能体产出的图）都从这条出口取：rel_path → 只读文件 URL。
   const resolveMediaUrl = useCallback(
@@ -1862,4 +1863,3 @@ function describe(error: unknown): string {
   if (isNetworkError(error)) return '连接中断：请检查网络后重试'
   return error instanceof Error ? error.message : String(error)
 }
-

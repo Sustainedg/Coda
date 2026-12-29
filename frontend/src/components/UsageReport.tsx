@@ -140,7 +140,16 @@ export function UsageReport({
             <span className="usage-hero-unit">tok</span>
           </div>
           <div className="usage-hero-chips">
-            <span className="usage-chip">统计消息 {fmt(tokens.messages)} 条</span>
+            <span
+              className="usage-chip"
+              title={
+                tokens.requests != null && tokens.requests !== tokens.messages
+                  ? `底层上游请求 ${fmt(tokens.requests)} 次`
+                  : undefined
+              }
+            >
+              统计轮次 {fmt(tokens.messages)} 轮
+            </span>
             <span className="usage-chip">
               {platform ? `${fmt(data.by_agent.length)} 个智能体` : `${fmt(data.conversations)} 个对话`}
             </span>
@@ -148,7 +157,7 @@ export function UsageReport({
             {costLabel && <span className="usage-chip">{costLabel}</span>}
           </div>
           <p className="usage-hero-note">
-            {`${RANGE_HINT[range]} · 数据来自助手回复上报的用量${platform ? '' : ' · 平台总览在「用量」页'}${sourceNote ? ` · 来源：${sourceNote}` : ''}`}
+            {`${RANGE_HINT[range]} · 数据来自统一用量账本${platform ? '' : ' · 平台总览在「用量」页'}${sourceNote ? ` · 来源：${sourceNote}` : ''}`}
           </p>
         </div>
 

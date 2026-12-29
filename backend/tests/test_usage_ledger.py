@@ -11,6 +11,7 @@ from app.models import (
     AgentProfile,
     Conversation,
     Message,
+    PlatformSetting,
     SQLModel,
     UsagePricing,
     UsageRecord,
@@ -306,7 +307,9 @@ async def test_ledger_totals_aggregates():
         assert totals["cache_read"] == 310
         assert totals["output"] == 25
         assert totals["total"] == 140 + 310 + 25
-        assert totals["messages"] == 2
+        # 同一个 run 的两次请求算 1 轮、2 次请求。
+        assert totals["messages"] == 1
+        assert totals["requests"] == 2
 
 
 def _load_backfill_module():
@@ -321,8 +324,8 @@ def _load_backfill_module():
     return module
 
 
-async def test_backfill_script_dry_run_then_apply_moves_boundary():
-    """回填脚本：默认 dry-run 不写库；apply 后账本覆盖历史、边界前移到最早消息之前。"""
+async def test_backfill_script_dry_run_then_apply():
+    """回填脚本：默认 dry-run 不写库；apply 后历史入账；再跑一次靠完成标记短路。"""
     module = _load_backfill_module()
     async with SessionLocal() as session:
         session.add(AgentProfile(id="bf-profile", name="历史智能体", type_id="claude-code"))
@@ -342,16 +345,28 @@ async def test_backfill_script_dry_run_then_apply_moves_boundary():
     async with SessionLocal() as session:
         assert (await session.execute(select(UsageRecord))).scalars().all() == []
 
-    # apply：写一行 legacy，并把启用时刻前移到最早消息之前。
+    # apply：写一行 legacy（不再前移账本启用边界——总览已改为单一账本，无需分段）。
     assert await module._run(apply=True, verbose=False) == 0
     async with SessionLocal() as session:
         rows = (await session.execute(select(UsageRecord))).scalars().all()
-        started = await ledger.get_ledger_started_at(session)
+        marker = (
+            await session.execute(
+                select(PlatformSetting).where(
+                    PlatformSetting.key == ledger.LEGACY_BACKFILL_DONE_KEY
+                )
+            )
+        ).scalar_one_or_none()
     assert len(rows) == 1
     assert rows[0].source == ledger.SOURCE_LEGACY
     assert rows[0].input_tokens == 100
     assert rows[0].context_tokens == 100
-    assert started is not None and started < datetime(2026, 11, 1, tzinfo=timezone.utc)
+    assert marker is not None and marker.value == "1"
+
+    # 再跑一次：完成标记短路，仍只有一行。
+    assert await module._run(apply=True, verbose=False) == 0
+    async with SessionLocal() as session:
+        rows = (await session.execute(select(UsageRecord))).scalars().all()
+    assert len(rows) == 1
 
 
 async def test_ledger_totals_time_filter():
@@ -448,3 +463,202 @@ async def test_record_isolated_applies_catalog_cost_on_write(monkeypatch):
     assert row.cost_usd == pytest.approx(3.0)
     assert row.cost_source == ledger.COST_ESTIMATED
     assert row.cost_pricing["source"] == "models.dev"
+
+
+# ---------------------------------------------------------------------------
+# M1：统一账本合账原语（计费判据 / 历史回填 / 单对话汇总）
+# ---------------------------------------------------------------------------
+
+
+def test_has_billing_tokens_detects_billing_vs_context_only():
+    """计费判据：任一计费列非 None 即为真（0 也算有值）；仅窗口快照不算计费。"""
+    billing = ledger.build_record(
+        run_id="hb", request_id="b", source=ledger.SOURCE_GATEWAY,
+        counts=_counts(input_tokens=0),
+    )
+    assert ledger.has_billing_tokens(billing) is True
+    context_only = ledger.build_record(
+        run_id="hb", request_id="c", source=ledger.SOURCE_NATIVE,
+        counts={**_counts(), "context_tokens": 500},
+    )
+    assert ledger.has_billing_tokens(context_only) is False
+
+
+async def test_backfill_legacy_messages_idempotent_and_skips_existing_run():
+    """回填：只补没人入账过的历史；已有 gateway run 的消息跳过；完成后幂等短路。"""
+    async with SessionLocal() as session:
+        session.add(AgentProfile(id="bf2-p", name="P", type_id="claude-code"))
+        session.add(Conversation(id="bf2-c", title="C", agent_profile_id="bf2-p"))
+        await session.commit()
+        session.add(
+            Message(
+                id="bf2-m1", conversation_id="bf2-c", role="assistant", content="x",
+                usage={"input_tokens": 10},
+                created_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
+            )
+        )
+        # 该 run 已由网关正常入账，回填必须跳过（防双记）。
+        session.add(
+            Message(
+                id="bf2-m2", conversation_id="bf2-c", role="assistant", content="y",
+                usage={"input_tokens": 20}, run_id="run-already",
+                created_at=datetime(2026, 10, 2, tzinfo=timezone.utc),
+            )
+        )
+        await session.commit()
+        await ledger.record(
+            session,
+            ledger.build_record(
+                run_id="run-already", request_id="req-a", source=ledger.SOURCE_GATEWAY,
+                counts=ledger.normalize_usage({"input_tokens": 20}),
+            ),
+        )
+        await session.commit()
+
+    async with SessionLocal() as session:
+        stats = await ledger.backfill_legacy_messages(session)
+        await session.commit()
+    assert stats == {"scanned": 2, "written": 1, "skipped": 1}
+    async with SessionLocal() as session:
+        legacy = (
+            await session.execute(
+                select(UsageRecord).where(UsageRecord.source == ledger.SOURCE_LEGACY)
+            )
+        ).scalars().all()
+    assert len(legacy) == 1 and legacy[0].request_id == "bf2-m1"
+
+    # 幂等：完成标记已写，第二次毫秒短路。
+    async with SessionLocal() as session:
+        again = await ledger.backfill_legacy_messages(session)
+        await session.commit()
+    assert again == {"scanned": 0, "written": 0, "skipped": 0}
+
+
+async def test_conversation_usage_summary_matches_bucket():
+    """单对话汇总：排除空行与外部残留，轮次按 run 去重，成本累加已定价行。"""
+    async with SessionLocal() as session:
+        session.add(AgentProfile(id="cs-p", name="P", type_id="claude-code"))
+        session.add(Conversation(id="cs-c", title="C", agent_profile_id="cs-p"))
+        await session.commit()
+        await ledger.record(
+            session,
+            ledger.build_record(
+                run_id="cs", request_id="a", source=ledger.SOURCE_GATEWAY,
+                counts=ledger.normalize_usage({"input_tokens": 100, "output_tokens": 10}),
+                conversation_id="cs-c", cost_usd=0.5, cost_source=ledger.COST_ESTIMATED,
+            ),
+        )
+        await ledger.record(
+            session,
+            ledger.build_record(
+                run_id="cs", request_id="b", source=ledger.SOURCE_GATEWAY,
+                counts=ledger.normalize_usage({"input_tokens": 50}),
+                conversation_id="cs-c",
+            ),
+        )
+        await ledger.record(
+            session,
+            ledger.build_record(
+                run_id="cs2", request_id="ctx", source=ledger.SOURCE_NATIVE,
+                counts={**_counts(), "context_tokens": 999}, conversation_id="cs-c",
+            ),
+        )
+        await ledger.record(
+            session,
+            ledger.build_record(
+                run_id="ext", request_id="e", source=ledger.SOURCE_GATEWAY,
+                counts=ledger.normalize_usage({"input_tokens": 111}),
+                origin=ledger.ORIGIN_EXTERNAL, conversation_id="cs-c",
+            ),
+        )
+        await session.commit()
+        summary = await ledger.conversation_usage_summary(session, "cs-c")
+    assert summary["input"] == 150
+    assert summary["output"] == 10
+    assert summary["total"] == 160
+    assert summary["messages"] == 1
+    assert summary["requests"] == 2
+    assert summary["cost_usd"] == 0.5
+
+
+async def test_conversation_usage_summary_excludes_active_run():
+    """正在运行那一轮的账本行不计入已落库基线（流式增量由前端 live 承担，避免双计）。"""
+    async with SessionLocal() as session:
+        session.add(AgentProfile(id="ex-p", name="P", type_id="claude-code"))
+        session.add(Conversation(id="ex-c", title="C", agent_profile_id="ex-p"))
+        await session.commit()
+        await ledger.record(
+            session,
+            ledger.build_record(
+                run_id="done-run", request_id="a", source=ledger.SOURCE_GATEWAY,
+                counts=ledger.normalize_usage({"input_tokens": 100}),
+                conversation_id="ex-c",
+            ),
+        )
+        await ledger.record(
+            session,
+            ledger.build_record(
+                run_id="live-run", request_id="b", source=ledger.SOURCE_GATEWAY,
+                counts=ledger.normalize_usage({"input_tokens": 50}),
+                conversation_id="ex-c",
+            ),
+        )
+        await session.commit()
+        summary = await ledger.conversation_usage_summary(
+            session, "ex-c", exclude_run_id="live-run"
+        )
+    assert summary["input"] == 100
+    assert summary["messages"] == 1
+    assert summary["requests"] == 1
+
+
+async def test_backfill_force_rescans_after_done_marker():
+    """``force=True`` 无视完成标记重新扫描：人工脚本的预览与写入保持一致。"""
+    async with SessionLocal() as session:
+        session.add(AgentProfile(id="bf3-p", name="P", type_id="claude-code"))
+        session.add(Conversation(id="bf3-c", title="C", agent_profile_id="bf3-p"))
+        await session.commit()
+        # 先跑一次（空表）写入完成标记。
+        assert (await ledger.backfill_legacy_messages(session))["written"] == 0
+        await session.commit()
+        # 标记写入后又出现的历史消息（例如恢复老备份后手工补数据）。
+        session.add(
+            Message(
+                id="bf3-m", conversation_id="bf3-c", role="assistant", content="x",
+                usage={"input_tokens": 30},
+                created_at=datetime(2026, 9, 1, tzinfo=timezone.utc),
+            )
+        )
+        await session.commit()
+
+    async with SessionLocal() as session:
+        skipped = await ledger.backfill_legacy_messages(session)
+        await session.commit()
+    assert skipped == {"scanned": 0, "written": 0, "skipped": 0}
+
+    async with SessionLocal() as session:
+        forced = await ledger.backfill_legacy_messages(session, force=True)
+        await session.commit()
+    assert forced["written"] == 1
+
+
+async def test_ledger_totals_excludes_external_by_default():
+    """``ledger_totals`` 与总览同口径：默认排除外部 API 残留，可显式包含。"""
+    async with SessionLocal() as session:
+        await ledger.record_usage(
+            session, run_id="lt-int", request_id="a",
+            source=ledger.SOURCE_GATEWAY, raw_usage={"input_tokens": 10},
+        )
+        await ledger.record(
+            session,
+            ledger.build_record(
+                run_id="lt-ext", request_id="b", source=ledger.SOURCE_GATEWAY,
+                counts=ledger.normalize_usage({"input_tokens": 99}),
+                origin=ledger.ORIGIN_EXTERNAL,
+            ),
+        )
+        await session.commit()
+        totals = await ledger.ledger_totals(session)
+        with_ext = await ledger.ledger_totals(session, include_external=True)
+    assert totals["input"] == 10
+    assert with_ext["input"] == 109

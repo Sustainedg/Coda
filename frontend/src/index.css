@@ -3600,7 +3600,7 @@ code, pre, .mono { font-family: var(--mono); }
 .task-progress-item { gap: 8px; font-size: 13px; line-height: 1.55; }
 .task-progress-mark { width: 16px; }
 
-/* ---------- 外部 API 面板：账本 / Key / 单价明细表 ---------- */
+/* ---------- 用量页：账本明细与单价表格 ---------- */
 .audit-table-wrap { overflow-x: auto; }
 .audit-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .audit-table th,

@@ -44,7 +44,7 @@ from ..agents.metering import (
     RESPONSE_SHAPE_RESPONSES,
     resolve_protocol,
 )
-from ..models import ApiKey, utcnow
+from ..models import utcnow
 from ..settings import get_settings
 from . import usage_ledger as ledger
 
@@ -523,6 +523,7 @@ async def persist_usage(
     started_at: datetime,
     duration_ms: int,
     origin: str = ledger.ORIGIN_INTERNAL,
+    # ``api_key_id`` 是历史兼容保留列（外部模型 API 已下线，正常路径恒为 None）。
     api_key_id: str | None = None,
 ) -> bool:
     """把一次请求的已测用量写进账本；任何异常只告警，绝不向调用方抛出。
@@ -571,12 +572,6 @@ async def persist_usage(
             await ledger.mark_ledger_started(session, when=target.run_started_at or started_at)
             await ledger.apply_cost(session, record)
             added = await ledger.record(session, record)
-            if api_key_id:
-                # 外部 API：顺手更新「最近使用时间」（审计用）。
-                key_row = await session.get(ApiKey, api_key_id)
-                if key_row is not None:
-                    key_row.last_used_at = utcnow()
-                    session.add(key_row)
             await session.commit()
         if not counts["input_tokens"] and not counts["output_tokens"]:
             logger.info(

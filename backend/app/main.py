@@ -41,6 +41,7 @@ from .runtime import availability as availability_service
 from .runtime import custom_kernels
 from .runtime import mcp as mcp_service
 from .runtime import skills as skill_service
+from .runtime import usage_ledger
 from .settings import get_settings
 from .transport.gzip import SSEExemptGZipMiddleware
 from .warmup import warmup_state
@@ -212,6 +213,18 @@ async def lifespan(app: FastAPI):
         # 本机设备（执行端）：对话默认绑在它上面，界面上「本机」那一行永远在。
         await ensure_local_device(session, [definition.id for definition in all_agents()])
         mark("ensure_local_device")
+        # 历史用量一次性回填进统一账本（单一真相源）：老库升级后，用量页只读账本即可覆盖
+        # 全部历史；重复启动靠完成标记毫秒级短路。**鉴权关闭的单人本地模式（admin 为
+        # None）也要执行**——它同样有历史 messages.usage 需要入账。
+        backfill_stats = await usage_ledger.backfill_legacy_messages(session)
+        if backfill_stats["written"] > 0:
+            logger.info(
+                "历史用量已一次性回填进统一账本：写入 %s 条（跳过 %s 条）",
+                backfill_stats["written"],
+                backfill_stats["skipped"],
+            )
+        await session.commit()
+        mark("backfill_legacy_usage")
     logger.info(
         "%s %s 已就绪 — 数据目录 %s（yield 前初始化合计 %.2fs）",
         settings.app_name, __version__, settings.data_dir, time.monotonic() - step_anchor,

@@ -2,8 +2,9 @@
 
 本模块是「平台自己过磅」的落点（见 ``docs/功能文档/usage-gateway.md`` 的「计量口径」章节）。
 与 ``Message.usage`` 的分工：``Message.usage`` 是**展示快照**（会随对话 / 消息删除而消失），
-本模块写入的 :class:`~app.models.UsageRecord` 是**权威账本**（用量页、审计、成本、外部 API
-都读它）。**不要在 ``Message.usage`` 上继续加统计逻辑。**
+本模块写入的 :class:`~app.models.UsageRecord` 是**权威账本**（用量页、审计、成本都读它；
+历史 ``Message.usage`` 由启动期 :func:`backfill_legacy_messages` 一次性回填成 ``legacy`` 行）。
+**不要在 ``Message.usage`` 上继续加统计逻辑。**
 
 **权威源互斥（冻结口径，P0-3）**
 
@@ -60,6 +61,8 @@ from ..agents.metering import (
 from ..models import (
     ORIGIN_EXTERNAL,
     ORIGIN_INTERNAL,
+    Conversation,
+    Message,
     PlatformSetting,
     UsagePricing,
     UsageRecord,
@@ -106,8 +109,14 @@ COST_ESTIMATED = "estimated"
 #: 成本来源：没有单价信息，保持未知（不假装是 0）。
 COST_UNKNOWN = "unknown"
 
-#: 平台设置键：账本启用时刻。首次写入账本时落库，用量页据此分段（见 P0-4）。
+#: 平台设置键：账本启用时刻。首次写入账本时落库；回填用它判断「无 run_id 的老消息是否已入账」。
+#: 用量总览已改为**单一账本读取**，不再按这个时刻分段拼接。
 LEDGER_STARTED_AT_KEY = "usage_ledger_started_at"
+
+#: 平台设置键：历史消息一次性回填完成的标记（**单一真相源**）。
+#: 写入后，非 dry-run 的 :func:`backfill_legacy_messages` 在后续启动时毫秒级短路，
+#: 不再扫消息表。老库升级第一次启动会真正跑一次回填。
+LEGACY_BACKFILL_DONE_KEY = "usage_ledger_legacy_backfilled"
 
 #: 归一化后的字段名（也是 :class:`UsageRecord` 的 token 列）。
 COUNT_FIELDS = (
@@ -118,6 +127,25 @@ COUNT_FIELDS = (
     "reasoning_tokens",
     "context_tokens",
 )
+
+
+def has_billing_tokens(row: UsageRecord) -> bool:
+    """该账本行是否包含真实计费 token（排除运行中仅窗口快照 / 上游失败空行）。
+
+    只认四个计费字段（``input`` / ``output`` / ``cache_read`` / ``cache_creation``）；
+    ``context_tokens`` 与 ``reasoning_tokens`` 不算「计费」——否则一条只有窗口快照的
+    运行中行会被虚增成一次请求、一笔成本。所有汇总口径（用量总览 / 单对话汇总 /
+    明细默认过滤）都用它，保证「总览 = 账本明细求和」100% 一致。
+    """
+    return any(
+        getattr(row, field) is not None
+        for field in (
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_creation_tokens",
+        )
+    )
 
 # ---------------------------------------------------------------------------
 # 归一化：唯一实现在 app.agents.metering（本文件只做字段裁剪与落库）
@@ -531,7 +559,7 @@ async def resolve_authority(session: AsyncSession, run_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 分段策略（P0-4）：账本启用时刻 + 账本侧汇总
+# 账本启用时刻 + 账本侧汇总（用量总览已改为单一账本读取）
 # ---------------------------------------------------------------------------
 
 
@@ -548,7 +576,7 @@ def _parse_instant(value: Any) -> datetime | None:
 
 
 async def get_ledger_started_at(session: AsyncSession) -> datetime | None:
-    """账本启用时刻；还没启用过返回 ``None``（此时用量页应全部走旧 ``messages`` 汇总）。"""
+    """账本启用时刻；还没启用过返回 ``None``（回填据此判定「无 run_id 的老消息是否已入账」）。"""
     row = (
         await session.execute(
             select(PlatformSetting).where(PlatformSetting.key == LEDGER_STARTED_AT_KEY)
@@ -588,8 +616,13 @@ async def mark_ledger_started(session: AsyncSession, when: datetime | None = Non
     return await get_ledger_started_at(session) or moment
 
 
-def _new_bucket() -> dict[str, int]:
-    #: 与 ``api/usage.py`` 的桶同构，方便两段（账本 + 旧消息）直接相加。
+def new_bucket() -> dict[str, Any]:
+    """新建一个汇总桶（用量总览 / 单对话汇总 / 明细聚合共用）。
+
+    除 token 累加项外，``messages`` 记**轮次数**、``requests`` 记**上游请求数**：
+    同一次 run 经记录网关发了 N 次 HTTP 请求，记 ``messages=1, requests=N``。
+    ``_run_ids`` 用于轮次去重（同一个 ``run_id`` 只算一轮）。
+    """
     return {
         "input": 0,
         "output": 0,
@@ -597,17 +630,33 @@ def _new_bucket() -> dict[str, int]:
         "cache_read": 0,
         "cache_creation": 0,
         "messages": 0,
+        "requests": 0,
         "_cache_base": 0,
+        "_run_ids": set(),
     }
 
 
-def accumulate_bucket(bucket: dict[str, int], row: UsageRecord) -> None:
-    """把一行账本累加进与 ``api/usage.py`` 同构的桶里（账本里的输入已是「普通输入」）。"""
+def accumulate_bucket(bucket: dict[str, Any], row: UsageRecord) -> None:
+    """把一行账本累加进桶里（账本里的输入已是「普通输入」）。
+
+    **空计费行直接跳过**：只有窗口快照 / 上游失败的行不算一次请求，也不虚增成本覆盖率。
+    所有调用方（总览、单对话汇总、ledger_totals）都经过这里，口径自然一致。
+    """
+    if not has_billing_tokens(row):
+        return
     input_tokens = row.input_tokens or 0
     output_tokens = row.output_tokens or 0
     cache_read = row.cache_read_tokens or 0
     cache_creation = row.cache_creation_tokens or 0
-    bucket["messages"] += 1
+    bucket["requests"] += 1
+    # 轮次去重：同一 run 的多笔请求只算一轮；没有 run_id 的行退化为「一行一轮」。
+    if row.run_id:
+        run_ids = bucket.setdefault("_run_ids", set())
+        if row.run_id not in run_ids:
+            run_ids.add(row.run_id)
+            bucket["messages"] += 1
+    else:
+        bucket["messages"] += 1
     bucket["input"] += input_tokens
     bucket["output"] += output_tokens
     bucket["cache_read"] += cache_read
@@ -616,8 +665,8 @@ def accumulate_bucket(bucket: dict[str, int], row: UsageRecord) -> None:
     bucket["_cache_base"] += input_tokens + cache_read + cache_creation
 
 
-def finalize_bucket(bucket: dict[str, int]) -> dict[str, Any]:
-    """把累加桶收成对外结构（与 ``api/usage.py`` 的 ``_finalize`` 同形）。"""
+def finalize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
+    """把累加桶收成对外结构（``messages`` = 轮次数，``requests`` = 上游请求数）。"""
     base = bucket["_cache_base"]
     return {
         "input": bucket["input"],
@@ -627,6 +676,7 @@ def finalize_bucket(bucket: dict[str, int]) -> dict[str, Any]:
         "cache_creation": bucket["cache_creation"],
         "cache_ratio": (bucket["cache_read"] / base) if base > 0 else None,
         "messages": bucket["messages"],
+        "requests": bucket["requests"],
     }
 
 
@@ -661,8 +711,8 @@ async def record_isolated(
 ) -> bool:
     """用**独立会话**写入一行已组装好的账本：首次写入顺便记 ``usage_ledger_started_at``。
 
-    - ``started_at_hint`` 用于把账本启用边界对齐到「本 run 的消息创建时刻」，避免边界轮
-      被旧消息段重复统计；缺省用记录的请求开始时间。
+    - ``started_at_hint`` 用于把账本启用边界对齐到「本 run 的消息创建时刻」，供回填时判定
+      「无 run_id 的老消息是否已入账」；缺省用记录的请求开始时间。
     - 与消息落库解耦：消息 commit 失败 / 进程崩溃不影响已测用量；
     - 任何异常只告警、不向调用方抛出（账本失败不能影响本轮对话）。
     """
@@ -820,12 +870,22 @@ async def ledger_totals(
     conversation_ids: set[str] | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
+    include_external: bool = False,
 ) -> dict[str, Any]:
-    """账本侧汇总。归属 / 时间过滤与 ``api/usage.py`` 的旧消息口径一致，两段可直接相加。
+    """账本侧汇总（按归属 / 智能体 / 对话集合 / 时间窗过滤）。
 
-    P0 只提供查询原语；真正「账本优先 + 旧消息回退」的分段拼装在 P2-1 接到用量页。
+    与 ``api/usage.py`` 的用量总览共用同一套桶口径（空计费行跳过、``messages`` 按 run 去重、
+    ``requests`` 计上游请求数、默认排除已下线的外部模型 API 残留行），供需要直接聚合场景复用。
+    ``include_external=True`` 可把 ``origin=external`` 的历史行一并计入。
     """
     stmt = select(UsageRecord)
+    if not include_external:
+        stmt = stmt.where(
+            or_(
+                UsageRecord.origin.is_(None),
+                UsageRecord.origin != ORIGIN_EXTERNAL,
+            )
+        )
     if owner_id is not None:
         stmt = stmt.where(UsageRecord.owner_id == owner_id)
     if agent_profile_id is not None:
@@ -837,10 +897,219 @@ async def ledger_totals(
     if until is not None:
         stmt = stmt.where(UsageRecord.created_at < until)
     rows = (await session.execute(stmt)).scalars().all()
-    bucket = _new_bucket()
+    bucket = new_bucket()
     for row in rows:
         accumulate_bucket(bucket, row)
     return finalize_bucket(bucket)
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    """SQLite 取出的时间可能是不带时区的裸 UTC；统一补上 UTC 再比较。"""
+    if value is None or value.tzinfo is not None:
+        return value
+    return value.replace(tzinfo=timezone.utc)
+
+
+async def backfill_legacy_messages(
+    session: AsyncSession, *, dry_run: bool = False, force: bool = False
+) -> dict[str, int]:
+    """把历史 ``messages.usage`` 一次性、幂等地回填进统一账本（``source=legacy``）。
+
+    这是「单一真相源」的收口：回填之后，用量总览只读 ``usage_records``，不再按
+    ``usage_ledger_started_at`` 双源分段拼接。老库第一次启动会真跑一次，之后靠
+    ``LEGACY_BACKFILL_DONE_KEY`` 毫秒级短路（非 dry-run）。
+
+    防双记（双保险）：
+
+    1. 消息带 ``run_id`` 且该 run 已有非 legacy 的账本行（gateway / native / harness）→ 跳过；
+    2. 消息没有 ``run_id``、但落在账本启用时刻之后 → 已由账本段记账，跳过。
+
+    归一化**必须带 ``message.usage_protocol``**：``deepseek_camel`` / ``pi_camel`` 这类
+    「输入与缓存分离」的记法，丢了协议会被当成 OpenAI 包含式而算重。
+
+    **不自动 commit**——由外层事务统一提交（启动期是 lifespan，脚本是 ``--apply`` 收尾）。
+    返回 ``{"scanned": 扫描数, "written": 写入数, "skipped": 跳过数}``；dry-run 时
+    ``written`` 表示「将会写入」的条数，不落库。
+
+    ``force=True`` 供人工脚本使用：无视 ``LEGACY_BACKFILL_DONE_KEY`` 重新扫描（仍靠
+    ``existing_run_ids`` / ``existing_legacy_run_ids`` 判重 + ``INSERT OR IGNORE`` 幂等），
+    保证「dry-run 预览」与「``--apply`` 写入」在服务启动过之后行为一致。
+    """
+    stats = {"scanned": 0, "written": 0, "skipped": 0}
+    if not dry_run and not force:
+        marker = (
+            await session.execute(
+                select(PlatformSetting).where(
+                    PlatformSetting.key == LEGACY_BACKFILL_DONE_KEY
+                )
+            )
+        ).scalar_one_or_none()
+        if marker is not None:
+            return stats
+
+    existing_run_ids = {
+        run_id
+        for run_id in (
+            await session.execute(
+                select(UsageRecord.run_id)
+                .where(UsageRecord.source != SOURCE_LEGACY)
+                .distinct()
+            )
+        )
+        .scalars()
+        .all()
+        if run_id
+    }
+    # 已经回填过的 legacy 行：dry-run 也据此判重，保证「将会写入」的条数真实。
+    existing_legacy_run_ids = {
+        run_id
+        for run_id in (
+            await session.execute(
+                select(UsageRecord.run_id).where(UsageRecord.source == SOURCE_LEGACY)
+            )
+        )
+        .scalars()
+        .all()
+        if run_id
+    }
+    ledger_started = await get_ledger_started_at(session)
+
+    rows = (
+        await session.execute(
+            select(Message, Conversation)
+            .join(Conversation, Conversation.id == Message.conversation_id)
+            .where(Message.role == "assistant")
+        )
+    ).all()
+
+    for message, conversation in rows:
+        stats["scanned"] += 1
+        if not message.usage:
+            stats["skipped"] += 1
+            continue
+        row_run_id = message.run_id or f"legacy:{message.id}"
+        if row_run_id in existing_legacy_run_ids:
+            stats["skipped"] += 1
+            continue
+        # 防双记 1：该轮已由 gateway / native / harness 正常入账。
+        if message.run_id and message.run_id in existing_run_ids:
+            stats["skipped"] += 1
+            continue
+        created_at = _aware(message.created_at)
+        # 防双记 2：老版本没有 run_id、但消息落在账本启用之后 —— 账本段已独占。
+        if (
+            not message.run_id
+            and ledger_started is not None
+            and created_at is not None
+            and created_at >= ledger_started
+        ):
+            stats["skipped"] += 1
+            continue
+        counts = normalize_usage(message.usage, protocol=message.usage_protocol)
+        if all(
+            counts.get(field) is None
+            for field in (
+                "input_tokens",
+                "output_tokens",
+                "cache_read_tokens",
+                "cache_creation_tokens",
+            )
+        ):
+            stats["skipped"] += 1
+            continue
+        row = build_record(
+            run_id=row_run_id,
+            request_id=message.id,
+            source=SOURCE_LEGACY,
+            counts=counts,
+            owner_id=conversation.owner_id,
+            conversation_id=conversation.id,
+            # 正确归属 @ 召唤的智能体：消息上的 agent_profile_id 优先于对话归属。
+            agent_profile_id=message.agent_profile_id or conversation.agent_profile_id,
+            usage_protocol=message.usage_protocol,
+            raw_usage=message.usage,
+            created_at=created_at,
+            request_started_at=created_at,
+        )
+        if dry_run:
+            stats["written"] += 1
+            continue
+        if await record(session, row):
+            stats["written"] += 1
+        else:
+            stats["skipped"] += 1
+
+    if not dry_run:
+        # 写完成标记：幂等（INSERT OR IGNORE），仅 flush，由外层统一 commit。
+        if session.get_bind().dialect.name == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+            stmt = (
+                sqlite_insert(PlatformSetting)
+                .values(
+                    key=LEGACY_BACKFILL_DONE_KEY,
+                    value="1",
+                    updated_at=utcnow(),
+                )
+                .on_conflict_do_nothing(index_elements=["key"])
+            )
+            await session.execute(stmt)
+        else:  # pragma: no cover - 本项目只跑 SQLite
+            exists = (
+                await session.execute(
+                    select(PlatformSetting).where(
+                        PlatformSetting.key == LEGACY_BACKFILL_DONE_KEY
+                    )
+                )
+            ).scalar_one_or_none()
+            if exists is None:
+                session.add(
+                    PlatformSetting(
+                        key=LEGACY_BACKFILL_DONE_KEY, value="1", updated_at=utcnow()
+                    )
+                )
+        await session.flush()
+    return stats
+
+
+async def conversation_usage_summary(
+    session: AsyncSession,
+    conversation_id: str,
+    *,
+    exclude_run_id: str | None = None,
+) -> dict[str, Any]:
+    """单对话的账本汇总（对话页气泡区 / 顶栏「整段对话累计」的数据源）。
+
+    只读 ``usage_records``，与用量总览同一套 ``has_billing_tokens`` / 桶口径，
+    保证对话页数字与「用量」页 100% 一致；排除历史外部 API 残留行（``origin=external``）。
+
+    ``exclude_run_id`` 用于把**仍在运行的那一轮**排除在已落库基线上：运行中记录网关会
+    逐请求实时入账，若基线已包含在途 run、前端又叠加流式增量，就会双计。对话页把
+    ``active_run.id`` 传进来，等本轮结束后（``active_run`` 为空）再完整计入。
+    """
+    stmt = select(UsageRecord).where(
+        UsageRecord.conversation_id == conversation_id,
+        or_(
+            UsageRecord.origin.is_(None),
+            UsageRecord.origin != ORIGIN_EXTERNAL,
+        ),
+    )
+    if exclude_run_id:
+        stmt = stmt.where(UsageRecord.run_id != exclude_run_id)
+    rows = (await session.execute(stmt)).scalars().all()
+    bucket = new_bucket()
+    cost_total = 0.0
+    cost_has_value = False
+    for row in rows:
+        if not has_billing_tokens(row):
+            continue
+        accumulate_bucket(bucket, row)
+        if row.cost_usd is not None:
+            cost_total += row.cost_usd
+            cost_has_value = True
+    summary = finalize_bucket(bucket)
+    summary["cost_usd"] = round(cost_total, 8) if cost_has_value else None
+    return summary
 
 
 __all__ = [
@@ -855,7 +1124,9 @@ __all__ = [
     "COST_ESTIMATED",
     "COST_UNKNOWN",
     "LEDGER_STARTED_AT_KEY",
+    "LEGACY_BACKFILL_DONE_KEY",
     "COUNT_FIELDS",
+    "has_billing_tokens",
     "normalize_usage",
     "window_tokens",
     "build_record",
@@ -867,11 +1138,14 @@ __all__ = [
     "resolve_authority",
     "get_ledger_started_at",
     "mark_ledger_started",
+    "backfill_legacy_messages",
+    "conversation_usage_summary",
     "latest_context_for_run",
     "record_isolated",
     "record_usage_isolated",
     "record_native_snapshot_isolated",
     "ledger_totals",
+    "new_bucket",
     "accumulate_bucket",
     "finalize_bucket",
 ]

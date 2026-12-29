@@ -7,7 +7,6 @@ from ..mcp_server import transport as mcp_server_transport
 from . import (
     agents,
     agent_types,
-    api_keys,
     auth,
     backup,
     conversations,
@@ -15,7 +14,6 @@ from . import (
     devices,
     gateways,
     mcp,
-    model_gateway,
     runtimes,
     runs,
     update,
@@ -33,7 +31,6 @@ api_router.include_router(system.router)
 api_router.include_router(agent_types.router)
 api_router.include_router(agents.router)
 api_router.include_router(gateways.router)
-api_router.include_router(api_keys.router)
 api_router.include_router(credentials.router)
 api_router.include_router(skills.router)
 api_router.include_router(mcp.router)
@@ -47,8 +44,6 @@ api_router.include_router(usage.router)
 api_router.include_router(usage_gateway.router)
 # 任务进度卡的内部写入口：只认运行级 MCP 令牌，不面向浏览器。
 api_router.include_router(task_cards_internal.router)
-# 外部模型网关：外部客户端带 API Key 调 /api/model-gateway/...（同样不进公开文档）。
-api_router.include_router(model_gateway.router)
 api_router.include_router(update.router)
 # WebDAV 备份：配置 / 立即备份 / 历史 / 恢复（全部限管理员）。
 api_router.include_router(backup.router)

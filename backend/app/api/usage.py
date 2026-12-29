@@ -1,9 +1,9 @@
-"""用量：把消息里记录的 token 消耗与技能调用汇总给「用量」页。
+"""用量：把统一账本的 token 消耗与技能调用汇总给「用量」页。
 
-token 用量的权威来源是每条助手消息的 ``usage`` 字段（各适配器上报的原始计数）。
-各家字段名并不统一：Claude Code 用 ``input_tokens`` / ``cache_read_input_tokens``，
-OpenAI 兼容端点用 ``prompt_tokens`` / ``cached_tokens`` —— 这里按与前端
-``lib/usage.ts`` 相同的规则归一化，保证页面上「读取 / 输出 / 缓存」口径一致。
+token 用量的权威来源是运行时写入的 ``usage_records``（一手账本）。历史 ``messages.usage``
+由启动期一次性回填成 ``source=legacy`` 账本行（见 ``runtime.usage_ledger.backfill_legacy_messages``），
+所以本模块**只读一张表**即可覆盖全历史，不再按消息 / 账本双源分段拼接。归一化在
+``runtime.usage_ledger`` / ``agents.metering`` 里完成，与前端 ``lib/usage.ts`` 同一口径。
 
 技能调用是从已落库的消息 ``parts`` 里数出来的：某次工具调用是不是「技能调用」由
 **适配器**判定（见 ``AgentDefinition.skill_invocation``，Claude Code 是内置的 ``Skill`` 工具）。
@@ -12,7 +12,7 @@ OpenAI 兼容端点用 ``prompt_tokens`` / ``cached_tokens`` —— 这里按与
 from __future__ import annotations
 
 import csv
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from typing import Annotated, Any
 
@@ -43,66 +43,6 @@ router = APIRouter(prefix="/usage", tags=["usage"])
 #: 「按对话」「按技能」两张榜单各自最多展示这么多条（再多就该去列表页翻了）。
 TOP_CONVERSATIONS = 20
 TOP_SKILLS = 20
-
-def _new_bucket() -> dict[str, int]:
-    return {
-        "input": 0,
-        "output": 0,
-        "total": 0,
-        "cache_read": 0,
-        "cache_creation": 0,
-        "messages": 0,
-        #: 缓存命中率的分母（随记法不同而不同，见 ``_accumulate``）。
-        "_cache_base": 0,
-    }
-
-
-def _accumulate(bucket: dict[str, int], usage: dict[str, Any]) -> None:
-    """把一条历史消息的 usage 累加进桶里（与账本共用 ``metering`` 的归一化口径）。"""
-    if not usage:
-        return
-    counts = usage_ledger.normalize_usage(usage)
-    values = (
-        counts["input_tokens"],
-        counts["output_tokens"],
-        counts["cache_read_tokens"],
-        counts["cache_creation_tokens"],
-        counts["context_tokens"],
-    )
-    # 一个计数字段都没认出来 = 该消息没有可用 usage（老数据里偶见），跳过。
-    if all(value is None for value in values):
-        return
-
-    input_tokens = counts["input_tokens"] or 0
-    output_tokens = counts["output_tokens"] or 0
-    cache_read = counts["cache_read_tokens"] or 0
-    cache_creation = counts["cache_creation_tokens"] or 0
-    context = counts["context_tokens"] or 0
-
-    bucket["messages"] += 1
-    bucket["input"] += input_tokens
-    bucket["output"] += output_tokens
-    # 平台口径：总量 = 窗口占用（输入侧含缓存）+ 输出；不再跟着供应商的
-    # total_tokens 走，避免“输入含缓存 / 不含缓存”两派各算一套。
-    bucket["total"] += context + output_tokens
-    bucket["cache_read"] += cache_read
-    bucket["cache_creation"] += cache_creation
-    # input 已是不含缓存的普通输入，分母统一为 input + cache_read + cache_creation。
-    bucket["_cache_base"] += input_tokens + cache_read + cache_creation
-
-
-def _finalize(bucket: dict[str, int]) -> dict[str, Any]:
-    base = bucket["_cache_base"]
-    return {
-        "input": bucket["input"],
-        "output": bucket["output"],
-        "total": bucket["total"],
-        "cache_read": bucket["cache_read"],
-        "cache_creation": bucket["cache_creation"],
-        "cache_ratio": (bucket["cache_read"] / base) if base > 0 else None,
-        "messages": bucket["messages"],
-    }
-
 
 def _type_name(type_id: str | None) -> str | None:
     if not type_id:
@@ -147,7 +87,7 @@ def _parse_instant(value: str | None, label: str) -> datetime | None:
 
 
 def _in_range(instant: datetime, lower: datetime | None, upper: datetime | None) -> bool:
-    """时间窗过滤：``lower`` 含、``upper`` 开区间（与消息 / 账本两段共用）。"""
+    """时间窗过滤：``lower`` 含、``upper`` 开区间。"""
     if lower is not None and instant < lower:
         return False
     if upper is not None and instant >= upper:
@@ -226,7 +166,7 @@ async def usage_overview(
 ) -> dict:
     """汇总 token 消耗与技能调用（「用量」页与智能体设定页「统计」标签的数据源）。
 
-    ``start`` / ``end`` 是 ISO 8601 时间点（``end`` 为开区间），只统计这个窗口内的消息；
+    ``start`` / ``end`` 是 ISO 8601 时间点（``end`` 为开区间），只统计这个窗口内的账本行；
     都不传则统计全部历史。``tz_offset`` 是「按天」分桶用的本地时区偏移（分钟，东为正）——
     过滤用绝对时刻，分桶按用户所在时区，两者才不会在跨零点的日子里打架。
     ``agent_id`` 传了就只统计这一个智能体（智能体设定页的「统计」标签用）；
@@ -245,11 +185,12 @@ async def usage_overview(
     if agent_id is not None:
         target = await _check_agent(session, agent_id, user)
         conv_stmt = conv_stmt.where(Conversation.agent_profile_id == target.id)
-    rows = (
+    # 技能调用只从消息 parts 统计（账本不存正文）；token 一律走下方账本段。
+    message_rows = (
         await session.execute(
-            select(
-                Message.conversation_id, Message.usage, Message.created_at, Message.parts
-            ).where(Message.role == "assistant")
+            select(Message.conversation_id, Message.created_at, Message.parts).where(
+                Message.role == "assistant"
+            )
         )
     ).all()
     conversations = {
@@ -259,11 +200,11 @@ async def usage_overview(
         row.id: row for row in (await session.execute(select(AgentProfile))).scalars().all()
     }
 
-    totals = _new_bucket()
-    per_agent: dict[str, dict[str, int]] = {}
-    per_conversation: dict[str, dict[str, int]] = {}
-    per_day: dict[str, dict[str, int]] = {}
-    per_source: dict[str, dict[str, int]] = {}
+    totals = usage_ledger.new_bucket()
+    per_agent: dict[str, dict[str, Any]] = {}
+    per_conversation: dict[str, dict[str, Any]] = {}
+    per_day: dict[str, dict[str, Any]] = {}
+    per_source: dict[str, dict[str, Any]] = {}
     #: 每个对话的归属：账本行可能对应**已删除的对话**（消息已级联删除，账本仍在）。
     conv_owner: dict[str, str | None] = {}
     skill_calls: dict[str, int] = {}
@@ -272,10 +213,7 @@ async def usage_overview(
     cost_has_value = False
     cost_coverage: dict[str, int] = {"reported": 0, "estimated": 0, "unknown": 0}
 
-    #: 账本启用时刻：用它把「旧消息段」与「账本段」切开，同一笔用量只算一次。
-    ledger_started = await usage_ledger.get_ledger_started_at(session)
-
-    for conversation_id, usage, created_at, parts in rows:
+    for conversation_id, created_at, parts in message_rows:
         # 非管理员的会话集合已按 owner_id 过滤过；不在集合里的消息一律跳过
         # （包括已删除的对话：管理员也不把它们的 token 计入别人的榜单）。
         if conversation_id not in conversations:
@@ -283,72 +221,59 @@ async def usage_overview(
         instant = _instant(created_at)
         if instant is None or not _in_range(instant, lower, upper):
             continue
-
         conversation = conversations.get(conversation_id)
         profile = profiles.get(conversation.agent_profile_id) if conversation else None
         # 技能调用始终从消息 parts 统计：账本不存正文，只有消息里有工具调用。
         if profile is not None:
             _count_skill_calls(parts, profile.type_id, skill_calls)
 
-        if not usage:
-            continue  # 技能调用已计；没有 token 计数的消息不参与 token 统计
-
-        # 账本启用后的消息：token 已由账本段负责，这里跳过，避免双记。
-        if ledger_started is not None and instant >= ledger_started:
-            continue
-
-        _accumulate(totals, usage)
-        _accumulate(per_source.setdefault(usage_ledger.SOURCE_LEGACY, _new_bucket()), usage)
-        # 历史消息没有成本信息：计入覆盖率的 unknown，而不是假装免费。
-        cost_coverage["unknown"] += 1
-        agent_key = conversation.agent_profile_id if conversation else ""
-        _accumulate(per_agent.setdefault(agent_key, _new_bucket()), usage)
-        _accumulate(per_conversation.setdefault(conversation_id, _new_bucket()), usage)
-        conv_owner.setdefault(conversation_id, conversation.owner_id if conversation else None)
-        _accumulate(
-            per_day.setdefault(instant.astimezone(group_tz).date().isoformat(), _new_bucket()),
-            usage,
+    # —— 账本段：单一真相源，只读 usage_records（已排除历史外部 API 残留行） ——
+    ledger_stmt = select(UsageRecord).where(
+        or_(
+            UsageRecord.origin.is_(None),
+            UsageRecord.origin != usage_ledger.ORIGIN_EXTERNAL,
         )
-
-    # —— 账本段：created_at >= ledger_started（一手数据优先，旧消息段已跳过这一区间） ——
-    if ledger_started is not None:
-        ledger_stmt = select(UsageRecord).where(UsageRecord.created_at >= ledger_started)
-        if lower is not None:
-            ledger_stmt = ledger_stmt.where(UsageRecord.created_at >= lower)
-        if upper is not None:
-            ledger_stmt = ledger_stmt.where(UsageRecord.created_at < upper)
-        if target is not None:
-            ledger_stmt = ledger_stmt.where(UsageRecord.agent_profile_id == target.id)
-        if user.role != "admin":
-            # 非管理员只看自己的；管理员看平台总量。
-            ledger_stmt = ledger_stmt.where(UsageRecord.owner_id == user.id)
-        for record in (await session.execute(ledger_stmt)).scalars().all():
-            # 成本覆盖率：按账本行的 cost_source 计数；有金额才累加总额。
-            source_cost = record.cost_source or usage_ledger.COST_UNKNOWN
-            cost_coverage[source_cost] = cost_coverage.get(source_cost, 0) + 1
-            if record.cost_usd is not None:
-                cost_total += record.cost_usd
-                cost_has_value = True
-            usage_ledger.accumulate_bucket(totals, record)
+    )
+    if lower is not None:
+        ledger_stmt = ledger_stmt.where(UsageRecord.created_at >= lower)
+    if upper is not None:
+        ledger_stmt = ledger_stmt.where(UsageRecord.created_at < upper)
+    if target is not None:
+        ledger_stmt = ledger_stmt.where(UsageRecord.agent_profile_id == target.id)
+    if user.role != "admin":
+        # 非管理员只看自己的；管理员看平台总量。
+        ledger_stmt = ledger_stmt.where(UsageRecord.owner_id == user.id)
+    for record in (await session.execute(ledger_stmt)).scalars().all():
+        # 空计费行（仅窗口快照 / 上游失败）不计入统计，也不虚增成本覆盖率。
+        if not usage_ledger.has_billing_tokens(record):
+            continue
+        # 成本覆盖率：按账本行的 cost_source 计数；有金额才累加总额。
+        source_cost = record.cost_source or usage_ledger.COST_UNKNOWN
+        cost_coverage[source_cost] = cost_coverage.get(source_cost, 0) + 1
+        if record.cost_usd is not None:
+            cost_total += record.cost_usd
+            cost_has_value = True
+        usage_ledger.accumulate_bucket(totals, record)
+        usage_ledger.accumulate_bucket(
+            per_source.setdefault(record.source, usage_ledger.new_bucket()), record
+        )
+        usage_ledger.accumulate_bucket(
+            per_agent.setdefault(record.agent_profile_id or "", usage_ledger.new_bucket()), record
+        )
+        if record.conversation_id:
             usage_ledger.accumulate_bucket(
-                per_source.setdefault(record.source, _new_bucket()), record
+                per_conversation.setdefault(record.conversation_id, usage_ledger.new_bucket()),
+                record,
             )
+            conv_owner.setdefault(record.conversation_id, record.owner_id)
+        instant = _instant(record.created_at)
+        if instant is not None:
             usage_ledger.accumulate_bucket(
-                per_agent.setdefault(record.agent_profile_id or "", _new_bucket()), record
+                per_day.setdefault(
+                    instant.astimezone(group_tz).date().isoformat(), usage_ledger.new_bucket()
+                ),
+                record,
             )
-            if record.conversation_id:
-                usage_ledger.accumulate_bucket(
-                    per_conversation.setdefault(record.conversation_id, _new_bucket()), record
-                )
-                conv_owner.setdefault(record.conversation_id, record.owner_id)
-            instant = _instant(record.created_at)
-            if instant is not None:
-                usage_ledger.accumulate_bucket(
-                    per_day.setdefault(
-                        instant.astimezone(group_tz).date().isoformat(), _new_bucket()
-                    ),
-                    record,
-                )
 
     by_agent: list[dict[str, Any]] = []
     for agent_id, bucket in per_agent.items():
@@ -361,7 +286,7 @@ async def usage_overview(
                 "avatar_preset": profile.avatar_preset if profile else None,
                 "type_id": profile.type_id if profile else None,
                 "type_name": _type_name(profile.type_id) if profile else None,
-                "tokens": _finalize(bucket),
+                "tokens": usage_ledger.finalize_bucket(bucket),
             }
         )
     by_agent.sort(key=lambda item: item["tokens"]["total"], reverse=True)
@@ -387,7 +312,7 @@ async def usage_overview(
                 "agent_avatar": profile.avatar if profile else None,
                 "agent_avatar_preset": profile.avatar_preset if profile else None,
                 "updated_at": conversation.updated_at if conversation else None,
-                "tokens": _finalize(bucket),
+                "tokens": usage_ledger.finalize_bucket(bucket),
             }
         )
     by_conversation.sort(key=lambda item: item["tokens"]["total"], reverse=True)
@@ -403,13 +328,13 @@ async def usage_overview(
     ]
 
     by_source = {
-        source: _finalize(bucket)
+        source: usage_ledger.finalize_bucket(bucket)
         for source, bucket in per_source.items()
         if bucket["messages"] > 0
     }
 
     return {
-        "tokens": _finalize(totals),
+        "tokens": usage_ledger.finalize_bucket(totals),
         "conversations": len(per_conversation),
         "by_agent": by_agent,
         "by_conversation": by_conversation[:TOP_CONVERSATIONS],
@@ -433,6 +358,7 @@ def _record_to_dict(record: UsageRecord) -> dict[str, Any]:
         "source": record.source,
         "telemetry_source": record.telemetry_source,
         "origin": record.origin,
+        "api_key_id": record.api_key_id,
         "conversation_id": record.conversation_id,
         "agent_type_id": record.agent_type_id,
         "agent_profile_id": record.agent_profile_id,
@@ -459,22 +385,56 @@ def _record_to_dict(record: UsageRecord) -> dict[str, Any]:
     }
 
 
+def _apply_origin_filter(stmt: Any, include_external: bool) -> Any:
+    """默认排除历史外部 API 残留（origin=external）；排障可显式带上。"""
+    if include_external:
+        return stmt
+    return stmt.where(
+        or_(
+            UsageRecord.origin.is_(None),
+            UsageRecord.origin != usage_ledger.ORIGIN_EXTERNAL,
+        )
+    )
+
+
+def _apply_billing_filter(stmt: Any) -> Any:
+    """只保留含真实计费 token 的行（与用量总览口径一致）；排障可传 include_empty。"""
+    return stmt.where(
+        or_(
+            UsageRecord.input_tokens.is_not(None),
+            UsageRecord.output_tokens.is_not(None),
+            UsageRecord.cache_read_tokens.is_not(None),
+            UsageRecord.cache_creation_tokens.is_not(None),
+        )
+    )
+
+
 @router.get("/records")
 async def usage_records(
     run_id: str | None = None,
     conversation_id: str | None = None,
     source: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    agent_id: str | None = None,
+    include_empty: bool = False,
+    include_external: bool = False,
     limit: int = 50,
     offset: int = 0,
     session: AsyncSession = Depends(get_session),
     user: Annotated[User, Depends(current_user)] = None,
 ) -> dict:
-    """账本明细分页（排障 / 审计）。非管理员只返回自己的记录。
+    """账本明细分页（用量页「账本明细」/ 排障 / 审计）。非管理员只返回自己的记录。
 
-    支持按 ``run_id`` / ``conversation_id`` / ``source`` 过滤；按完成时间倒序。
+    支持 ``run_id`` / ``conversation_id`` / ``source`` / ``start``+``end``（与总览同一时间
+    口径）/ ``agent_id`` 过滤；默认只看含真实计费 token 的行（``include_empty=true`` 可看
+    仅窗口快照行），默认排除历史外部 API 残留（``include_external=true`` 可带上）。按完成
+    时间倒序。
     """
     if source is not None and source not in usage_ledger.VALID_SOURCES:
         raise HTTPException(status_code=422, detail="source 只能是 gateway / native / harness / legacy")
+    lower = _parse_instant(start, "开始时间")
+    upper = _parse_instant(end, "结束时间")
     limit = max(1, min(limit, 200))
     offset = max(0, offset)
 
@@ -485,6 +445,16 @@ async def usage_records(
         stmt = stmt.where(UsageRecord.conversation_id == conversation_id)
     if source:
         stmt = stmt.where(UsageRecord.source == source)
+    if lower is not None:
+        stmt = stmt.where(UsageRecord.created_at >= lower)
+    if upper is not None:
+        stmt = stmt.where(UsageRecord.created_at < upper)
+    if agent_id is not None:
+        target = await _check_agent(session, agent_id, user)
+        stmt = stmt.where(UsageRecord.agent_profile_id == target.id)
+    stmt = _apply_origin_filter(stmt, include_external)
+    if not include_empty:
+        stmt = _apply_billing_filter(stmt)
     if user.role != "admin":
         stmt = stmt.where(UsageRecord.owner_id == user.id)
     stmt = stmt.order_by(UsageRecord.created_at.desc(), UsageRecord.id.desc())
@@ -615,10 +585,17 @@ async def export_usage_records(
     source: str | None = None,
     run_id: str | None = None,
     conversation_id: str | None = None,
+    agent_id: str | None = None,
+    include_empty: bool = False,
+    include_external: bool = False,
     session: AsyncSession = Depends(get_session),
     user: Annotated[User, Depends(current_user)] = None,
 ) -> Response:
-    """把账本明细导出成 CSV（按完成时间升序，最多 ``EXPORT_LIMIT`` 行）。"""
+    """把账本明细导出成 CSV（按完成时间升序，最多 ``EXPORT_LIMIT`` 行）。
+
+    过滤口径与 ``GET /api/usage/records`` 完全一致（时间 / 来源 / 智能体 / 默认排除空行与
+    历史外部残留），保证导出的就是页面上看到的账本。
+    """
     lower = _parse_instant(start, "开始时间")
     upper = _parse_instant(end, "结束时间")
     if source is not None and source not in usage_ledger.VALID_SOURCES:
@@ -635,6 +612,12 @@ async def export_usage_records(
         stmt = stmt.where(UsageRecord.created_at >= lower)
     if upper is not None:
         stmt = stmt.where(UsageRecord.created_at < upper)
+    if agent_id is not None:
+        target = await _check_agent(session, agent_id, user)
+        stmt = stmt.where(UsageRecord.agent_profile_id == target.id)
+    stmt = _apply_origin_filter(stmt, include_external)
+    if not include_empty:
+        stmt = _apply_billing_filter(stmt)
     if user.role != "admin":
         stmt = stmt.where(UsageRecord.owner_id == user.id)
     stmt = stmt.order_by(UsageRecord.created_at).limit(EXPORT_LIMIT)

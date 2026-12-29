@@ -1,8 +1,6 @@
 import { getAccessToken, notifyUnauthorized } from './auth'
 import type {
   ActiveCollabRun,
-  ApiKeyCreateResult,
-  ApiKeyRow,
   McpAccessTokenRow,
   McpTokenCreateResult,
   McpTokenListResult,
@@ -219,29 +217,6 @@ export const api = {
     return request<UsageOverview>(`/api/usage/overview${suffix}`)
   },
 
-  // --- 外部模型 API（P3） --------------------------------------------------
-  /** 外部 API Key 列表（只有掩码，明文只在签发时出现一次）。 */
-  listApiKeys: () => request<{ keys: ApiKeyRow[] }>('/api/api-keys'),
-  createApiKey: (body: {
-    name?: string
-    gateway_id: string
-    daily_request_limit?: number | null
-    daily_token_limit?: number | null
-    monthly_request_limit?: number | null
-    monthly_token_limit?: number | null
-  }) =>
-    request<ApiKeyCreateResult>('/api/api-keys', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
-  updateApiKey: (id: string, body: Record<string, unknown>) =>
-    request<ApiKeyRow>(`/api/api-keys/${id}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    }),
-  revokeApiKey: (id: string) =>
-    request<{ ok: boolean }>(`/api/api-keys/${id}`, { method: 'DELETE' }),
-
   // --- 对外 MCP Server ---
   /** 列出当前用户的对外 MCP 令牌（只有掩码）。 */
   listMcpTokens: () => request<McpTokenListResult>('/api/mcp-tokens'),
@@ -293,6 +268,11 @@ export const api = {
     run_id?: string
     conversation_id?: string
     source?: string
+    start?: string
+    end?: string
+    agent_id?: string
+    include_empty?: boolean
+    include_external?: boolean
     limit?: number
     offset?: number
   }) => {
@@ -300,6 +280,11 @@ export const api = {
     if (params?.run_id) search.set('run_id', params.run_id)
     if (params?.conversation_id) search.set('conversation_id', params.conversation_id)
     if (params?.source) search.set('source', params.source)
+    if (params?.start) search.set('start', params.start)
+    if (params?.end) search.set('end', params.end)
+    if (params?.agent_id) search.set('agent_id', params.agent_id)
+    if (params?.include_empty) search.set('include_empty', 'true')
+    if (params?.include_external) search.set('include_external', 'true')
     if (params?.limit !== undefined) search.set('limit', String(params.limit))
     if (params?.offset !== undefined) search.set('offset', String(params.offset))
     const suffix = search.toString() ? `?${search.toString()}` : ''

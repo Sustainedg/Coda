@@ -169,7 +169,7 @@ export function MobileUsagePage() {
                 <span>tok</span>
               </div>
               <div className="m-usage-chips">
-                <span>{fmt(tokens.messages)} 条消息</span>
+                <span>{fmt(tokens.messages)} 轮</span>
                 <span>{fmt(data.by_agent.length)} 个智能体</span>
                 <span>{fmt(skills.calls)} 次技能调用</span>
               </div>

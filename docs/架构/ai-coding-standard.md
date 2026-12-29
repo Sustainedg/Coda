@@ -54,7 +54,6 @@ agents/builtin/*    ★ 各智能体的实现（唯一的扩展点）
 models.py db.py schemas.py settings.py security.py bootstrap.py   存储 / 契约 / 配置 / 密钥
 builtin_mcp.py                                                     平台内置 MCP 的纯声明（不碰库 / HTTP / 运行时）
 auth.py auth_deps.py                                               口令 / 令牌（含 PAT） / 当前用户 / 归属校验
-api_keys.py                                                        外部模型 API Key 的签发 / 哈希 / 配额判定
 model_catalog.py                                                   models.dev 参考价（磁盘快照 + 后台刷新）
 ```
 
@@ -305,9 +304,9 @@ Codex `-c` 覆盖），为空 = 不干预。
 `models.py`（对话域）、`collab/tables.py`（协作域）或 `im/tables.py`（IM 域）的
 `ADDITIVE_COLUMNS`，由 `db.init_db` 幂等补齐。
 
-**计量域的三张表**：`usage_records`（一手账本，`UNIQUE(run_id, source, request_id)` 去重）、
-`api_keys`（外部 API Key，只存 sha256）、`usage_pricing`（手工单价）。`usage_records` 的后加列
-`api_key_id` / `cost_pricing` 登记在 `ADDITIVE_COLUMNS`；口径与接口见
+**计量域的两张表**：`usage_records`（一手账本，`UNIQUE(run_id, source, request_id)` 去重）、
+`usage_pricing`（手工单价）。`usage_records` 的后加列 `api_key_id` / `cost_pricing` 登记在
+`ADDITIVE_COLUMNS`（`api_key_id` / `origin` 是**历史兼容保留列**，外部模型 API 已下线）；口径与接口见
 [`usage-gateway.md`](../功能文档/usage-gateway.md)。
 
 **schema 变更规则**（本地库有真实数据）：

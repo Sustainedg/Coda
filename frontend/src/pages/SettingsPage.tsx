@@ -6,7 +6,6 @@ import { DesktopSettingsPanel } from '../components/DesktopSettingsPanel'
 import { DeviceSettingsPanel } from '../components/DeviceSettingsPanel'
 import { UserAdminPanel } from '../components/UserAdminPanel'
 import { CredentialVault } from '../components/CredentialVault'
-import { ExternalApiPanel } from '../components/ExternalApiPanel'
 import { ExternalMcpPanel } from '../components/ExternalMcpPanel'
 import { GatewayManager } from '../components/GatewayManager'
 import { KernelManager } from '../components/KernelManager'
@@ -40,7 +39,6 @@ const ALL_TABS = [
   { id: 'users', label: '用户' },
   { id: 'chat', label: '对话' },
   { id: 'gateways', label: '网关' },
-  { id: 'external', label: '外部 API' },
   { id: 'external-mcp', label: '外部 MCP' },
   { id: 'credentials', label: '凭据' },
   { id: 'backup', label: '备份' },
@@ -252,7 +250,6 @@ export function SettingsPage() {
 
         {tab === 'gateways' && <GatewayManager />}
 
-        {tab === 'external' && <ExternalApiPanel />}
 
         {tab === 'external-mcp' && <ExternalMcpPanel />}
 

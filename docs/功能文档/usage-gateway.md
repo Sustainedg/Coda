@@ -4,7 +4,7 @@
 > `docs/功能文档/上下文窗口与自动压缩.md`、`docs/功能文档/轨迹调试视图.md`、
 > `docs/架构/usage-normalization.md`
 
-本文是「计量 / 记录网关 / 外部 API / 成本」这条链路的**现状说明书**：能做什么、口径是
+本文是「计量 / 记录网关 / 成本」这条链路的**现状说明书**：能做什么、口径是
 什么、怎么配置、边界在哪。实现口径见 `docs/说明/context-usage.md` 与代码注释。
 
 ---
@@ -17,9 +17,9 @@
 - 内核不报 → 只能按内容估算，窗口数字不准；
 - 用量读 `messages.usage`，删对话 / 删消息用量就消失；
 - 同一请求多次上报 / 重试无法请求级去重；
-- 没有成本口径，也没有对外模型入口。
+- 没有成本口径。
 
-现在的目标是：**平台自己过磅（一手账本）+ 原生解析兜底 + 外部 API 计量**，并且**不重复记账**。
+现在的目标是：**平台自己过磅（一手账本）+ 原生解析兜底 + 历史消息一次性回填**，并且**不重复记账**。
 
 ---
 
@@ -31,10 +31,9 @@
                     ▼
               usage_records（单一账本）
                     ▲
-[native] 适配器解析内核事件 ──┘（运行中实时更新同一行）
-[external] 外部客户端 ──► /api/model-gateway ──┘（origin=external, api_key_id）
+ [native] 适配器解析内核事件 ──┘（运行中实时更新同一行）
 
-用量页 / 上下文面板 / 审计 / 成本 / 配额 都读这个账本
+用量页 / 上下文面板 / 审计 / 成本 都读这个账本
 ```
 
 三条链路的权威边界：
@@ -44,7 +43,10 @@
 | **记录网关（scoped）** | CLI → 本机代理 → 上游 | 代理在响应终态读上游 `usage`（一手） |
 | **原生（global）** | CLI 直连上游 | 适配器解析内核事件（二手兜底）；运行中实时入账 |
 | **进程内 Harness** | 平台自己的 HTTP 客户端 | 本身就是一手（`source=harness`） |
-| **外部 API** | 外部客户端 → `/api/model-gateway` | 代理读上游 `usage`，`origin=external` |
+
+> **历史说明**：裸模型代理「外部模型 API」（`/api/model-gateway` + `/api/api-keys` + 设置页
+> 「外部 API」）已下线。`usage_records.origin` / `api_key_id` 两列按向后兼容原则**无损保留**，
+> 旧库残留的 `origin=external` 行默认不进入用量统计，也不会出现在「按智能体」榜单。
 
 **互斥不双记**：一次 run 收尾按 `gateway > native > harness > none` 判权。已有 gateway 行时，
 原生 `usage` 只做展示、不再入账；没有才把原生累计补进本 run 的唯一那一行；两边都没有就记
@@ -76,16 +78,20 @@
 - 快照失效线：平台压缩时间、内核原生压缩时间、`session_id` 清空；比较的是**采集时刻**
   （`context_snapshot_at`），不是消息创建时刻。
 
-### 3.3 账本启用边界
+### 3.3 单一账本（启动一次性回填）
 
-首次写入账本时在 `platform_settings` 记 `usage_ledger_started_at`，并用**本 run 的消息创建
-时刻**对齐，避免边界轮被「旧消息段 + 账本段」各算一次。
+用量页**只读 `usage_records` 这一张表**，不再按 `usage_ledger_started_at` 做「旧消息段 + 账本段」
+双源拼接。老库升级时的历史用量靠**启动一次性幂等回填**补齐：
 
-用量页按此分段：
+- `runtime/usage_ledger.backfill_legacy_messages()` 把历史 `messages.usage` 补成
+  `source=legacy` 的账本行，写完在 `platform_settings` 记 `usage_ledger_legacy_backfilled`；
+- 之后的启动读到标记即毫秒级短路，不再扫消息表；
+- 防双记：消息带 `run_id` 且该 run 已有 gateway / native / harness 行 → 跳过；无 `run_id`
+  但落在账本启用之后的旧消息 → 跳过；
+- 归一化**保留 `message.usage_protocol`**（避免 `deepseek_camel` / `pi_camel` 分离式被当成包含式）。
 
-1. `created_at >= usage_ledger_started_at` → 读 `usage_records`；
-2. `created_at < usage_ledger_started_at` → 读 `messages`（归到 `legacy`）；
-3. 两段相加；同一笔不重复。
+据此，**用量总览 = 账本明细求和 = 对话页已落库汇总**，三处 100% 一致；空计费行
+（只有窗口快照 / 上游失败）统一由 `has_billing_tokens()` 排除。
 
 ---
 
@@ -101,18 +107,14 @@ usage_records(id, owner_id, conversation_id, run_id, request_id, source, origin,
               # UNIQUE(run_id, source, request_id) 去重（INSERT OR IGNORE）
               # 缺数据 = NULL；cost_source = reported / estimated / unknown
 
-api_keys(id, owner_id, name, gateway_id→gateways, key_mask, key_hash UNIQUE,
-         enabled, revoked_at, last_used_at,
-         daily/monthly_request_limit, daily/monthly_token_limit, created_at, updated_at)
-         # 只存 sha256；明文 cosk_… 只返回一次；配额为空/0 = 不限制
-
 usage_pricing(id, owner_id, model_pattern, input/output/cache_read/cache_creation_per_million,
               enabled, created_at, updated_at)
               # 手工价（美元/百万 token）；owner_id 为空 = 平台级
 ```
 
 - `source`：`gateway` / `native` / `harness` / `legacy`。
-- `origin`：`internal` / `external`。
+- `origin` / `api_key_id`：**历史兼容保留列**（曾用于已下线的外部模型 API）；新逻辑不再写入，
+  旧库 / 老备份仍有这两列，默认统计口径排除 `origin=external` 行。
 - `cost_pricing`：成本依据（手工价 id / 目录模型 + 快照哈希 + 费率）。
 - 新表由 `create_all` 自动建；后加列（`api_key_id`、`cost_pricing`）登记在
   `models.ADDITIVE_COLUMNS["usage_records"]`，旧库启动自动补列。
@@ -221,35 +223,32 @@ passthrough 模式下从客户端请求头收集凭据值，一并从上游错�
 
 ---
 
-## 9. 外部模型 API
+## 9. 外部模型 API（已下线）
 
-**代码**：`app/api_keys.py`（签发/校验/配额）、`api/api_keys.py`（管理接口）、
-`api/model_gateway.py`（外部路由）、`runtime/recording_gateway.py:persist_usage()`。
+裸模型透传代理「外部模型 API」（`app/api_keys.py`、`api/api_keys.py`、`api/model_gateway.py`、
+设置页「外部 API」面板）已**下线并移除代码**。它没有独立于对话 / 内部记录网关的价值，而相关
+的**账本明细 / CSV 导出**与**手工模型单价**已迁入「用量」页承接。
 
-- **API Key**：`cosk_` 前缀，**只存 sha256**，明文只在签发时返回一次；列表只给掩码；
-  吊销保留审计行；必须绑定**自定义网关**。
-- **入口**：`/api/model-gateway/<path>`（不进公开 OpenAPI）。同协议直通（Anthropic Messages
-  / OpenAI Chat / Responses），平台用绑定网关的上游密钥 `inject` 转发。
-- **记账**：`origin=external` + `api_key_id`，按 Key 归属。
-- **配额**：按 Key 的日 / 月**请求数**与 **token 数**，转发前按已用量判，超限 429（不预扣）。
-- **非推理请求**（`/models` 等）：只转发、不记账、不占配额。
-- **安全**：`?api_key=` 只用于鉴权，转发前从查询串剔除；客户端带来的 key 不透传上游。
-
-> **网络暴露提醒**：默认部署脚本 / Docker **监听 `0.0.0.0`**，`/api/model-gateway/...` 在服务
-> 可达的网络里就能被访问，唯一的门是 `cosk_…` 密钥。只给本机用请设 `CODA_HOST=127.0.0.1`
-> （Docker 映射写成 `127.0.0.1:8010:8010`）；对外开放请加反向代理 + TLS + 来源限制，并保持
-> `CODA_AUTH_ENABLED=true`。
+保留项（**不要误删**）：内部记录网关（`runtime/recording_gateway.py`、`api/usage_gateway.py`、
+`api/_forward.py`、`runtime/gateway.py:bind_recording()`）、`usage_records` / `usage_pricing` 模型、
+`model_catalog.py`，以及 `usage_records.origin` / `api_key_id` 两列（向后兼容保留）。
 
 ---
 
 ## 10. 审计与回填
 
-- `GET /api/usage/records`：账本明细分页（`run_id` / `conversation_id` / `source` 过滤）。
+- `GET /api/usage/records`：账本明细分页（`run_id` / `conversation_id` / `source` /
+  `start`+`end` / `agent_id` 过滤）。默认只看含真实计费 token 的行（`include_empty=true`
+  可看仅窗口快照行），默认排除历史外部残留（`include_external=true` 可带上）。
   管理员看全部，普通用户只看自己。
-- `GET /api/usage/records/export.csv`：CSV 导出（最多 5 万行，带 BOM）。
-- `scripts/backfill_usage_records.py`：把**账本启用前**的历史 `messages.usage` 补成
-  `source=legacy` 的账本行；默认 dry-run，`--apply` 才写；幂等；回填后把启用边界前移。
-- `bootstrap.backfill_ownership`：鉴权开启时把老账本行 / API Key 的 `owner_id` 回填给管理员
+- `GET /api/usage/records/export.csv`：CSV 导出（最多 5 万行，带 BOM），过滤口径与明细分页一致。
+- `runtime/usage_ledger.backfill_legacy_messages()`：启动时一次性把历史 `messages.usage` 补成
+  `source=legacy` 的账本行（幂等，写 `usage_ledger_legacy_backfilled` 标记后短路）。
+- `scripts/backfill_usage_records.py`：离线版，与启动回填同逻辑；默认 dry-run，`--apply` 才写；
+  脚本以 `force` 无视完成标记重新扫描，确保预览与写入看到的是同一批消息。
+- `GET /api/conversations/{id}` 的 `usage_summary`：单对话账本汇总（与总览同源），供对话页
+  「本对话消耗」显示；在途 `active_run` 的账本行已从基线排除，流式增量由前端 `live` 叠加。
+- `bootstrap.backfill_ownership`：鉴权开启时把老账本行的 `owner_id` 回填给管理员
   （`usage_pricing` 的 `owner_id=NULL` 是平台级语义，**不回填**）。
 
 ---
@@ -269,13 +268,12 @@ passthrough 模式下从客户端请求头收集凭据值，一并从上游错�
 
 | 接口 | 作用 |
 | --- | --- |
-| `GET /api/usage/overview` | 分段汇总 + `by_source` + `cost_usd` / `cost_coverage` |
-| `GET /api/usage/records` | 账本明细（分页 / 过滤） |
-| `GET /api/usage/records/export.csv` | 账本 CSV 导出 |
+| `GET /api/usage/overview` | 单一账本汇总 + `by_source` + `cost_usd` / `cost_coverage` |
+| `GET /api/usage/records` | 账本明细（分页 / 时间 / 来源 / 智能体 / 空行过滤） |
+| `GET /api/usage/records/export.csv` | 账本 CSV 导出（过滤口径同上） |
 | `GET/POST/DELETE /api/usage/pricing` | 手工单价 |
-| `POST/GET/PATCH/DELETE /api/api-keys` | 外部 API Key 签发 / 列表 / 调参 / 吊销 |
-| `/api/model-gateway/<path>` | 外部模型入口（API Key 鉴权，不进公开文档） |
 | `/api/internal/usage-gateway/<token>/<path>` | 记录网关内部转发（一次性 token + 回环） |
+| `GET /api/conversations/{id}` | 含 `usage_summary`（单对话账本汇总） |
 | `GET /api/conversations/{id}/context` | 上下文面板（运行中账本快照优先） |
 
 ---
@@ -288,11 +286,9 @@ passthrough 模式下从客户端请求头收集凭据值，一并从上游错�
 | `tests/test_recording_gateway.py` | token 生命周期、URL 拼接、转发头、SSE 解析、运行中实时入账、网关报文轨迹、passthrough 凭据擦除 |
 | `tests/test_trace.py` | 轨迹开关、脱敏、结构感知裁剪、体积上限、分页与级联删除 |
 | `tests/test_gateway_binding.py` | direct / record / 回退 / 官方 vs 自定义 |
-| `tests/test_model_gateway.py` | 外部鉴权、密钥注入、外部记账、配额 429、非推理请求 |
-| `tests/test_api_keys.py` | 签发只回一次明文、掩码、吊销、配额校验 |
 | `tests/test_model_catalog.py` | 目录解析、别名/前缀查价、坏数据保留旧快照 |
 | `tests/test_native_compaction.py` | Claude/Codex 原生压缩配置与窗口夹取 |
-| `tests/test_usage.py` / `test_context.py` | 用量页分段/成本覆盖率、上下文账本分支 |
+| `tests/test_usage.py` / `test_context.py` | 单一账本合账/回填/成本覆盖率、上下文账本分支 |
 
 完成定义：`bash scripts/test.sh` 全绿；前端改动时 `npm run build` 全绿。
 
@@ -317,18 +313,18 @@ passthrough 模式下从客户端请求头收集凭据值，一并从上游错�
    `usage_protocol` 归一化。真正无法代理的是**没有任何 base_url 写入点**的内核：
    Doubao / Antigravity / Custom CLI，轨迹里如实标注「不可见」，不伪造。
    详见 [`轨迹调试视图.md`](轨迹调试视图.md)。
-4. **内部 run 没有配额 / 限流**：配额只存在于外部 API Key 路由；记录网关转发内部流量时不做
-   额度判断。
-5. **外部 API 只有请求数 / token 配额，没有 USD 预算**：不像对照实现那样按「已花费美元 +
-   未定价请求门禁」拦截；也没有 Key 级模型白名单。
+4. **内部 run 没有配额 / 限流**：记录网关转发内部流量时不做额度判断。
+5. **外部模型 API 已下线**：不再有外部 Key 的请求数 / token 配额、USD 预算或模型白名单；
+   相关后端代码与设置页入口均已移除（`usage_records.origin` / `api_key_id` 仅作兼容保留）。
 6. **目录价是参考估算**：按 provider/model 精确/别名/前缀匹配；模型短别名（如 `sonnet`）可能
    查不到完整模型 id；不继承未知中转的官方价；不重算历史。没有上下文分档 / 推理单独计价。
 7. **平台不做运行中自动压缩**：平台压缩只在每轮开始前触发；运行中的压缩交给内核自己的
    auto-compact（由 7.2 的配置驱动）。不做「按账本水位在流中途改上下文」。
 8. **不是逐 token 实时计量**：记录网关在请求终态落账；原生按事件（每请求/步）更新，不是
    每个 token 一次。
-9. **审计视图没有筛选条**：后端 `/usage/records` 支持过滤，前端只展示最近 20 条 + 导出。
-10. **移动端没有外部 API / 单价 / 审计面板**：这些低频管理动作只在桌面端设置页。
+9. **账本明细已迁入「用量」页**：支持时间范围联动、来源筛选、分页加载与 CSV 导出；
+   移动端仍保持轻量总览，不重复实现这些低频管理动作。
+10. **移动端不提供账本明细 / 单价管理**：这些低频管理动作只在桌面端「用量」页。
 11. **公网安全需自行补齐**：默认监听 `0.0.0.0`；TLS、反向代理、来源限制、限流不在本项目内。
 12. **回填只补账本启用前的通用历史**：没有对照实现那种按内核逐轮修复（Codex rollout 修复）
     的离线工具。
@@ -350,7 +346,7 @@ passthrough 模式下从客户端请求头收集凭据值，一并从上游错�
 | 原生计量 | Claude/Codex/Harness；其余估算 | 7 种内核逐家权威边界 + 修复工具 |
 | 上下文 | 平台压缩 + Claude/Codex 原生配置 | 6 种内核原生压缩配置生成 + 版本化估算 |
 | 成本 | 手工价 > 目录价，coverage | 目录 + 分档 + 缓存/推理价 + coverage |
-| 外部 API | 请求数/token 配额 | USD 预算 + 未定价门禁 + 模型白名单 |
+| 外部模型 API | 已下线（已移除代码） | USD 预算 + 未定价门禁 + 模型白名单 |
 | 实时用量 | 每 run 单行实时更新 | 逐 model_call 落账 + 时间窗 live activity |
 
 差异不是“谁对谁错”：本项目是本地优先、Python 栈、同协议优先；对照实现是多租户产品级。
@@ -361,7 +357,7 @@ passthrough 模式下从客户端请求头收集凭据值，一并从上游错�
 ## 16. 相关文件
 
 ```text
-backend/app/models.py                         # UsageRecord / ApiKey / UsagePricing / ADDITIVE_COLUMNS
+backend/app/models.py                         # UsageRecord / UsagePricing / ADDITIVE_COLUMNS
 backend/app/runtime/usage_ledger.py           # 归一化、去重、权威源、成本、原生实时行
 backend/app/runtime/recording_gateway.py      # 一次性 token、转发、tee、记账
 backend/app/runtime/gateway.py                # GatewayBinding direct / record
@@ -369,15 +365,13 @@ backend/app/runtime/context.py                # 上下文口径、运行中账�
 backend/app/runtime/service.py                # 运行层接线、原生实时入账、原生压缩策略
 backend/app/api/usage.py                      # 用量总览 / 明细 / 导出 / 单价
 backend/app/api/usage_gateway.py              # 内部记录网关路由
-backend/app/api/model_gateway.py              # 外部模型网关路由
-backend/app/api/api_keys.py                   # 外部 API Key 管理接口
-backend/app/api/_forward.py                   # 两条网关共用的流式转发
-backend/app/api_keys.py                       # Key 签发 / 哈希 / 掩码 / 配额判定
+backend/app/api/_forward.py                   # 内部记录网关的流式转发 / 一手记账
 backend/app/model_catalog.py                  # models.dev 目录价
 backend/app/agents/builtin/util.py            # 原生压缩配置纯函数
 backend/app/agents/builtin/claude_code.py     # Claude 压缩环境变量
 backend/app/agents/builtin/codex.py           # Codex -c 压缩覆盖
 scripts/backfill_usage_records.py             # 历史回填（默认 dry-run）
 frontend/src/components/UsageReport.tsx       # 用量页（来源 / 成本）
-frontend/src/components/ExternalApiPanel.tsx  # 外部 API 设置面板
+frontend/src/components/UsageLedgerPanel.tsx  # 用量页「账本明细」视图
+frontend/src/components/UsagePricingPanel.tsx # 用量页「模型单价」视图
 ```

@@ -472,43 +472,21 @@ CLI → http://127.0.0.1:<port>/api/internal/usage-gateway/<token>/... → 上�
 > `messages.context_tokens` 快照为主（账本行用于校准）。可选回填脚本见
 > `scripts/backfill_usage_records.py`（默认 dry-run）。
 
-### 4.5 外部模型 API（可选产品化）
+### 4.5 外部模型 API（已下线）
 
-平台也可以对外提供模型入口，让脚本 / 第三方客户端用平台签发的密钥调用：
+裸模型代理「外部模型 API」（`/api/model-gateway` + `/api/api-keys` + 设置页「外部 API」面板 +
+`app/api_keys.py` / `api/api_keys.py` / `api/model_gateway.py`）已**下线并移除代码**：它没有
+独立于对话 / 内部记录网关的价值。真正有平台价值的**账本明细 / CSV 导出**与**手工模型单价**
+已迁入「用量」页（`UsageLedgerPanel` / `UsagePricingPanel`）。
 
-```
-外部客户端 → /api/model-gateway/v1/...（Bearer cosk_…）→ key 绑定的上游网关
-                        │ 注入上游密钥（inject）、同协议直通
-                        ▼
-              usage_records（origin=external, api_key_id=…）
-```
-
-- **API Key**（`api_keys`）：`POST/GET/PATCH/DELETE /api/api-keys`；**只存 sha256**，明文
-  `cosk_…` 只在签发时返回一次，列表只给掩码；吊销保留审计行。key 必须绑定**自定义网关**。
-- **外部网关**：`/api/model-gateway/{path}`（`include_in_schema=False`）。同协议直通，复用
-  记录网关的转发 / tee 逻辑（`api/_forward.py`）；`origin=external`、`api_key_id` 落账。
-  `?api_key=` 只用于鉴权，转发前会从查询串里剔除，不泄露给上游。`/models` 这类非推理请求
-  只转发、不记账、不占配额。
-- **配额**：按 key 的日 / 月请求数与 token 数，**转发前按已用量判**，超限 429。当前请求
-  的 token 要等响应终态才知道，所以是「不预扣」的保守策略。
-- **成本**（`usage_pricing` + models.dev 目录）：**手工价 > 目录价 > unknown**。手工价按
-  owner（个人 + 平台级）与最长前缀匹配；目录价按 provider/model（含 provider 别名、
-  `provider/model` 前缀写法）匹配，不认识的中转**不继承**官方价。只对**写入之后**的新账本行
-  计价（`cost_source=estimated` + `cost_pricing` 记录依据），**不重算历史**。目录在启动时读
-  磁盘快照、后台从 `models.dev` 刷新（失败保留旧快照，不阻塞启动）。
-  `GET/POST/DELETE /api/usage/pricing`；用量页额外返回 `cost_usd` / `cost_coverage`
-  （reported / estimated / unknown 行数）。
-- **审计**：`GET /api/usage/records`（分页明细）+ `GET /api/usage/records/export.csv`
-  （CSV 导出，最多 5 万行）。管理员看全部，普通用户只看自己。
-- **前端**：设置 → **外部 API** 面板（`components/ExternalApiPanel.tsx`）提供 Key 签发 /
-  吊销（明文只显示一次 + 复制）、单价维护、最近账本审计与 CSV 导出；用量页已能显示账本
-  口径与 `by_source`。该面板只在桌面端设置页出现（低频管理动作，移动端不重复实现）。
-
-> **网络暴露提醒**：平台不主动做公网网关，但默认部署脚本 / Docker **监听 `0.0.0.0`**
-> （`scripts/serve.sh` 与 `docker-compose.yml`），因此 `/api/model-gateway/...` 在服务可达的
-> 网络里就能被访问——**唯一的门是 `cosk_…` 密钥**。只给本机用请设 `CODA_HOST=127.0.0.1`
-> （Docker 则把端口映射写成 `127.0.0.1:8010:8010`）；真要对局域网 / 公网开放，请加反向代理
-> + TLS + 来源限制，并确保 `CODA_AUTH_ENABLED=true`（否则能访问服务的人都能签 Key）。
+- **保留（不要误删）**：内部记录网关（`runtime/recording_gateway.py`、`api/usage_gateway.py`、
+  `api/_forward.py`、`runtime/gateway.py:bind_recording()`）、`UsageRecord` / `UsagePricing`、
+  `model_catalog.py`、`GET/POST/DELETE /api/usage/pricing`、`GET /api/usage/records` 与
+  `/api/usage/records/export.csv`。
+- **向后兼容**：`usage_records.origin` / `api_key_id` 两列与老库物理表 `api_keys` **一律保留不删**，
+  旧库升级 / 老备份恢复不受影响；默认统计与明细口径排除 `origin=external` 残留行，也不会出现
+  「（已移除的智能体）」。
+- **成本**不变：**手工价 > models.dev 目录价 > unknown**，只对写入之后的新账本行计价，不重算历史。
 
 ## 5. 技能（Skill）
 
@@ -972,10 +950,7 @@ usage_records(id, owner_id, conversation_id, run_id, request_id, upstream_reques
               # 跨来源幂等另有 UNIQUE(upstream_request_id)（可空）；telemetry_source 区分 Agent 自报 / 网关旁路
               # Message.usage 只是展示快照；用量页 / 审计 / 成本的权威源是本表
               # 缺数据记 NULL + cost_source=unknown，不伪造 0
-              # api_key_id：外部流量归属（internal 为空）；老库由 ADDITIVE_COLUMNS 补列
-api_keys(id, owner_id, name, gateway_id→gateways, key_mask, key_hash UNIQUE, enabled, revoked_at,
-         last_used_at, daily/monthly request/token limits, created_at, updated_at)
-         # 只存 sha256；明文 cosk_… 只在签发时返回一次；配额为空/0 = 不限制
+              # origin / api_key_id：历史兼容保留列（曾用于已下线的外部模型 API），新逻辑不再写入
 usage_pricing(id, owner_id, model_pattern, input/output/cache_read/cache_creation_per_million,
               enabled, created_at, updated_at)
               # 手工价（美元/百万 token）；只对写入之后的新账本行生效，不重算历史
@@ -1437,8 +1412,8 @@ frontend/
   适配器选项仍由 `DynamicForm` 渲染；内核只管**本机那份可执行文件**的装 / 升 / 卸。
   **内核管理只有一处**（桌面端「设置 → 内核管理」；移动端「设置 → 内核管理」进独立一页），
   老地址 `/runtimes` 重定向到桌面端那个标签页。
-- **桌面端设置页按设置类型分标签页**：系统（主题 / 网络代理） · 桌面 · 账号 · 用户（仅管理员） ·
-  对话 · 网关 · 外部 API · 凭据 · 备份 · 内核管理 · 关于（`pages/SettingsPage.tsx` 的 `ALL_TABS`），当前页写在
+- **桌面端设置页按设置类型分标签页**：系统（主题 / 网络代理） · 桌面 · 设备 · 账号 · 用户（仅管理员） ·
+  对话 · 网关 · 外部 MCP · 凭据 · 备份 · 内核管理 · 关于（`pages/SettingsPage.tsx` 的 `ALL_TABS`），当前页写在
   `?tab=` 上（刷新、分享链接、老地址重定向都能落到正确的页）。标签栏独占一行（页头只留标题，
   分割线交给标签栏）；标签数量以 `ALL_TABS` 为准，不在文档里写死。
   分页只是分组 —— 各项设置的组件与语义没变，每个组件仍自带标题与说明；**只读信息收进「关于」**

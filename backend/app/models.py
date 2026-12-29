@@ -171,7 +171,8 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         # 用户消息与升级前的历史助手消息为空。
         "run_id": "VARCHAR(64)",
     },
-    # 外部 API Key 计量是后加的：老账本行留空 = 内部流量（平台托管 / 原生）。
+    # 历史兼容保留列：``api_key_id`` / ``origin`` 曾用于「外部模型 API」计量，该功能已下线；
+    # 但旧库的 ``usage_records`` 表与老备份里仍有这两列，为向后兼容**保留不删**，新逻辑不再写。
     # 新库由 create_all 按最新结构建表，这里只在旧表上补列。
     "usage_records": {
         "api_key_id": "VARCHAR(64)",
@@ -917,46 +918,6 @@ class UsageRecord(SQLModel, table=True):
     request_started_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
     #: 请求完成（统计分桶用它，而不是请求开始）。
     created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime, index=True))
-
-
-class ApiKey(SQLModel, table=True):
-    """外部模型 API 的长期访问密钥（**只存哈希**，明文只在签发时返回一次）。
-
-    外部客户端带 ``Authorization: Bearer cosk_…`` 调 ``/api/model-gateway/...``；平台按哈希
-    查表、用绑定网关的上游密钥转发，并把用量记成 ``origin=external`` + ``api_key_id``。
-    配额按日 / 月，超限 429。吊销只置 ``revoked_at`` / ``enabled=False``，保留审计。
-    """
-
-    __tablename__ = "api_keys"
-
-    id: str = Field(default_factory=new_id, primary_key=True)
-    owner_id: str | None = Field(default=None, sa_column=Column(String(64), index=True))
-    name: str = Field(default="", sa_column=Column(String(120), nullable=False, default=""))
-    #: 绑定的自定义网关（平台持有上游密钥，代理用 inject 模式转发）。
-    gateway_id: str = Field(
-        sa_column=Column(
-            String(64),
-            ForeignKey("gateways.id", ondelete="CASCADE"),
-            nullable=False,
-            index=True,
-        )
-    )
-    #: 展示用掩码（如 ``cosk_1a2b…9f0e``）；不是秘密。
-    key_mask: str = Field(sa_column=Column(String(64), nullable=False))
-    #: sha256(明文 key)；唯一，校验时直接按哈希等值查库。
-    key_hash: str = Field(
-        sa_column=Column(String(64), nullable=False, unique=True, index=True)
-    )
-    enabled: bool = Field(default=True, sa_column=Column(Boolean, nullable=False, default=True))
-    revoked_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
-    last_used_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
-    #: 日 / 月配额；为空或 0 = 不限制。请求数在转发前判，token 在转发前按已用量判。
-    daily_request_limit: int | None = Field(default=None, sa_column=Column(Integer))
-    daily_token_limit: int | None = Field(default=None, sa_column=Column(Integer))
-    monthly_request_limit: int | None = Field(default=None, sa_column=Column(Integer))
-    monthly_token_limit: int | None = Field(default=None, sa_column=Column(Integer))
-    created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime, index=True))
-    updated_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
 
 
 class UsagePricing(SQLModel, table=True):

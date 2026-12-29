@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { RefreshIcon } from '../components/Icons'
 import { UsageReport } from '../components/UsageReport'
+import { UsageLedgerPanel } from '../components/UsageLedgerPanel'
+import { UsagePricingPanel } from '../components/UsagePricingPanel'
 import { api, ApiError } from '../lib/api'
 import { dayInputValue, usageRangeQuery, type UsageRangeKind } from '../lib/usage'
 import type { UsageOverview } from '../lib/types'
@@ -14,22 +16,50 @@ const RANGES: { kind: UsageRangeKind; label: string }[] = [
   { kind: 'all', label: '全部' },
 ]
 
+/** 用量页的三个二级视图（`?view=` 同步，刷新不丢状态）。 */
+type UsageView = 'overview' | 'ledger' | 'pricing'
+
+const VIEWS: { kind: UsageView; label: string }[] = [
+  { kind: 'overview', label: '总览' },
+  { kind: 'ledger', label: '账本明细' },
+  { kind: 'pricing', label: '模型单价' },
+]
+
+function resolveView(value: string | null): UsageView {
+  return value === 'ledger' || value === 'pricing' ? value : 'overview'
+}
+
 /**
- * 用量页：把平台记录下来的 token 消耗与技能调用汇总到一处。
+ * 用量页：平台统一账本的三个视图 —— 总览 / 账本明细 / 模型单价。
  *
- * token 数据来自每条助手回复里保存的用量计数（各适配器上报的字段名在后端已归一化）；
- * 技能用量是**调用次数**——从消息里的工具调用识别（Claude Code 的 ``Skill`` 工具），
- * 按所选时间范围统计。仪表盘本体是 `components/UsageReport.tsx`（与智能体设定页
- * 「统计」标签共用唯一一份），这里只管时间范围、加载与刷新。
+ * token 一律读自后端统一账本（`usage_records`，与对话页「本对话消耗」同源）；
+ * 技能用量是**调用次数**，从消息里的工具调用识别。仪表盘本体是
+ * `components/UsageReport.tsx`（与智能体设定页「统计」标签共用唯一一份）；
+ * 账本明细与单价分别由 `UsageLedgerPanel` / `UsagePricingPanel` 承载。这里只管
+ * 二级视图切换、时间范围、加载与刷新。
  */
 export function UsagePage() {
   const navigate = useNavigate()
+  const [params, setParams] = useSearchParams()
+  const view = resolveView(params.get('view'))
+
   const [data, setData] = useState<UsageOverview | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [range, setRange] = useState<UsageRangeKind>('week')
   const [customStart, setCustomStart] = useState(() => dayInputValue(new Date(Date.now() - 6 * 86_400_000)))
   const [customEnd, setCustomEnd] = useState(() => dayInputValue(new Date()))
+  /** 账本明细 / 模型单价视图的重新加载信号：页头「刷新」自增即触发。 */
+  const [refreshKey, setRefreshKey] = useState(0)
+
+  const setView = (next: UsageView) => {
+    const nextParams = new URLSearchParams(params)
+    if (next === 'overview') nextParams.delete('view')
+    else nextParams.set('view', next)
+    setParams(nextParams, { replace: true })
+  }
+
+  const query = usageRangeQuery(range, customStart, customEnd)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -44,8 +74,13 @@ export function UsagePage() {
   }, [range, customStart, customEnd])
 
   useEffect(() => {
-    void load()
-  }, [load])
+    if (view === 'overview') void load()
+  }, [load, view])
+
+  const refresh = () => {
+    if (view === 'overview') void load()
+    else setRefreshKey((value) => value + 1)
+  }
 
   return (
     <>
@@ -53,25 +88,27 @@ export function UsagePage() {
         <div>
           <h1 className="page-title">用量</h1>
           <p className="page-desc">
-            token 消耗与技能调用的总览，按所选时间范围汇总助手回复里记录的用量。
+            统一用量账本：总览、账本明细与模型单价，全部读自同一份账本。
           </p>
         </div>
         <div className="spacer" />
-        <div className="tabs">
-          {RANGES.map((item) => (
-            <button
-              key={item.kind}
-              className={`tab${range === item.kind ? ' active' : ''}`}
-              onClick={() => setRange(item.kind)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
+        {view !== 'pricing' && (
+          <div className="tabs">
+            {RANGES.map((item) => (
+              <button
+                key={item.kind}
+                className={`tab${range === item.kind ? ' active' : ''}`}
+                onClick={() => setRange(item.kind)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
         <button
-          className={`icon-btn usage-refresh${loading ? ' spinning' : ''}`}
-          onClick={() => void load()}
-          disabled={loading}
+          className={`icon-btn usage-refresh${loading && view === 'overview' ? ' spinning' : ''}`}
+          onClick={refresh}
+          disabled={loading && view === 'overview'}
           aria-label="刷新用量"
           title="刷新用量"
         >
@@ -80,7 +117,19 @@ export function UsagePage() {
       </header>
 
       <div className="page-body stack usage-page">
-        {range === 'custom' && (
+        <div className="tabs">
+          {VIEWS.map((item) => (
+            <button
+              key={item.kind}
+              className={`tab${view === item.kind ? ' active' : ''}`}
+              onClick={() => setView(item.kind)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        {range === 'custom' && view !== 'pricing' && (
           <div className="usage-range">
             <span className="usage-range-label">自定义区间</span>
             <input
@@ -104,12 +153,18 @@ export function UsagePage() {
           </div>
         )}
 
-        {error && <div className="banner err">{error}</div>}
-        {loading && !data && <UsageSkeleton />}
-
-        {data && (
-          <UsageReport data={data} range={range} onSkillClick={() => navigate('/skills')} />
+        {view === 'overview' && (
+          <>
+            {error && <div className="banner err">{error}</div>}
+            {loading && !data && <UsageSkeleton />}
+            {data && (
+              <UsageReport data={data} range={range} onSkillClick={() => navigate('/skills')} />
+            )}
+          </>
         )}
+
+        {view === 'ledger' && <UsageLedgerPanel query={query} refreshKey={refreshKey} />}
+        {view === 'pricing' && <UsagePricingPanel refreshKey={refreshKey} />}
       </div>
     </>
   )

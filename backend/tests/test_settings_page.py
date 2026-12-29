@@ -275,14 +275,14 @@ def test_version_history_lives_in_the_about_tab_without_system_info():
 
 @needs_frontend
 def test_external_mcp_tab_lives_in_settings_and_keeps_existing_tabs():
-    """「外部 MCP」是设置页的独立标签，不破坏既有标签与分支。"""
+    """「外部 MCP」是设置页的独立标签；「外部 API」已随外部模型 API 下线移除。"""
     page = SETTINGS.read_text(encoding="utf-8")
     assert "id: 'external-mcp', label: '外部 MCP'" in page
     assert "tab === 'external-mcp' && <ExternalMcpPanel />" in page
     assert "import { ExternalMcpPanel } from '../components/ExternalMcpPanel'" in page
-    external_at = page.index("id: 'external', label: '外部 API'")
-    mcp_at = page.index("id: 'external-mcp', label: '外部 MCP'")
-    assert mcp_at > external_at
+    # 「外部 API」标签与面板已移除（外部模型 API 下线）。
+    assert "id: 'external'" not in page
+    assert "ExternalApiPanel" not in page
     for key in ("system", "chat", "gateways", "credentials", "backup", "kernels", "about"):
         assert f"id: '{key}'" in page
 
@@ -298,3 +298,12 @@ def test_external_mcp_tab_lives_in_settings_and_keeps_existing_tabs():
         "stdio_proxy",
     ):
         assert marker in panel, f"ExternalMcpPanel 缺少 {marker}"
+
+
+@needs_frontend
+def test_usage_page_hosts_ledger_and_pricing_panels():
+    """用量页把「账本明细」与「模型单价」迁入为二级视图（外部 API 面板下线后的承接页）。"""
+    page = (FRONTEND / "src" / "pages" / "UsagePage.tsx").read_text(encoding="utf-8")
+    assert "UsageLedgerPanel" in page, "用量页应引入账本明细面板"
+    assert "UsagePricingPanel" in page, "用量页应引入模型单价面板"
+    assert "ledger" in page and "pricing" in page

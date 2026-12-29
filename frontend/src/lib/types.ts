@@ -869,6 +869,8 @@ export interface ConversationDetail {
   active_run: ActiveRunInfo | null
   /** 任务进度卡片；null 表示这条对话没有卡片 */
   task_card?: TaskCard | null
+  /** 整段对话的账本用量汇总；旧后端可能不返回（前端回退到按消息汇总） */
+  usage_summary?: ConversationUsageSummary | null
 }
 
 /**
@@ -1243,6 +1245,14 @@ export interface UsageTokens {
   cache_ratio: number | null
   /** 参与统计的消息条数 */
   messages: number
+  /** 上游请求数（同一次 run 可能发出多次 HTTP 请求）；旧后端可能不返回 */
+  requests?: number
+}
+
+/** 单条对话的账本用量汇总（`GET /api/conversations/{id}` 的 `usage_summary`）。 */
+export interface ConversationUsageSummary extends UsageTokens {
+  /** 已定价账本行的成本合计（美元）；没有任何已定价行时为 null（未知，不是 0） */
+  cost_usd?: number | null
 }
 
 export interface UsageAgentRow {
@@ -1304,31 +1314,6 @@ export interface UsageOverview {
   /** 成本覆盖率：各来源的账本行数（reported / estimated / unknown） */
   cost_coverage?: { reported: number; estimated: number; unknown: number }
   skills: UsageSkills
-}
-
-/* ---------- 外部模型 API（后端 app/api/api_keys.py · model_gateway.py）---------- */
-
-/** 一把外部 API Key（**只有掩码**，明文只在签发时返回一次）。 */
-export interface ApiKeyRow {
-  id: string
-  name: string
-  gateway_id: string
-  gateway_name?: string | null
-  key_mask: string
-  enabled: boolean
-  revoked_at?: string | null
-  last_used_at?: string | null
-  daily_request_limit?: number | null
-  daily_token_limit?: number | null
-  monthly_request_limit?: number | null
-  monthly_token_limit?: number | null
-  created_at?: string | null
-}
-
-/** 签发响应：比列表多一个一次性明文 `key`。 */
-export interface ApiKeyCreateResult extends ApiKeyRow {
-  key: string
-  key_warning: string
 }
 
 /* 对外 MCP Server（后端 app/mcp_server/） */

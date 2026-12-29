@@ -25,6 +25,7 @@ from ..runtime import registry
 from ..runtime import skills as skill_service
 from ..runtime import task_cards as task_card_service
 from ..runtime import titles
+from ..runtime import usage_ledger
 from ..runtime.trace import MAX_PAGE_LIMIT
 from ..runtime.conversations import (
     is_unread,
@@ -320,14 +321,25 @@ async def get_conversation(
         }
     participants = ordered_participants(conversation, profile, summoned_ids, extra_profiles)
     card = await task_card_service.load_card(session, conversation.id)
+    active_run = registry.active_for(conversation_id)
+    # 整段对话累计 token：读统一账本（与「用量」页同源），只在流式进行中由前端叠加增量。
+    # 正在跑的那一轮已由记录网关逐请求实时入账，必须从基线里排除，交给前端 live 增量承担，
+    # 否则「基线 + 流式增量」会把当前轮算双份。
+    usage_summary = await usage_ledger.conversation_usage_summary(
+        session,
+        conversation.id,
+        exclude_run_id=active_run.id if active_run is not None else None,
+    )
     return {
         "conversation": _conversation_read(
             conversation, profile, len(messages), participants=participants
         ).model_dump(),
         "messages": [MessageRead.model_validate(m).model_dump() for m in messages],
-        "active_run": registry.active_for(conversation_id).snapshot() if registry.active_for(conversation_id) else None,
+        "active_run": active_run.snapshot() if active_run is not None else None,
         # 任务进度卡片：没有卡时为 null。只读，没有任何写接口。
         "task_card": TaskCardRead.model_validate(card).model_dump() if card is not None else None,
+        # 对话页「本对话消耗」的数据源（已落库账本汇总）；纯增量字段，旧前端会忽略。
+        "usage_summary": usage_summary,
     }
 
 

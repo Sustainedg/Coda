@@ -3,17 +3,20 @@
 
 背景见 ``docs/功能文档/usage-gateway.md`` 的「审计与回填」章节。
 
-账本是新的权威源，但升级前的历史用量只存在于 ``messages.usage``。这个脚本把**账本启用
-之前**的助手消息补成 ``source=legacy`` 的账本行，并把 ``usage_ledger_started_at`` 前移到
-最早一条历史之前。之后用量页「账本段」覆盖全历史、「旧消息段」自然为空，数字不再依赖
-消息表，删对话也不会丢历史用量。
+账本是新的权威源，但升级前的历史用量只存在于 ``messages.usage``。这个脚本与**启动期
+自动回填**共用同一份实现（``app.runtime.usage_ledger.backfill_legacy_messages``），
+把历史助手消息补成 ``source=legacy`` 的账本行。回填之后，用量页只读账本即可覆盖全历史，
+数字不再依赖消息表，删对话也不会丢历史用量。
 
 安全约定：
 
 * **默认 dry-run**，只统计不写库；确认后加 ``--apply``；
-* **幂等**：``run_id = legacy:<message.id>``、``request_id = message.id``，靠账本唯一键去重，
-  重复执行不会多记；
-* **只补账本启用之前**的消息：启用之后的消息已由记录网关 / 原生运行层记账，回填会双记；
+* **无视完成标记**：启动回填写过 ``usage_ledger_legacy_backfilled`` 后，脚本仍以
+  ``force=True`` 重新扫描，因此预览与 ``--apply`` 看到的是同一批消息（判重靠账本唯一键）；
+* **幂等**：``run_id = message.run_id or legacy:<message.id>``、``request_id = message.id``，
+  靠账本唯一键去重，重复执行不会多记；
+* **防双记**：已被 gateway / native / harness 正常入账的 run 跳过；账本启用后没有 ``run_id``
+  的老消息也跳过（它们已由账本段记账）；
 * 回填行的时间用**消息创建时刻**，不是脚本运行时刻，保证按天统计正确。
 
 用法（数据库由 ``CODA_DATA_DIR`` / ``CODA_DATABASE_URL`` 指向真实库）：
@@ -28,97 +31,42 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
-from sqlmodel import select  # noqa: E402
-
 from app.db import SessionLocal  # noqa: E402
-from app.models import Conversation, Message  # noqa: E402
 from app.runtime import usage_ledger  # noqa: E402
-
-
-def _aware(value: datetime | None) -> datetime | None:
-    """SQLite 取出的时间可能是裸 UTC；统一补上时区再比较。"""
-    if value is None or value.tzinfo is not None:
-        return value
-    return value.replace(tzinfo=timezone.utc)
 
 
 async def _run(*, apply: bool, verbose: bool) -> int:
     async with SessionLocal() as session:
-        started_at = await usage_ledger.get_ledger_started_at(session)
-        rows = (
-            await session.execute(
-                select(Message, Conversation).join(
-                    Conversation, Conversation.id == Message.conversation_id
-                ).where(Message.role == "assistant")
-            )
-        ).all()
+        # 与启动期自动回填 100% 同逻辑；``force=True`` 让人工脚本无视完成标记重新扫描，
+        # 保证预览（dry-run）与 --apply 行为一致（判重靠账本唯一键，重复执行不会多记）。
+        stats = await usage_ledger.backfill_legacy_messages(
+            session, dry_run=not apply, force=True
+        )
+        if apply:
+            await session.commit()
 
-        candidates: list[tuple[Message, Conversation, dict]] = []
-        for message, conversation in rows:
-            if not message.usage:
-                continue
-            created_at = _aware(message.created_at)
-            if started_at is not None and created_at is not None and created_at >= started_at:
-                # 账本启用后的消息由运行时 / 网关记账，回填会双记。
-                continue
-            counts = usage_ledger.normalize_usage(message.usage)
-            if all(value is None for value in counts.values()):
-                continue
-            candidates.append((message, conversation, counts))
-
-        if not candidates:
-            print("没有需要回填的历史消息（账本已覆盖或没有可用 usage）。")
+        scanned = stats["scanned"]
+        written = stats["written"]
+        skipped = stats["skipped"]
+        if scanned == 0:
+            print("没有历史助手消息可回填（库为空或已全部覆盖）。")
             return 0
-
-        print(f"候选历史消息：{len(candidates)} 条（仅 created_at < 账本启用时刻）")
         if not apply:
-            for message, _conversation, counts in candidates[:10]:
-                print(
-                    f"  - {message.id} {message.created_at:%Y-%m-%d %H:%M} "
-                    f"input={counts['input_tokens']} output={counts['output_tokens']} "
-                    f"context={counts['context_tokens']}"
-                )
-            if len(candidates) > 10:
-                print(f"  …… 其余 {len(candidates) - 10} 条")
+            print(
+                f"扫描历史助手消息：{scanned} 条；"
+                f"将会写入 {written} 条，跳过 {skipped} 条（已入账 / 无数值）。"
+            )
             print("dry-run：未写入。确认无误后加 --apply。")
             return 0
 
-        written = 0
-        for message, conversation, counts in candidates:
-            created_at = _aware(message.created_at)
-            record = usage_ledger.build_record(
-                run_id=f"legacy:{message.id}",
-                request_id=message.id,
-                source=usage_ledger.SOURCE_LEGACY,
-                counts=counts,
-                owner_id=conversation.owner_id,
-                conversation_id=conversation.id,
-                agent_profile_id=conversation.agent_profile_id,
-                created_at=created_at,
-                request_started_at=created_at,
-            )
-            if await usage_ledger.record(session, record):
-                written += 1
-                if verbose:
-                    print(f"  + {message.id}")
-        await session.commit()
-
-        # 回填完成后把启用边界前移到最早一条历史之前：
-        # 旧消息段（created_at < started_at）变为空，账本段覆盖全历史。
-        earliest = min(_aware(message.created_at) for message, _, _ in candidates)
-        target = earliest - timedelta(seconds=1)
-        if started_at is None or target < started_at:
-            await usage_ledger.mark_ledger_started(session, when=target)
-        print(
-            f"已写入 {written} 行（重复行被唯一约束忽略）；"
-            f"账本启用时刻已前移到 {target.isoformat()}。"
-        )
+        print(f"回填完成：扫描 {scanned} 条，写入 {written} 条，跳过 {skipped} 条。")
+        if verbose:
+            print("逐条明细可在「用量 → 账本明细」或启动日志中查看。")
     return 0
 
 
@@ -127,7 +75,7 @@ def main() -> int:
         description="把历史 messages.usage 回填进 usage_records（默认 dry-run）"
     )
     parser.add_argument("--apply", action="store_true", help="真正写库（默认只预览）")
-    parser.add_argument("--verbose", action="store_true", help="逐条打印写入的消息 id")
+    parser.add_argument("--verbose", action="store_true", help="打印更多说明")
     args = parser.parse_args()
     return asyncio.run(_run(apply=args.apply, verbose=args.verbose))
 

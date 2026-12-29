@@ -184,6 +184,10 @@ export function spawnBackend(opts: SpawnOptions): BackendHandle {
         CODA_DESKTOP_LAN: opts.lanAccess ? '1' : '0',
         CODA_REGISTRATION_OPEN: 'false',
         PYTHONUNBUFFERED: '1',
+        // Windows 默认按系统代码页（GBK）输出，主进程按 UTF-8 解码；
+        // 不设置会让 backend.log 里的中文全部乱码。
+        PYTHONUTF8: '1',
+        PYTHONIOENCODING: 'utf-8',
         // 内置解释器的依赖版本必须自成一体：用户目录的 site-packages
         // （%APPDATA%\Python\Python311\site-packages）默认排在内置 site-packages
         // **之前**，客户机上残留的旧 typing_extensions 曾把打包的 4.16 遮蔽掉

@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -175,6 +176,44 @@ async def _background_warmup() -> None:
     warmup_state.current = None
 
 
+#: 非关键后台任务的启动让行时间：先让 Uvicorn 完成端口监听与首包 /api/health，
+#: 再拉起预热 / 可用性 / 模型目录 / IM / 备份 / 设备探活等后台任务。
+DEFERRED_TASKS_DELAY_SECONDS = 0.5
+
+
+async def _start_deferred_tasks(tasks: dict[str, asyncio.Task[Any]]) -> None:
+    """延迟拉起非关键后台任务，并把任务句柄登记进 ``tasks`` 供退出时统一清理。"""
+    await asyncio.sleep(DEFERRED_TASKS_DELAY_SECONDS)
+    tasks.update(
+        {
+            "warmup": asyncio.create_task(_background_warmup()),
+            "availability": asyncio.create_task(availability_service.scheduler()),
+            "model_catalog": asyncio.create_task(model_catalog.refresh_from_network()),
+            "im": asyncio.create_task(_start_im()),
+            "backup": asyncio.create_task(backup_service.scheduler()),
+            "device": asyncio.create_task(
+                device_service.scheduler(
+                    lambda: sorted(definition.id for definition in all_agents())
+                )
+            ),
+        }
+    )
+
+
+async def _cancel_task(task: asyncio.Task[Any] | None) -> None:
+    """取消并等待一个后台任务收尾（未创建或已结束时直接跳过）。"""
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception:  # noqa: BLE001 - 退出清理不能因单个后台任务失败而中断
+        logger.warning("后台任务退出清理时出错", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
@@ -247,56 +286,34 @@ async def lifespan(app: FastAPI):
         "%s %s 已就绪 — 数据目录 %s（yield 前初始化合计 %.2fs）",
         settings.app_name, __version__, settings.data_dir, time.monotonic() - step_anchor,
     )
-    # P1：技能扫描（起内核子进程，最长 120/300 秒）/ 内置 MCP 播种 / 协作恢复
-    # 全部后移到 yield 之后的后台队列——health 秒级可用，页面各自有「刷新」兜底。
-    # 详见 _background_warmup；进度经 warmup_state 暴露在 /api/health。
-    warmup_task = asyncio.create_task(_background_warmup())
-    # 运行时可用性（内核装没装、什么版本）是缓存 + 定时检测的，绝不放在请求路径上：
-    # 探测要起一次 `内核 --version` 子进程，同步跑会冻住整个事件循环。
-    detector = asyncio.create_task(availability_service.scheduler())
-    # 模型目录（参考价）：后台拉一次；失败保留磁盘快照，不影响任何请求。
-    catalog_task = asyncio.create_task(model_catalog.refresh_from_network())
-    # IM 连接：只连「启用了、凭据齐全」的那些；连不上不影响服务启动（状态显示在设置页）。
-    im_task = asyncio.create_task(_start_im())
-    # WebDAV 定时备份：每分钟醒一次查到期，到点在后台执行；没配置时只是空转检查。
-    backup_task = asyncio.create_task(backup_service.scheduler())
-    # 设备探活：定期探远程设备（在线 / 离线是探出来的），并刷新本机能力清单。
-    device_task = asyncio.create_task(
-        device_service.scheduler(lambda: sorted(definition.id for definition in all_agents()))
-    )
+    # 非关键后台任务不在 yield 前就创建：否则事件循环会在 Uvicorn 绑定端口前先推进它们，
+    # 同步的证书加载 / import 会拖慢首包 /api/health 2~4 秒。统一延迟交给
+    # _start_deferred_tasks：先让端口监听与首包完成，再拉起这批任务。
+    # 任务语义保持不变：
+    # - P1 预热队列（技能扫描 / 内置 MCP 播种 / 协作恢复，进度经 warmup_state 暴露）；
+    # - 运行时可用性缓存 + 定时检测（探测在工作线程跑，绝不进请求路径）；
+    # - 模型目录后台拉取（失败保留磁盘快照）；
+    # - IM 连接与 WebDAV 定时备份、设备探活。
+    deferred_tasks: dict[str, asyncio.Task[Any]] = {}
+    deferred_start = asyncio.create_task(_start_deferred_tasks(deferred_tasks))
     try:
         yield
     finally:
-        detector.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await detector
-        if not device_task.done():
-            device_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await device_task
-        if not catalog_task.done():
-            catalog_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await catalog_task
+        # 还停在让行期时先撤掉启动器，避免退出后又创建出一批后台任务。
+        await _cancel_task(deferred_start)
+        await _cancel_task(deferred_tasks.get("availability"))
+        await _cancel_task(deferred_tasks.get("device"))
+        await _cancel_task(deferred_tasks.get("model_catalog"))
         with contextlib.suppress(Exception):
             from .runtime import mcp_bridge
 
             await mcp_bridge.shutdown()
         await im_manager.stop_all()
-        if not im_task.done():
-            im_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await im_task
+        await _cancel_task(deferred_tasks.get("im"))
         # 定时备份：退出时停表；已经派生的单次备份任务不随调度器取消，跑完为止（历史按现状保留）。
-        if not backup_task.done():
-            backup_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await backup_task
+        await _cancel_task(deferred_tasks.get("backup"))
         # P1 预热队列：退出时取消未完成的步骤（协作恢复中断也无妨，重启会再恢复）。
-        if not warmup_task.done():
-            warmup_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await warmup_task
+        await _cancel_task(deferred_tasks.get("warmup"))
 
 
 def _is_mcp_request(path: str) -> bool:

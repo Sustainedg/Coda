@@ -383,6 +383,47 @@ def test_due_disabled_kind_never_due():
     assert backup._due(cfg, "full", None, now) is False
 
 
+async def test_scheduler_skips_when_base_url_empty(client, caplog, monkeypatch):
+    """未配置 WebDAV 地址时调度器每轮都跳过，不触发备份也不写失败记录 / 日志。"""
+    import asyncio
+    import logging
+
+    from sqlmodel import select
+
+    from app.models import BackupRun
+
+    calls = {"run": 0}
+
+    async def fail_run_backup(*_args, **_kwargs):
+        calls["run"] += 1
+        raise AssertionError("未配置 WebDAV 时不应触发备份")
+
+    monkeypatch.setattr(backup, "run_backup", fail_run_backup)
+
+    # scheduler 是无限循环：把 sleep 换成立刻抛 CancelledError，跑满两轮就退出。
+    ticks = {"n": 0}
+
+    async def fake_sleep(_seconds: float) -> None:
+        ticks["n"] += 1
+        if ticks["n"] >= 2:
+            raise asyncio.CancelledError
+
+    # 与 test_webdav_429_retries_then_explains 同款做法：只把 sleep 短路掉
+    monkeypatch.setattr("app.backup.asyncio.sleep", fake_sleep)
+
+    with caplog.at_level(logging.INFO, logger="coda"):
+        with pytest.raises(asyncio.CancelledError):
+            await backup.scheduler()
+
+    assert ticks["n"] == 2
+    assert calls["run"] == 0
+    assert not any("定时备份" in record.getMessage() for record in caplog.records)
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    async with SessionLocal() as session:
+        rows = (await session.execute(select(BackupRun))).scalars().all()
+    assert rows == []
+
+
 # ---------------------------------------------------------------------------
 # WebDAV 客户端本身的边界行为
 # ---------------------------------------------------------------------------

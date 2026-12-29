@@ -150,34 +150,56 @@ trimNodeRuntime(outDir);
 
 console.log(`✓ Node ${VERSION}（${target} → ${spec.arch}）就绪 → build/node-runtime/${spec.arch}`);
 
+/** 递归统计一个目录或文件占用的字节数（用于打印实际释放体积）。 */
+function entryBytes(target) {
+  try {
+    const stat = fs.lstatSync(target);
+    if (!stat.isDirectory()) return stat.size;
+    let total = 0;
+    for (const name of fs.readdirSync(target)) {
+      total += entryBytes(path.join(target, name));
+    }
+    return total;
+  } catch {
+    /* 路径不存在或不可读：按 0 字节统计，不影响清理 */
+    return 0;
+  }
+}
+
 /** 删掉运行时用不到的目录 / 文件；漏删不报错（发行包结构变化时最多多占点空间）。 */
 function trimNodeRuntime(dir) {
   const removed = [];
+  let freedBytes = 0;
+  const removeEntry = (full) => {
+    if (!fs.existsSync(full)) return;
+    freedBytes += entryBytes(full);
+    fs.rmSync(full, { recursive: true, force: true });
+    removed.push(path.relative(dir, full));
+  };
   for (const rel of ['include', 'share']) {
-    const full = path.join(dir, rel);
-    if (fs.existsSync(full)) {
-      fs.rmSync(full, { recursive: true, force: true });
-      removed.push(rel);
-    }
+    removeEntry(path.join(dir, rel));
   }
-  const npmDir = path.join(dir, 'lib', 'node_modules', 'npm');
-  for (const rel of [
-    path.join(npmDir, 'docs'),
-    path.join(npmDir, 'man'),
-    path.join(npmDir, 'CHANGELOG.md'),
-    path.join(npmDir, 'README.md'),
-  ]) {
-    if (fs.existsSync(rel)) {
-      fs.rmSync(rel, { recursive: true, force: true });
+  // Windows 官方 zip 解压后是 node_modules/npm，POSIX tar 包则在 lib/node_modules/npm；
+  // 两种布局都要兼容（以前只写 POSIX 路径，Windows 上 npm 文档从未被裁剪）。
+  const nodeModulesRoots = [
+    path.join(dir, 'lib', 'node_modules'),
+    path.join(dir, 'node_modules'),
+  ];
+  for (const root of nodeModulesRoots) {
+    const npmDir = path.join(root, 'npm');
+    for (const rel of ['docs', 'man', 'CHANGELOG.md', 'README.md', 'tap-snapshots']) {
+      removeEntry(path.join(npmDir, rel));
     }
-  }
-  const corepackDir = path.join(dir, 'lib', 'node_modules', 'corepack');
-  for (const rel of [path.join(corepackDir, 'CHANGELOG.md'), path.join(corepackDir, 'README.md')]) {
-    if (fs.existsSync(rel)) {
-      fs.rmSync(rel, { recursive: true, force: true });
+    const corepackDir = path.join(root, 'corepack');
+    for (const rel of ['CHANGELOG.md', 'README.md']) {
+      removeEntry(path.join(corepackDir, rel));
     }
   }
   if (removed.length) {
-    console.log(`→ 已剔除 ${removed.join('、')} 等运行时用不到的内容（详见脚本注释）`);
+    const preview = removed.slice(0, 8).join('、');
+    console.log(
+      `→ 已剔除 ${removed.length} 项运行时用不到的内容（释放 ${(freedBytes / 1024 / 1024).toFixed(1)} MB）：` +
+        `${preview}${removed.length > 8 ? ' 等' : ''}`,
+    );
   }
 }

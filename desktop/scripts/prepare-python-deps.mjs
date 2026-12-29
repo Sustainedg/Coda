@@ -158,6 +158,19 @@ if (native) {
   run(pipCmd, installArgs);
 }
 
+// ---- 2.5 清理已知只包含单测的依赖子目录（运行期无用，减少安装包零散文件）----
+const greenletTests = path.join(sitePackages, 'greenlet', 'tests');
+if (fs.existsSync(greenletTests)) {
+  fs.rmSync(greenletTests, { recursive: true, force: true });
+  console.log('→ 已清理 site-packages/greenlet/tests（仅含单测）');
+}
+// pip 安装 greenlet 时会重建开发头文件目录（构建期已删 Include/，运行期用不到）。
+const greenletInclude = path.join(runtimeRoot, 'Include', 'greenlet');
+if (fs.existsSync(greenletInclude)) {
+  fs.rmSync(greenletInclude, { recursive: true, force: true });
+  console.log('→ 已清理 Include/greenlet（仅编译期头文件）');
+}
+
 // ---- 3. 指纹：运行时与 wheelhouse 各写一份，启动时只认与 requirements 完全一致的那份 ----
 const stamp = createHash('sha256').update(fs.readFileSync(requirements)).digest('hex');
 fs.writeFileSync(path.join(runtimeRoot, '.requirements-stamp'), stamp);

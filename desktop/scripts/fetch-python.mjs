@@ -94,45 +94,177 @@ fs.rmSync(path.join(outDir, 'extract'), { recursive: true, force: true });
 //   - distutils（约 0.7MB）：Python 3.11 已弃用（3.12 移除），后端与其依赖均未使用。
 // 注意：**不能删** ensurepip / pip / setuptools —— 兜底路径（pythonRuntime.ts 的方案 C）
 // 靠 `python -m venv` 建环境，venv 默认经 ensurepip 装 pip，这条链不能断。
-trimPythonRuntime(path.join(outDir, 'python'));
+const isWin = target.startsWith('win-');
+trimPythonRuntime(path.join(outDir, 'python'), isWin);
 
 console.log(`✓ Python ${VERSION}（${target} → ${spec.arch}）就绪 → build/python-runtime/${spec.arch}/python`);
 
+/** 桌面端运行必需的路径（相对 pythonRoot）：瘦身目标不得命中它们，也不得删除它们内部的内容。 */
+function protectedPaths(pythonRoot, isWin) {
+  const rels = isWin
+    ? [
+        'Lib/ensurepip',
+        'Lib/venv',
+        'Lib/site-packages',
+        'Scripts',
+        'python.exe',
+        'python311.dll',
+        'vcruntime140.dll',
+        'vcruntime140_1.dll',
+      ]
+    : [
+        'lib/python3.11/ensurepip',
+        'lib/python3.11/venv',
+        'lib/python3.11/site-packages',
+        'bin/python3.11',
+      ];
+  return rels.map((rel) => path.resolve(pythonRoot, ...rel.split('/')));
+}
+
+/**
+ * 硬校验：目标不得等于、包含或位于任一受保护路径之内。
+ * 瘦身清单一旦写错，这里会在构建期立刻报错，而不是等到客户机起不来。
+ */
+function assertSafeTarget(target, protectedList, isWin) {
+  // Windows 文件系统不区分大小写：统一转小写后比较，防止大小写变体绕过保护。
+  const normalize = (value) => (isWin ? value.toLowerCase() : value);
+  const resolved = normalize(path.resolve(target));
+  for (const guarded of protectedList) {
+    const guardedPath = normalize(guarded);
+    if (
+      resolved === guardedPath ||
+      guardedPath.startsWith(`${resolved}${path.sep}`) ||
+      resolved.startsWith(`${guardedPath}${path.sep}`)
+    ) {
+      throw new Error(
+        `瘦身目标会触及运行必需路径，已中止：${target}（受保护：${guarded}）`,
+      );
+    }
+  }
+}
+
+/** 递归统计并删除指定扩展名的文件，返回 { count, bytes }。 */
+function removeFilesWithExtension(root, extension) {
+  let count = 0;
+  let bytes = 0;
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      // 目录已被清理或不可读：跳过它，继续处理其余文件
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith(extension)) {
+        try {
+          bytes += fs.statSync(full).size;
+          fs.rmSync(full, { force: true });
+          count += 1;
+        } catch {
+          // 单个文件删不掉不致命，继续清理其余文件
+        }
+      }
+    }
+  };
+  walk(root);
+  return { count, bytes };
+}
+
 /** 删掉后端运行用不到的模块；漏删不报错（发行包结构变化时最多多占点空间）。 */
-function trimPythonRuntime(pythonRoot) {
-  const targets = [
-    // tcl/tk：库 + 绑定
-    path.join(pythonRoot, 'lib', 'tcl8.6'),
-    path.join(pythonRoot, 'lib', 'tk8.6'),
-    path.join(pythonRoot, 'lib', 'Tix8.4.3'),
-    path.join(pythonRoot, 'lib', 'itcl4.2.4'),
-    path.join(pythonRoot, 'lib', 'tcl8'),
-    path.join(pythonRoot, 'lib', 'thread2.8.9'),
-    path.join(pythonRoot, 'lib', `python3.11`, 'tkinter'),
-    // terminfo：curses 数据库
-    path.join(pythonRoot, 'share', 'terminfo'),
-    // 开发工具类模块
-    path.join(pythonRoot, 'lib', 'python3.11', 'idlelib'),
-    path.join(pythonRoot, 'lib', 'python3.11', 'turtledemo'),
-    path.join(pythonRoot, 'lib', 'python3.11', 'pydoc_data'),
-    path.join(pythonRoot, 'lib', 'python3.11', 'lib2to3'),
-    path.join(pythonRoot, 'lib', 'python3.11', 'distutils'),
-    // bin 里的开发工具入口（idle / pydoc / 2to3）
-    path.join(pythonRoot, 'bin', '2to3'),
-    path.join(pythonRoot, 'bin', '2to3-3.11'),
-    path.join(pythonRoot, 'bin', 'idle3'),
-    path.join(pythonRoot, 'bin', 'idle3.11'),
-    path.join(pythonRoot, 'bin', 'pydoc3'),
-    path.join(pythonRoot, 'bin', 'pydoc3.11'),
-  ].filter(Boolean);
+function trimPythonRuntime(pythonRoot, isWin) {
+  // Windows（Lib/ + DLLs/）与 POSIX（lib/pythonX.Y/ + bin/）目录布局完全不同，
+  // 以前只写 POSIX 路径，在 win-x64 下几乎全落空（tcl/、Lib/idlelib、*.pdb 全在）。
+  const relTargets = isWin
+    ? [
+        // tcl/tk：库 + 绑定 + 开发头文件
+        'tcl',
+        'include',
+        'libs',
+        'Lib/tkinter',
+        // terminfo / curses 数据库：Windows 发行包里没有，忽略缺失
+        'share/terminfo',
+        // 开发工具类模块
+        'Lib/idlelib',
+        'Lib/turtledemo',
+        'Lib/pydoc_data',
+        'Lib/lib2to3',
+        'Lib/distutils',
+        // 各标准库自带的单测（运行期永远用不到）
+        'Lib/test',
+        'Lib/unittest/test',
+        'Lib/ctypes/test',
+        'Lib/sqlite3/test',
+        'Lib/email/test',
+        'Lib/json/test',
+      ]
+    : [
+        // tcl/tk：库 + 绑定
+        'lib/tcl8.6',
+        'lib/tk8.6',
+        'lib/Tix8.4.3',
+        'lib/itcl4.2.4',
+        'lib/tcl8',
+        'lib/thread2.8.9',
+        'lib/python3.11/tkinter',
+        // terminfo：curses 数据库
+        'share/terminfo',
+        // 开发工具类模块
+        'lib/python3.11/idlelib',
+        'lib/python3.11/turtledemo',
+        'lib/python3.11/pydoc_data',
+        'lib/python3.11/lib2to3',
+        'lib/python3.11/distutils',
+        'lib/python3.11/test',
+        'include',
+        // bin 里的开发工具入口（idle / pydoc / 2to3）
+        'bin/2to3',
+        'bin/2to3-3.11',
+        'bin/idle3',
+        'bin/idle3.11',
+        'bin/pydoc3',
+        'bin/pydoc3.11',
+      ];
+  const targets = relTargets.map((rel) => path.join(pythonRoot, ...rel.split('/')));
+  const protectedList = protectedPaths(pythonRoot, isWin);
+  for (const target of targets) {
+    assertSafeTarget(target, protectedList, isWin);
+  }
   const removed = [];
-  for (const t of targets) {
-    if (fs.existsSync(t)) {
-      fs.rmSync(t, { recursive: true, force: true });
-      removed.push(path.relative(pythonRoot, t));
+  for (const target of targets) {
+    if (fs.existsSync(target)) {
+      fs.rmSync(target, { recursive: true, force: true });
+      removed.push(path.relative(pythonRoot, target));
+    }
+  }
+  if (isWin) {
+    // 只删确定属于 Tk 的 DLL / 绑定模块：zlib1 / libcrypto / libssl / sqlite3 / libffi
+    // 等运行期 DLL 一个都不能动。
+    const dllsDir = path.join(pythonRoot, 'DLLs');
+    if (fs.existsSync(dllsDir)) {
+      for (const name of fs.readdirSync(dllsDir)) {
+        const lower = name.toLowerCase();
+        if (/^(tcl|tk).*\.dll$/.test(lower) || lower === '_tkinter.pyd') {
+          const full = path.join(dllsDir, name);
+          assertSafeTarget(full, protectedList, isWin);
+          fs.rmSync(full, { recursive: true, force: true });
+          removed.push(path.relative(pythonRoot, full));
+        }
+      }
     }
   }
   if (removed.length) {
-    console.log(`→ 已剔除 ${removed.length} 项桌面端用不到的模块（tcl/tk、terminfo、idlelib 等，详见脚本注释）`);
+    console.log(
+      `→ 已剔除 ${removed.length} 项桌面端用不到的模块（tcl/tk、单测、开发工具等，详见脚本注释）`,
+    );
+  }
+  const pdbs = removeFilesWithExtension(pythonRoot, '.pdb');
+  if (pdbs.count > 0) {
+    console.log(
+      `→ 已清理 ${pdbs.count} 个 .pdb 调试符号文件（释放 ${(pdbs.bytes / 1024 / 1024).toFixed(1)} MB）`,
+    );
   }
 }

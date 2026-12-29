@@ -359,6 +359,12 @@ async def scheduler() -> None:
         try:
             async with _session() as session:
                 cfg = await load_config(session)
+            # 未填写 WebDAV 地址时不存在可执行的备份：直接等下一轮，避免每分钟触发一次
+            # 「必然失败」的备份、持续往 backend.log 与 BackupRun 里刷失败记录。
+            # 注意不要改 `_due()` 的判断条件（单测按既有语义断言它）。
+            if not (cfg.base_url or "").strip():
+                await asyncio.sleep(SCHEDULER_TICK_SECONDS)
+                continue
             now = datetime.now(timezone.utc)
             for kind in ("config", "full"):
                 if is_running(kind):

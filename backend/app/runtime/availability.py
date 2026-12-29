@@ -52,6 +52,8 @@ except ZoneInfoNotFoundError:  # pragma: no cover - 取决于运行环境的时�
 #: 调度器查看「有没有排队的补测」的间隔（秒）。请求路径只往 _pending 里登记，
 #: 真正的探测由 scheduler 消费 —— 所以请求永远不会等探测，也不会每次建一个后台任务。
 WATCH_INTERVAL = 5.0
+#: 启动首帧的让行时间：先让 Uvicorn 完成端口监听与首包 health，再做启动补齐。
+STARTUP_DELAY_SECONDS = 1.0
 
 #: 已登记、等待补测的类型（进程内，无需持久化）。
 _pending: set[str] = set()
@@ -255,6 +257,9 @@ async def scheduler() -> None:
     由 ``main.lifespan`` 启动、随服务关闭被取消，因此进程里只有这一个自循环任务，
     没有「每个请求建一个任务」的孤儿任务问题。
     """
+    # 启动首帧让行：provisioning 的同步 import 与启动补测都要碰数据库 / 起子进程，
+    # 立刻执行会和 Uvicorn 监听端口、首屏请求争抢主线程。
+    await asyncio.sleep(STARTUP_DELAY_SECONDS)
     # 局部导入：provisioning 依赖本模块，顶层导入会形成循环；运行到这里时两者都已加载完。
     from . import provisioning
 

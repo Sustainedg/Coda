@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -192,8 +193,15 @@ async def refresh_from_network() -> bool:
     if not url:
         return False
     try:
+        # Windows 上创建 SSL 上下文（加载系统证书库）是同步重活（实测 ~1.5s）；
+        # 直接传给 AsyncClient 会在事件循环里卡住 Uvicorn 启动与首包 health。
+        # 用 httpx 自己的 create_ssl_context：与 AsyncClient 默认行为完全一致
+        # （macOS / 精简 Linux 上走随包的 certifi 根证书，不依赖宿主 OpenSSL 路径）。
+        ssl_context = await asyncio.to_thread(httpx.create_ssl_context)
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(DOWNLOAD_TIMEOUT_SECONDS), follow_redirects=True
+            timeout=httpx.Timeout(DOWNLOAD_TIMEOUT_SECONDS),
+            follow_redirects=True,
+            verify=ssl_context,
         ) as raw_client:
             # 遵守平台出口策略（off / block / allowlist）；被拦时保留磁盘快照。
             client = wrap_client(raw_client)

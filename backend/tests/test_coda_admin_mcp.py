@@ -360,3 +360,71 @@ def test_skill_get_truncates_long_body(fake_platform, admin_mcp):
     text = reply["result"]["content"][0]["text"]
     assert "已截断" in text
     assert len(text) < 4000
+
+
+def test_skill_list_passes_origin_kind_filter(fake_platform, admin_mcp):
+    """skill_list 支持按正交来源分类过滤，并回传 origin_kind / origin_label。"""
+    _FakePlatform.responses["/api/skills?origin_kind=custom"] = (
+        200,
+        {
+            "items": [
+                {
+                    "id": "lib:u1:demo",
+                    "slug": "demo",
+                    "name": "演示技能",
+                    "origin_kind": "custom",
+                    "origin_label": "自制技能",
+                }
+            ]
+        },
+    )
+    reply = admin_mcp.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "skill_list",
+                "arguments": {"origin_kind": "custom"},
+            },
+        }
+    )
+    text = reply["result"]["content"][0]["text"]
+    assert "lib:u1:demo" in text
+    assert "自制技能" in text
+    assert _FakePlatform.records[-1][1] == "/api/skills?origin_kind=custom"
+
+
+def test_skill_get_reports_ambiguous_slug(fake_platform, admin_mcp):
+    """slug 命中多条同名技能时要求调用方改用 id 指定，不能静默挑错。"""
+    _FakePlatform.responses["/api/skills"] = (
+        200,
+        {
+            "items": [
+                {
+                    "id": "lib:u1:demo",
+                    "slug": "demo",
+                    "name": "自制演示",
+                    "origin_label": "自制技能",
+                },
+                {
+                    "id": "claude-code:demo",
+                    "slug": "demo",
+                    "name": "内核演示",
+                    "origin_label": "Claude Code 自带",
+                },
+            ]
+        },
+    )
+    reply = admin_mcp.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": {"name": "skill_get", "arguments": {"name_or_id": "demo"}},
+        }
+    )
+    assert reply["result"].get("isError") is True
+    text = reply["result"]["content"][0]["text"]
+    assert "多个同名技能" in text
+    assert "lib:u1:demo" in text and "claude-code:demo" in text

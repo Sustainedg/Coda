@@ -3,12 +3,18 @@ import { api } from '../../lib/api'
 import { AgentAvatar } from '../../components/AgentAvatar'
 import { CollapsibleGroup } from '../../components/CollapsibleGroup'
 import { SkillAssignPanel } from '../../components/SkillAssignPanel'
-import { SkillCopyForm } from '../../components/SkillCopyForm'
 import { SkillImportForm } from '../../components/SkillImportForm'
 import { useExpandMap } from '../../lib/collapse'
 import { downloadBlob } from '../../lib/download'
+import { SKILL_ORIGIN_OPTIONS, groupSkillsByOrigin } from '../../lib/skills'
 import { skillViewMode, toggleSkillViewMode, type SkillViewMode } from '../../lib/skillView'
-import type { AgentProfile, Skill, SkillDetail, SkillTransferResult } from '../../lib/types'
+import type {
+  AgentProfile,
+  AgentType,
+  Skill,
+  SkillDetail,
+  SkillTransferResult,
+} from '../../lib/types'
 import { SkillsMarket } from '../../components/SkillsMarket'
 import { MarkdownView } from '../../components/MarkdownView'
 import { stripFrontmatter } from '../../lib/skillBody'
@@ -16,18 +22,30 @@ import { MobileSheet } from '../components/MobileSheet'
 import { MobileTopBar } from '../components/MobileTopBar'
 import { describeError } from '../util'
 
-const SOURCE_OPTIONS = [
-  { value: '', label: '全部来源' },
-  { value: 'user', label: '个人技能' },
-  { value: 'project', label: '项目技能' },
-  { value: 'plugin', label: '插件技能' },
-  { value: 'system', label: '内核系统技能' },
-  { value: 'market', label: '腾讯 SkillHub' },
-]
-
 /** 技能：本地编目 + 技能市场两个页签；技能只有被智能体分配后才生效。 */
 export function MobileSkillsPage() {
   const [tab, setTab] = useState<'local' | 'market'>('local')
+  const [marketAssign, setMarketAssign] = useState<SkillDetail | null>(null)
+  const [marketAgents, setMarketAgents] = useState<AgentProfile[]>([])
+  const [marketTypes, setMarketTypes] = useState<AgentType[]>([])
+  const [marketError, setMarketError] = useState<string | null>(null)
+
+  const openMarketAssign = async (skillId: string) => {
+    setMarketError(null)
+    try {
+      const [skill, agentList, typeList] = await Promise.all([
+        api.getSkill(skillId),
+        api.listAgents(),
+        api.agentTypes(),
+      ])
+      setMarketAgents(agentList)
+      setMarketTypes(typeList)
+      setMarketAssign(skill)
+    } catch (e) {
+      setMarketError(describeError(e))
+    }
+  }
+
   return (
     <div className="m-page">
       <MobileTopBar title="技能" subtitle="统一编目 · 通过智能体分配生效" />
@@ -46,17 +64,51 @@ export function MobileSkillsPage() {
             技能市场
           </button>
         </div>
-        {tab === 'market' ? <SkillsMarket variant="mobile" /> : <MobileSkillsLocal />}
+        {tab === 'market' ? (
+          <>
+            {marketError && <div className="banner err">{marketError}</div>}
+            <SkillsMarket
+              variant="mobile"
+              onAssignSkill={(skillId) => openMarketAssign(skillId)}
+            />
+          </>
+        ) : (
+          <MobileSkillsLocal />
+        )}
       </div>
+      {marketAssign && (
+        <MobileSheet
+          title={`分配「${marketAssign.name}」`}
+          onClose={() => setMarketAssign(null)}
+        >
+          <SkillAssignPanel
+            skill={marketAssign}
+            agents={marketAgents}
+            types={marketTypes}
+            onChanged={async () => {
+              try {
+                const [freshSkill, freshAgents] = await Promise.all([
+                  api.getSkill(marketAssign.id),
+                  api.listAgents(),
+                ])
+                setMarketAssign(freshSkill)
+                setMarketAgents(freshAgents)
+              } catch (e) {
+                setMarketError(describeError(e))
+              }
+            }}
+          />
+        </MobileSheet>
+      )}
     </div>
   )
 }
 
-/** 本地技能：各内核技能的统一编目视图（平铺 / 按内核分组两种视图切换）。 */
+/** 本地技能：统一技能中心视图（平铺 / 按来源分组两种视图切换）。 */
 function MobileSkillsLocal() {
   const [skills, setSkills] = useState<Skill[]>([])
   const [query, setQuery] = useState('')
-  const [sourceKind, setSourceKind] = useState('')
+  const [originKind, setOriginKind] = useState('')
   const [selected, setSelected] = useState<SkillDetail | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -64,17 +116,17 @@ function MobileSkillsLocal() {
   const [deleting, setDeleting] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [loading, setLoading] = useState(true)
-  // 三个弹层：导入（列表顶部）、分配与挂载到其它内核（详情页动作条）
+  // 两个弹层：导入（列表顶部）、分配（详情页动作条）
   const [importing, setImporting] = useState(false)
   const [assigning, setAssigning] = useState<SkillDetail | null>(null)
-  const [copying, setCopying] = useState<SkillDetail | null>(null)
   const [agents, setAgents] = useState<AgentProfile[]>([])
-  /** 列表视图：平铺（默认，库技能按实体聚合）/ 按内核分组；与桌面端共用偏好。 */
+  const [types, setTypes] = useState<AgentType[]>([])
+  /** 列表视图：平铺（默认）/ 按来源分组；与桌面端共用偏好。 */
   const [viewMode, setViewMode] = useState<SkillViewMode>(() => skillViewMode())
-  /** 分组视图的展开状态（默认折叠：先给目录，要看哪个内核点开哪个）。 */
+  /** 分组视图的展开状态（默认折叠：先给目录，要看哪个来源点开哪个）。 */
   const { isExpanded, toggle } = useExpandMap()
 
-  const reload = useCallback(async (params?: { source_kind?: string; q?: string }) => {
+  const reload = useCallback(async (params?: { origin_kind?: string; q?: string }) => {
     try {
       // 已卸载的市场技能不该再出现；后端会过滤，这里再兜一层（旧数据里可能还留着失效行）。
       const rows = await api.listSkills(params)
@@ -101,7 +153,7 @@ function MobileSkillsLocal() {
           `清理已消失 ${result.removed}（解除分配 ${result.unassigned}）、` +
           `未扫描到 ${result.missing}，共 ${result.total}`,
       )
-      await reload({ source_kind: sourceKind || undefined, q: query || undefined })
+      await reload({ origin_kind: originKind || undefined, q: query || undefined })
     } catch (e) {
       setError(describeError(e))
     } finally {
@@ -122,8 +174,7 @@ function MobileSkillsLocal() {
     if (!selected) return
     if (
       !confirm(
-        `删除技能「${selected.name}」？\n会摘掉本内核的引用，并解除本内核智能体对它的分配；` +
-          '如果还有别的内核在用它，技能文件会保留。',
+        `删除技能「${selected.name}」？会移除技能文件并解除所有智能体对它的分配。`,
       )
     ) {
       return
@@ -132,14 +183,9 @@ function MobileSkillsLocal() {
     setNotice(null)
     try {
       const result = await api.deleteSkill(selected.id)
-      const still = result.remaining_kernels ?? []
-      setNotice(
-        still.length > 0
-          ? `已从本内核移除「${result.name}」，仍挂载在 ${still.length} 个内核`
-          : `已删除「${result.name}」`,
-      )
+      setNotice(`已删除「${result.name}」`)
       setSelected(null)
-      await reload({ source_kind: sourceKind || undefined, q: query || undefined })
+      await reload({ origin_kind: originKind || undefined, q: query || undefined })
     } catch (e) {
       setError(describeError(e))
     } finally {
@@ -166,8 +212,22 @@ function MobileSkillsLocal() {
     if (!selected) return
     setError(null)
     try {
-      setAgents(await api.listAgents())
+      const [agentList, typeList] = await Promise.all([api.listAgents(), api.agentTypes()])
+      setAgents(agentList)
+      setTypes(typeList)
       setAssigning(selected)
+    } catch (e) {
+      setError(describeError(e))
+    }
+  }
+
+  const openImport = async () => {
+    setError(null)
+    try {
+      const [agentList, typeList] = await Promise.all([api.listAgents(), api.agentTypes()])
+      setAgents(agentList)
+      setTypes(typeList)
+      setImporting(true)
     } catch (e) {
       setError(describeError(e))
     }
@@ -176,13 +236,22 @@ function MobileSkillsLocal() {
   const afterTransfer = async (
     action: string,
     result: SkillTransferResult,
-    kernelName: string,
   ) => {
     setImporting(false)
-    setCopying(null)
     setAssigning(null)
-    setNotice(`${action}「${result.name}」到 ${kernelName}；分配给智能体后才会在运行时生效`)
-    await reload({ source_kind: sourceKind || undefined, q: query || undefined })
+    const assigned = result.assigned_agent_ids?.length ?? 0
+    const warnings = result.assign_warnings ?? []
+    const assignText = assigned > 0 ? `，并已分配给 ${assigned} 个智能体` : ''
+    const warnText = warnings.length
+      ? `；${warnings.length} 个智能体被跳过：${warnings
+          .map((item) => `${item.agent_name}（${item.reason}）`)
+          .join('、')}`
+      : ''
+    setNotice(
+      `${action}「${result.name}」到技能中心${assignText}${warnText}；` +
+        '未分配的话仍在「智能体 → 技能」里勾选后生效',
+    )
+    await reload({ origin_kind: originKind || undefined, q: query || undefined })
     try {
       setSelected(await api.getSkill(result.skill_id))
     } catch (e) {
@@ -191,26 +260,15 @@ function MobileSkillsLocal() {
     }
   }
 
-  // 按内核分组展示：同类技能放在一起，方便按内核核对。
-  const groups = useMemo(() => {
-    const map = new Map<string, { typeName: string; items: Skill[] }>()
-    for (const skill of skills) {
-      const key = skill.type_id
-      if (!map.has(key)) map.set(key, { typeName: skill.type_name ?? skill.type_id, items: [] })
-      map.get(key)!.items.push(skill)
-    }
-    return [...map.entries()]
-  }, [skills])
-
-  // 平铺视图的聚合行：用户库技能同 slug 多内核折叠成一张卡（徽章切行）。
-  const flat = useMemo(() => flattenSkills(skills), [skills])
+  // 按来源分组展示（与桌面端共用同一口径）。
+  const groups = useMemo(() => groupSkillsByOrigin(skills), [skills])
   const switchView = () => setViewMode((current) => toggleSkillViewMode(current))
 
   return (
     <div className="stack">
       <div className="row" style={{ gap: 8 }}>
         <span className="dim small" style={{ flex: 1 }}>
-          {viewMode === 'flat' ? '全部技能一张清单（库技能按实体聚合）' : '各内核技能的统一编目'}
+          {viewMode === 'flat' ? '技能中心全部技能一张清单' : '按来源分组查看'}
         </span>
         <button className="btn" onClick={() => void rescan()} disabled={scanning}>
           {scanning ? '扫描中…' : '扫描'}
@@ -218,11 +276,11 @@ function MobileSkillsLocal() {
         <button
           className="btn"
           onClick={switchView}
-          title="平铺：所有技能一张清单；分组：按内核归类核对"
+          title="平铺：所有技能一张清单；分组：按来源归类查看"
         >
           {viewMode === 'flat' ? '分组' : '平铺'}
         </button>
-        <button className="btn primary" onClick={() => setImporting(true)}>
+        <button className="btn primary" onClick={() => void openImport()}>
           导入
         </button>
       </div>
@@ -233,18 +291,18 @@ function MobileSkillsLocal() {
             placeholder="搜索技能名或说明"
             onChange={(event) => {
               setQuery(event.target.value)
-              void reload({ q: event.target.value, source_kind: sourceKind || undefined })
+              void reload({ q: event.target.value, origin_kind: originKind || undefined })
             }}
           />
           <select
             className="select"
-            value={sourceKind}
+            value={originKind}
             onChange={(event) => {
-              setSourceKind(event.target.value)
-              void reload({ source_kind: event.target.value || undefined, q: query || undefined })
+              setOriginKind(event.target.value)
+              void reload({ origin_kind: event.target.value || undefined, q: query || undefined })
             }}
           >
-            {SOURCE_OPTIONS.map((option) => (
+            {SKILL_ORIGIN_OPTIONS.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
               </option>
@@ -263,52 +321,33 @@ function MobileSkillsLocal() {
               <p className="dim small">点上方「重新扫描」刷新各内核的技能目录。</p>
             </div>
           ) : viewMode === 'flat' ? (
-            flat.map((entry) =>
-              entry.rows.length > 1 ? (
-                <button
-                  key={entry.key}
-                  className="m-item"
-                  onClick={() => void openDetail(entry.rows[0])}
-                >
-                  <span className="m-item-main">
-                    <span className="m-item-title">{entry.rows[0].name}</span>
-                    <span className="m-item-sub">{entry.rows[0].description || '（无描述）'}</span>
-                  </span>
-                  {entry.rows.map((row) => (
-                    <span key={row.id} className="pill" title={`${row.type_name ?? row.type_id} 里的这一行`}>
-                      {row.type_name ?? row.type_id}
-                    </span>
-                  ))}
-                  <span className="m-item-chevron">›</span>
-                </button>
-              ) : (
-                <button
-                  key={entry.rows[0].id}
-                  className="m-item"
-                  onClick={() => void openDetail(entry.rows[0])}
-                >
-                  <span className="m-item-main">
-                    <span className="m-item-title">{entry.rows[0].name}</span>
-                    <span className="m-item-sub">{entry.rows[0].description || '（无描述）'}</span>
-                  </span>
-                  <span className="pill">
-                    {entry.rows[0].available ? entry.rows[0].source_label : '未扫描到'}
-                  </span>
-                  {entry.rows[0].owner_name && !entry.rows[0].is_own && (
-                    <span className="pill">用户 {entry.rows[0].owner_name}</span>
-                  )}
-                  <span className="m-item-chevron">›</span>
-                </button>
-              ),
-            )
+            skills.map((skill) => (
+              <button
+                key={skill.id}
+                className="m-item"
+                onClick={() => void openDetail(skill)}
+              >
+                <span className="m-item-main">
+                  <span className="m-item-title">{skill.name}</span>
+                  <span className="m-item-sub">{skill.description || '（无描述）'}</span>
+                </span>
+                <span className="pill">
+                  {skill.available ? skill.origin_label : '未扫描到'}
+                </span>
+                {skill.owner_name && !skill.is_own && (
+                  <span className="pill">用户 {skill.owner_name}</span>
+                )}
+                <span className="m-item-chevron">›</span>
+              </button>
+            ))
           ) : (
-            groups.map(([typeId, group]) => (
+            groups.map((group) => (
               <CollapsibleGroup
-                key={typeId}
-                title={group.typeName}
+                key={group.key}
+                title={group.title}
                 count={group.items.length}
-                expanded={isExpanded(typeId)}
-                onToggle={() => toggle(typeId)}
+                expanded={isExpanded(group.key)}
+                onToggle={() => toggle(group.key)}
               >
                 {group.items.map((skill) => (
                   <button key={skill.id} className="m-item" onClick={() => void openDetail(skill)}>
@@ -316,7 +355,7 @@ function MobileSkillsLocal() {
                       <span className="m-item-title">{skill.name}</span>
                       <span className="m-item-sub">{skill.description || '（无描述）'}</span>
                     </span>
-                    <span className="pill">{skill.available ? skill.source_label : '未扫描到'}</span>
+                    <span className="pill">{skill.available ? skill.origin_label : '未扫描到'}</span>
                     {skill.owner_name && !skill.is_own && (
                       <span className="pill">用户 {skill.owner_name}</span>
                     )}
@@ -333,7 +372,7 @@ function MobileSkillsLocal() {
           full
           title="技能详情"
           onClose={() => setSelected(null)}
-          escapeDisabled={Boolean(assigning || copying)}
+          escapeDisabled={Boolean(assigning)}
           footer={
             selected.deletable ? (
               <button
@@ -349,8 +388,12 @@ function MobileSkillsLocal() {
           <div className="m-skill-detail">
             <header className="m-skill-hero">
               <div className="m-skill-kicker">
-                <span className="pill brand">{selected.source_label}</span>
-                <span className="m-skill-kernel">{selected.type_name ?? selected.type_id}</span>
+                <span className="pill brand">{selected.origin_label}</span>
+                <span className="m-skill-kernel">
+                  {selected.type_id
+                    ? (selected.type_name ?? selected.type_id)
+                    : 'Coda 技能中心（全内核通用）'}
+                </span>
                 {!selected.available && <span className="pill err">未扫描到</span>}
               </div>
               <h2 className="m-skill-title">{selected.name}</h2>
@@ -379,13 +422,6 @@ function MobileSkillsLocal() {
                 disabled={!selected.available}
               >
                 分配
-              </button>
-              <button
-                className="btn sm"
-                onClick={() => setCopying(selected)}
-                disabled={!selected.available}
-              >
-                挂载到内核
               </button>
             </div>
 
@@ -480,10 +516,10 @@ function MobileSkillsLocal() {
       {importing && (
         <MobileSheet title="导入技能" onClose={() => setImporting(false)}>
           <SkillImportForm
+            agents={agents}
+            types={types}
             onCancel={() => setImporting(false)}
-            onImported={(result, kernelName) =>
-              void afterTransfer('已导入', result, kernelName)
-            }
+            onImported={(result) => void afterTransfer('已导入', result)}
           />
         </MobileSheet>
       )}
@@ -496,6 +532,7 @@ function MobileSkillsLocal() {
           <SkillAssignPanel
             skill={assigning}
             agents={agents}
+            types={types}
             onChanged={async () => {
               const [freshDetail, freshAgents] = await Promise.all([
                 api.getSkill(assigning.id),
@@ -504,23 +541,8 @@ function MobileSkillsLocal() {
               setAssigning(freshDetail)
               setSelected(freshDetail)
               setAgents(freshAgents)
-              await reload({ source_kind: sourceKind || undefined, q: query || undefined })
+              await reload({ origin_kind: originKind || undefined, q: query || undefined })
             }}
-          />
-        </MobileSheet>
-      )}
-
-      {copying && (
-        <MobileSheet
-          title={`把「${copying.name}」挂载到别的内核`}
-          onClose={() => setCopying(null)}
-        >
-          <SkillCopyForm
-            skill={copying}
-            onCancel={() => setCopying(null)}
-            onCopied={(result, kernelName) =>
-              void afterTransfer('已挂载', result, kernelName)
-            }
           />
         </MobileSheet>
       )}
@@ -532,29 +554,4 @@ function formatBytes(size: number): string {
   if (size < 1024) return `${size} B`
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
   return `${(size / 1024 / 1024).toFixed(1)} MB`
-}
-
-/**
- * 平铺视图的聚合：用户库技能（标识含 ``:lib:`` 的行）同 slug 的多内核行折叠成
- * 一张卡；共享技能与其余行原样一条。挂得多的实体排前面。逻辑与桌面端
- * ``SkillsPage.flattenSkills`` 一致（移动端不得引用桌面端页面，故各写一份）。
- */
-function flattenSkills(skills: Skill[]): { key: string; rows: Skill[] }[] {
-  const bySlug = new Map<string, Skill[]>()
-  for (const skill of skills) {
-    const list = bySlug.get(skill.slug) ?? []
-    list.push(skill)
-    bySlug.set(skill.slug, list)
-  }
-  const entries: { key: string; rows: Skill[] }[] = []
-  for (const [slug, rows] of bySlug) {
-    const libraryRows = rows.filter((row) => row.id.includes(':lib:'))
-    if (libraryRows.length > 1) {
-      const shared = rows.filter((row) => !row.id.includes(':lib:'))
-      entries.push({ key: `lib:${slug}`, rows: [...libraryRows, ...shared] })
-    } else {
-      for (const row of rows) entries.push({ key: row.id, rows: [row] })
-    }
-  }
-  return entries.sort((left, right) => right.rows.length - left.rows.length)
 }

@@ -214,3 +214,167 @@ async def test_team_write_rejects_refs_to_other_users_assets(client):
         # 换成自己的引用（或共享技能 / 共享 MCP）应当放行。
         own = NodeSpec(key="dev", agent_profile_id="a1", skill_ids=["skill-mine"], mcp_ids=["mcp-mine"])
         await _assert_graph_refs_owned(session, user, GraphSpec(nodes=[own]))
+
+
+async def test_team_write_rejects_same_slug_skills_on_same_node(client):
+    """同一节点配置两个目录名相同的技能时返回 422（管理员也拦截）。"""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.collab.api import _assert_graph_refs_owned
+    from app.collab.schemas import GraphSpec, NodeSpec
+    from app.db import SessionLocal
+    from app.models import Skill
+
+    async with SessionLocal() as session:
+        session.add(
+            Skill(
+                id="lib:u-a:pdf",
+                type_id="",
+                slug="pdf",
+                name="自制 PDF",
+                owner_id="u-a",
+            )
+        )
+        session.add(
+            Skill(
+                id="claude-code:pdf",
+                type_id="claude-code",
+                slug="pdf",
+                name="内核 PDF",
+                source_kind="system",
+            )
+        )
+        await session.commit()
+
+        admin = SimpleNamespace(id="root", role="admin")
+        node = NodeSpec(
+            key="dev",
+            agent_profile_id="a1",
+            skill_ids=["lib:u-a:pdf", "claude-code:pdf"],
+        )
+        with pytest.raises(HTTPException) as exc:
+            await _assert_graph_refs_owned(session, admin, GraphSpec(nodes=[node]))
+        assert exc.value.status_code == 422
+        assert "目录名同为「pdf」" in exc.value.detail
+
+
+async def test_team_write_rejects_foreign_skill_before_slug_leak(client):
+    """无权引用先报「不属于你」，不能通过同 slug 冲突文案泄露他人私有技能名。"""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.collab.api import _assert_graph_refs_owned
+    from app.collab.schemas import GraphSpec, NodeSpec
+    from app.db import SessionLocal
+    from app.models import Skill
+
+    async with SessionLocal() as session:
+        session.add(
+            Skill(id="lib:u-a:pdf", type_id="", slug="pdf", name="我的 PDF", owner_id="u-a")
+        )
+        session.add(
+            Skill(
+                id="lib:u-b:pdf",
+                type_id="",
+                slug="pdf",
+                name="别人的秘密技能",
+                owner_id="u-b",
+            )
+        )
+        await session.commit()
+
+        user = SimpleNamespace(id="u-a", role="user")
+        node = NodeSpec(
+            key="dev",
+            agent_profile_id="a1",
+            skill_ids=["lib:u-a:pdf", "lib:u-b:pdf"],
+        )
+        with pytest.raises(HTTPException) as exc:
+            await _assert_graph_refs_owned(session, user, GraphSpec(nodes=[node]))
+        assert exc.value.status_code == 422
+        assert "不属于你" in exc.value.detail
+        assert "别人的秘密技能" not in exc.value.detail
+
+
+async def test_cross_kernel_skill_node_override_is_allowed_and_loaded(client):
+    """跨内核技能节点覆盖可保存，并在技能解析时生效（不再按内核过滤）。"""
+    from types import SimpleNamespace
+
+    from app.collab.api import _assert_graph_refs_owned
+    from app.collab.schemas import GraphSpec, NodeSpec
+    from app.db import SessionLocal
+    from app.models import AgentProfile, Skill
+
+    async with SessionLocal() as session:
+        session.add(
+            Skill(
+                id="lib:u-a:pdf",
+                type_id="",
+                slug="pdf",
+                name="自制 PDF",
+                owner_id="u-a",
+                available=True,
+            )
+        )
+        profile = AgentProfile(
+            id="agent-codex",
+            name="Codex 智能体",
+            type_id="codex",
+            owner_id="u-a",
+        )
+        session.add(profile)
+        await session.commit()
+
+        user = SimpleNamespace(id="u-a", role="user")
+        node = NodeSpec(key="dev", agent_profile_id=profile.id, skill_ids=["lib:u-a:pdf"])
+        await _assert_graph_refs_owned(session, user, GraphSpec(nodes=[node]))
+
+        specs = await skill_service.skills_for_agent(
+            session,
+            profile,
+            override_ids=["lib:u-a:pdf"],
+        )
+        assert [spec.id for spec in specs] == ["lib:u-a:pdf"]
+
+
+async def test_migrate_legacy_skill_ids_rewrites_team_and_run_graphs(client):
+    """旧格式库技能 ID 在协作组与运行快照里都被归一化为 lib:<owner>:<slug> 并去重。"""
+    from app.collab.migration import migrate_legacy_skill_ids
+    from app.collab.tables import CollabRun, CollabTeam
+    from app.db import SessionLocal
+
+    graph = {
+        "nodes": [
+            {
+                "key": "dev",
+                "skill_ids": ["k1:lib:u1:demo", "k2:lib:u1:demo", "codex:shared"],
+            },
+            {"key": "rev", "skill_ids": None},
+        ],
+        "edges": [],
+    }
+    async with SessionLocal() as session:
+        team = CollabTeam(name="迁移测试", graph=graph)
+        session.add(team)
+        await session.flush()
+        from copy import deepcopy
+
+        run = CollabRun(team_id=team.id, title="旧运行", graph=deepcopy(graph))
+        session.add(run)
+        await session.commit()
+        team_id = team.id
+        run_id = run.id
+
+        migrated = await migrate_legacy_skill_ids(session)
+        assert migrated == 2
+        assert await migrate_legacy_skill_ids(session) == 0
+
+    async with SessionLocal() as session:
+        team = await session.get(CollabTeam, team_id)
+        run = await session.get(CollabRun, run_id)
+        assert team.graph["nodes"][0]["skill_ids"] == ["lib:u1:demo", "codex:shared"]
+        assert team.graph["nodes"][1]["skill_ids"] is None
+        assert run.graph["nodes"][0]["skill_ids"] == ["lib:u1:demo", "codex:shared"]

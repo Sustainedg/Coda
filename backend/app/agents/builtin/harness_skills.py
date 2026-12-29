@@ -193,7 +193,7 @@ class SkillReader:
             if not path.is_file():
                 continue
             try:
-                rows.append(str(path.relative_to(directory)))
+                rows.append(path.relative_to(directory).as_posix())
             except ValueError:
                 continue
             if len(rows) >= MAX_LISTED_FILES:

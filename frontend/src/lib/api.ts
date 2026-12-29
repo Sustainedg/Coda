@@ -21,11 +21,9 @@ import type {
   ProvisionJobInfo,
   MarketInstallInput,
   MarketInstallResult,
-  MarketKernel,
   MarketSkillList,
   MessagePart,
   SkillDetail,  SkillRescanResult,
-  SkillCopyAllResult,
   SkillTransferResult, TestResult,
   TitleSettings,
   TracePage,
@@ -478,12 +476,14 @@ export const api = {
   listSkills: (params?: {
     type_id?: string
     source_kind?: string
+    origin_kind?: string
     q?: string
     available?: boolean
   }) => {
     const search = new URLSearchParams()
     if (params?.type_id) search.set('type_id', params.type_id)
     if (params?.source_kind) search.set('source_kind', params.source_kind)
+    if (params?.origin_kind) search.set('origin_kind', params.origin_kind)
     if (params?.q) search.set('q', params.q)
     if (params?.available !== undefined) search.set('available', String(params.available))
     const suffix = search.toString() ? `?${search.toString()}` : ''
@@ -509,21 +509,10 @@ export const api = {
     return response.blob()
   },
   /** 导入技能：内容走 base64（与附件上传同一套做法，避免 multipart 依赖）。 */
-  importSkill: (body: { type_id: string; name?: string; content_base64: string }) =>
+  importSkill: (body: { name?: string; content_base64: string; agent_profile_ids?: string[] }) =>
     request<SkillTransferResult>('/api/skills/import', {
       method: 'POST',
       body: JSON.stringify(body),
-    }),
-  /** 把技能挂载到另一个内核（技能库按 slug 只存一份，不复制智能体分配）。 */
-  copySkill: (id: string, typeId: string) =>
-    request<SkillTransferResult>(`/api/skills/${encodeURIComponent(id)}/copy`, {
-      method: 'POST',
-      body: JSON.stringify({ type_id: typeId }),
-    }),
-  /** 把技能挂载到全部支持技能的内核（冲突的内核只跳过并汇报）。 */
-  copySkillToAll: (id: string) =>
-    request<SkillCopyAllResult>(`/api/skills/${encodeURIComponent(id)}/copy-all`, {
-      method: 'POST',
     }),
 
   // --- MCP 服务器（统一编目 + 通过智能体分配生效）-----------------------------
@@ -644,8 +633,6 @@ export const api = {
     const suffix = search.toString() ? `?${search.toString()}` : ''
     return request<MarketSkillList>(`/api/skillhub/skills${suffix}`)
   },
-  marketKernels: () =>
-    request<{ items: MarketKernel[] }>('/api/skillhub/kernels').then((r) => r.items),
   installMarketSkill: (body: MarketInstallInput) =>
     request<MarketInstallResult>('/api/skillhub/install', {
       method: 'POST',

@@ -298,9 +298,11 @@ export interface GatewayList {
 export interface AgentSkillBrief {
   id: string
   name: string
-  type_id: string
+  type_id: string | null
   source_kind: string
   available: boolean
+  origin_kind?: string
+  origin_label?: string
 }
 
 /** 智能体挂着的 MCP 服务器摘要（密钥永不回传）。 */
@@ -492,15 +494,27 @@ export interface TitleSettings {
   last_error_at?: string | null
 }
 
+export type SkillOriginKind =
+  | 'custom'
+  | 'market'
+  | 'kernel_bundled'
+  | 'kernel_plugin'
+  | 'host_shared'
+
 export interface Skill {
   id: string
-  type_id: string
+  /** 来源内核 id；平台技能库里的技能为 null（内核无关） */
+  type_id: string | null
   type_name?: string | null
   slug: string
   name: string
   description: string
   source_kind: string
   source_label: string
+  /** 正交来源分类（展示与筛选唯一口径） */
+  origin_kind: SkillOriginKind
+  origin_source?: string | null
+  origin_label: string
   version?: string | null
   author?: string | null
   when_to_use?: string | null
@@ -521,8 +535,6 @@ export interface Skill {
   owner_name?: string | null
   /** 这条技能是否在当前用户自己的技能库里 */
   is_own: boolean
-  /** 这份技能实体被哪些内核引用（用户技能库按 slug 只存一份；共享技能为空） */
-  mounted_kernels?: string[]
 }
 
 export interface SkillDetail extends Skill {
@@ -549,22 +561,14 @@ export interface SkillRescanResult {
   total: number
 }
 
-/** 导入 / 挂载技能后的结果：新技能的标识与落点内核。 */
+/** 导入 / 安装技能后的结果：技能中心标识与直装绑定结果。 */
 export interface SkillTransferResult {
   skill_id: string
   name: string
   slug: string
-  type_id: string
-}
-
-/** 「挂载到全部内核」的结果：成功与被跳过的内核分开汇报。 */
-export interface SkillCopyAllResult {
-  name: string
-  /** 本次成功挂载的内核 id 列表 */
-  mounted: string[]
-  /** 被跳过的内核（冲突 / 失败），每项带原因 */
-  skipped: { type_id: string; reason: string }[]
-  warnings: string[]
+  type_id?: string | null
+  assigned_agent_ids?: string[]
+  assign_warnings?: { agent_id: string; agent_name: string; reason: string }[]
 }
 
 /** 内置 MCP 的一个业务参数（平台地址、令牌、网关地址、模型名…）；值只回掩码。 */
@@ -789,17 +793,11 @@ export interface MarketSkillList {
   has_more: boolean
 }
 
-/** 可安装技能的内核（声明了可写技能根的适配器）。 */
-export interface MarketKernel {
-  type_id: string
-  name: string
-  path?: string | null
-}
-
-/** 安装市场技能的请求体（装进技能中心，不指定内核）。 */
+/** 安装市场技能的请求体（装进技能中心，可直装到指定智能体）。 */
 export interface MarketInstallInput {
   slug: string
   version?: string | null
+  agent_profile_ids?: string[]
 }
 
 /** 安装市场技能的结果。 */
@@ -811,6 +809,8 @@ export interface MarketInstallResult {
   version?: string | null
   requires_api_key: boolean
   warnings: string[]
+  assigned_agent_ids?: string[]
+  assign_warnings?: { agent_id: string; agent_name: string; reason: string }[]
 }
 
 /** 正在跑的那一次运行（`GET /conversations/{id}` 的 `active_run`）。 */

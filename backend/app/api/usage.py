@@ -98,8 +98,9 @@ async def _skills_summary(
 ) -> dict[str, Any]:
     """技能用量：所选范围内的调用总次数，以及被调用最多的技能。
 
-    工具调用只带得出 ``<内核>:<目录名>``，同一内核下共享技能与个人技能可能同名：
-    这里只在「共享 + 当前用户」的可见范围内解析，并优先取用户自己的那一份。
+    工具调用只带得出 ``<内核>:<目录名>``，而统一技能中心里的平台库技能
+    ``type_id == ""``：解析时先找当前用户自己的平台库技能，其次按来源内核精准匹配，
+    最后按同名 slug 兜底，来源标签统一复用 ``origin_info``。
     """
     if not calls:
         return {"calls": 0, "skills_used": 0, "top": []}
@@ -108,14 +109,7 @@ async def _skills_summary(
         _, _, slug = skill_id.partition(":")
         if slug:
             slugs.add(slug)
-    statement = select(
-        Skill.id,
-        Skill.type_id,
-        Skill.slug,
-        Skill.name,
-        Skill.source_kind,
-        Skill.owner_id,
-    )
+    statement = select(Skill)
     if user.role != "admin":
         owner = owner_id_for(user)
         if owner is None:
@@ -124,29 +118,60 @@ async def _skills_summary(
             statement = statement.where(
                 or_(Skill.owner_id.is_(None), Skill.owner_id == owner)
             )
-    rows: list[Any] = []
+    rows: list[Skill] = []
     for chunk in _chunked(sorted(slugs)):
-        rows.extend((await session.execute(statement.where(Skill.slug.in_(chunk)))).all())
-    by_key: dict[tuple[str, str], Any] = {}
+        rows.extend(
+            (await session.execute(statement.where(Skill.slug.in_(chunk)))).scalars().all()
+        )
+    own_id = owner_id_for(user)
+
+    def _rank(row: Skill) -> int:
+        if row.owner_id is not None and row.owner_id == own_id:
+            return 0
+        if row.owner_id is not None:
+            return 1
+        return 2
+
+    by_key: dict[tuple[str, str], Skill] = {}
+    by_slug: dict[str, list[Skill]] = {}
     for row in rows:
         key = (row.type_id, row.slug)
         current = by_key.get(key)
-        # 自己的库优先于共享技能。
-        if current is None or (current.owner_id is None and row.owner_id is not None):
+        if current is None or _rank(row) < _rank(current):
             by_key[key] = row
-    labels = skill_service.SOURCE_LABELS
+        by_slug.setdefault(row.slug, []).append(row)
 
     items: list[dict[str, Any]] = []
     for skill_id, count in calls.items():
         type_id, _, slug = skill_id.partition(":")
-        row = by_key.get((type_id, slug))
+        row: Skill | None = None
+        platform = by_key.get(("", slug))
+        if (
+            platform is not None
+            and skill_service.is_library_row(platform)
+            and platform.owner_id == own_id
+        ):
+            row = platform
+        if row is None:
+            row = by_key.get((type_id, slug))
+        if row is None:
+            candidates = by_slug.get(slug) or []
+            if candidates:
+                row = min(
+                    candidates,
+                    key=lambda item: (
+                        _rank(item),
+                        0 if item.type_id == type_id else 1,
+                    ),
+                )
+        source_label = skill_service.origin_info(row)[2] if row is not None else ""
         items.append(
             {
                 "id": row.id if row else skill_id,
                 "name": row.name if row else slug,
                 "type_id": type_id,
                 "type_name": _type_name(type_id),
-                "source_label": (labels.get(row.source_kind, row.source_kind) if row else ""),
+                "source_label": source_label,
                 "calls": count,
             }
         )

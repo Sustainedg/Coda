@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api } from '../lib/api'
+import { api, ApiError } from '../lib/api'
 import type { MarketSkill, MarketSkillList } from '../lib/types'
 
 /** 排序方式：与后端 `sort_by` 对齐。 */
@@ -15,16 +15,29 @@ const PAGE_SIZE = 24
 /**
  * 技能市场：浏览并安装腾讯 SkillHub（skillhub.cn）上的技能。
  *
- * 安装后技能落在**当前用户**的技能中心（一份实体全部内核共用，按用户隔离），仍需到
- * 「智能体 → 技能」分配才会在运行时生效。
- * 组件本身只负责市场侧交互，安装成功通过 `onInstalled` 回给页面（用于刷新本地列表）。
+ * 安装后技能落在**当前用户**的统一技能中心（唯一一份、内核无关），
+ * 仍需分配给智能体才会在运行时生效。
+ * - 技能页模式：安装成功后可在横幅里点「去分配给智能体」；
+ * - 智能体页直装模式（传 `targetAgent`）：未安装时「安装并分配」一步完成，
+ *   已安装但未分配时直接「直接分配」（不重复下载），已分配时显示「已分配」。
  */
 export function SkillsMarket({
   onInstalled,
+  onAssigned,
+  onAssignSkill,
   variant = 'desktop',
+  targetAgent,
+  assignedSkillIds = [],
 }: {
   onInstalled?: (message: string) => void | Promise<void>
+  onAssigned?: () => void | Promise<void>
+  /** 技能页市场模式的快捷入口：点了之后由页面打开分配弹层 */
+  onAssignSkill?: (skillId: string, skillName: string) => void | Promise<void>
   variant?: 'desktop' | 'mobile'
+  /** 智能体页直装模式：安装 / 分配直接作用于该智能体 */
+  targetAgent?: { id: string; name: string }
+  /** 直装模式下该智能体当前已分配的技能 id 列表 */
+  assignedSkillIds?: string[]
 }) {
   const [data, setData] = useState<MarketSkillList | null>(null)
   const [query, setQuery] = useState('')
@@ -33,10 +46,12 @@ export function SkillsMarket({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [lastInstalled, setLastInstalled] = useState<{ id: string; name: string } | null>(null)
   const [installing, setInstalling] = useState<string | null>(null)
-  // 已安装的市场技能：键是 slug（一份实体全部内核共用），值是任一编目行 id（卸载用）。
+  // 已安装的市场技能：键是 slug（技能中心唯一一行），值是编目行 id（卸载 / 直接分配用）。
   const [installed, setInstalled] = useState<Record<string, string>>({})
   const timer = useRef<number | null>(null)
+  const assignedSet = new Set(assignedSkillIds)
 
   const load = useCallback(
     async (opts: { page: number; keyword: string; sort: string }) => {
@@ -66,7 +81,7 @@ export function SkillsMarket({
       const map: Record<string, string> = {}
       for (const row of rows) {
         if (!row.available || !row.is_own) continue // 已卸载的 / 别人的 / 共享老技能不算
-        // 一份实体全部内核共用，按 slug 记一条即可。
+        // 技能中心唯一一行，按 slug 记一条即可。
         map[row.slug] = row.id
       }
       setInstalled(map)
@@ -103,20 +118,59 @@ export function SkillsMarket({
   const install = async (skill: MarketSkill) => {
     setInstalling(skill.slug)
     setNotice(null)
+    setLastInstalled(null)
     try {
-      const result = await api.installMarketSkill({ slug: skill.slug })
+      const result = await api.installMarketSkill({
+        slug: skill.slug,
+        ...(targetAgent ? { agent_profile_ids: [targetAgent.id] } : {}),
+      })
       await refreshInstalled()
       const hint = result.requires_api_key
         ? '（该技能需要第三方 API 密钥，记得在「设置 → 凭据」里配好）'
         : ''
-      const skipped = result.warnings?.length
-        ? `（${result.warnings.length} 个内核因同名技能已跳过）`
-        : ''
-      const message =
-        `已把「${result.name}」安装到技能中心（一份文件全部内核共用，重新安装即同步更新）${skipped}` +
-        `，请到「智能体 → 技能」分配给智能体后生效${hint}`
+      if (targetAgent) {
+        const warning = result.assign_warnings?.find((item) => item.agent_id === targetAgent.id)
+        const message = warning
+          ? `已安装「${result.name}」到技能中心，但未分配给「${targetAgent.name}」：${warning.reason}`
+          : `已安装「${result.name}」并分配给「${targetAgent.name}」${hint}`
+        setNotice(message)
+        await onInstalled?.(message)
+        await onAssigned?.()
+      } else {
+        const skipped = result.warnings?.length
+          ? `（${result.warnings.join('；')}）`
+          : ''
+        const message =
+          `已把「${result.name}」安装到技能中心（唯一一份、可跨内核分配，重新安装即更新）${skipped}` +
+          `，请到「智能体 → 技能」分配给智能体后生效${hint}`
+        setNotice(message)
+        setLastInstalled({ id: result.skill_id, name: result.name })
+        await onInstalled?.(message)
+      }
+      setError(null)
+    } catch (e) {
+      setError(describe(e))
+    } finally {
+      setInstalling(null)
+    }
+  }
+
+  /** 已安装但未分配：直接追加到当前智能体，不重复下载。 */
+  const assign = async (skill: MarketSkill) => {
+    if (!targetAgent) return
+    const skillId = installed[skill.slug]
+    if (!skillId) return
+    setInstalling(skill.slug)
+    setNotice(null)
+    try {
+      // 追加绑定以服务端已保存的分配为底，不能把页面上未保存的草稿一起提交。
+      const fresh = await api.getAgent(targetAgent.id)
+      const next = [...new Set([...(fresh.skill_ids ?? []), skillId])]
+      await api.setAgentSkills(targetAgent.id, next)
+      const message = `已把「${skill.name}」分配给「${targetAgent.name}」`
       setNotice(message)
       await onInstalled?.(message)
+      await onAssigned?.()
       setError(null)
     } catch (e) {
       setError(describe(e))
@@ -130,6 +184,7 @@ export function SkillsMarket({
     if (!skillId) return
     setInstalling(skill.slug)
     setNotice(null)
+    setLastInstalled(null)
     try {
       await api.uninstallMarketSkill(skillId)
       await refreshInstalled()
@@ -172,11 +227,27 @@ export function SkillsMarket({
     >
       {header}
       <div className="dim small">
-        技能来源：腾讯 SkillHub（skillhub.cn）。装进技能中心后一份文件全部内核共用；更新（重新安装）
-        会同步到所有内核。安装后到「智能体 → 技能」分配给智能体即可生效。
+        技能来源：腾讯 SkillHub（skillhub.cn）。装进技能中心后全内核通用（一份文件只存一份，
+        重新安装即同步更新）
+        {targetAgent
+          ? `；在这里可直接安装并分配给「${targetAgent.name}」。`
+          : '；安装后到「智能体 → 技能」分配给智能体即可生效，或在智能体页直接导入 / 从市场安装。'}
       </div>
       {error && <div className="banner err">{error}</div>}
-      {notice && <div className="banner ok">{notice}</div>}
+      {notice && (
+        <div className="banner ok">
+          <span>{notice}</span>
+          {!targetAgent && lastInstalled && onAssignSkill && (
+            <button
+              className="btn sm"
+              style={{ marginLeft: 8 }}
+              onClick={() => void onAssignSkill(lastInstalled.id, lastInstalled.name)}
+            >
+              去分配给智能体
+            </button>
+          )}
+        </div>
+      )}
 
       {loading ? (
         <p className="dim small">正在加载技能市场…</p>
@@ -187,66 +258,94 @@ export function SkillsMarket({
         </div>
       ) : (
         <div className={`skills-market-cards ${variant === 'mobile' ? 'stack' : 'grid'}`}>
-          {body.map((skill) => (
-            <div className="card" key={skill.slug}>
-              <div className="card-head">
-                <SkillIcon url={skill.icon_url} name={skill.name} />
-                <div style={{ minWidth: 0 }}>
-                  <div className="card-title">{skill.name}</div>
-                  <div className="card-sub">{skill.author ? `作者 ${skill.author}` : skill.owner ?? ''}</div>
+          {body.map((skill) => {
+            const installedId = installed[skill.slug]
+            const assignedToTarget = Boolean(
+              targetAgent && installedId && assignedSet.has(installedId),
+            )
+            return (
+              <div className="card" key={skill.slug}>
+                <div className="card-head">
+                  <SkillIcon url={skill.icon_url} name={skill.name} />
+                  <div style={{ minWidth: 0 }}>
+                    <div className="card-title">{skill.name}</div>
+                    <div className="card-sub">
+                      {skill.author ? `作者 ${skill.author}` : skill.owner ?? ''}
+                    </div>
+                  </div>
+                  <div className="card-actions">
+                    {targetAgent ? (
+                      assignedToTarget ? (
+                        <span className="pill ok">已分配</span>
+                      ) : installedId ? (
+                        <button
+                          className="btn primary"
+                          disabled={installing === skill.slug}
+                          onClick={() => void assign(skill)}
+                        >
+                          {installing === skill.slug ? '分配中…' : '直接分配'}
+                        </button>
+                      ) : (
+                        <button
+                          className="btn primary"
+                          disabled={installing === skill.slug}
+                          onClick={() => void install(skill)}
+                        >
+                          {installing === skill.slug ? '安装中…' : '安装并分配'}
+                        </button>
+                      )
+                    ) : installedId ? (
+                      <button
+                        className="btn danger"
+                        disabled={installing === skill.slug}
+                        onClick={() => void uninstall(skill)}
+                      >
+                        {installing === skill.slug ? '卸载中…' : '卸载'}
+                      </button>
+                    ) : (
+                      <button
+                        className="btn primary"
+                        disabled={installing === skill.slug}
+                        onClick={() => void install(skill)}
+                      >
+                        {installing === skill.slug ? '安装中…' : '安装'}
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="card-actions">
-                  {installed[skill.slug] ? (
-                    <button
-                      className="btn danger"
-                      disabled={installing === skill.slug}
-                      onClick={() => void uninstall(skill)}
-                    >
-                      {installing === skill.slug ? '卸载中…' : '卸载'}
-                    </button>
-                  ) : (
-                    <button
-                      className="btn primary"
-                      disabled={installing === skill.slug}
-                      onClick={() => void install(skill)}
-                    >
-                      {installing === skill.slug ? '安装中…' : '安装'}
-                    </button>
+
+                <div className="row wrap" style={{ gap: 6 }}>
+                  {skill.version && <span className="pill">v{skill.version}</span>}
+                  {skill.category && <span className="pill">{skill.category}</span>}
+                  <span className="pill">⬇ {formatCount(skill.downloads)}</span>
+                  {skill.stars > 0 && <span className="pill">★ {skill.stars}</span>}
+                  {skill.verified && <span className="pill ok">官方认证</span>}
+                  {skill.security && (
+                    <span className={`pill${skill.security.includes('安全') ? ' ok' : ' warn'}`}>
+                      {skill.security}
+                    </span>
                   )}
+                  {skill.requires_api_key && <span className="pill warn">需要 API 密钥</span>}
+                </div>
+
+                <p className="card-sub" style={{ marginTop: 6, lineHeight: 1.6 }}>
+                  {skill.description || '（无描述）'}
+                </p>
+
+                <div className="row" style={{ gap: 10, marginTop: 'auto' }}>
+                  <a
+                    className="btn ghost"
+                    href={skill.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ marginLeft: 'auto' }}
+                  >
+                    在市场查看 ↗
+                  </a>
                 </div>
               </div>
-
-              <div className="row wrap" style={{ gap: 6 }}>
-                {skill.version && <span className="pill">v{skill.version}</span>}
-                {skill.category && <span className="pill">{skill.category}</span>}
-                <span className="pill">⬇ {formatCount(skill.downloads)}</span>
-                {skill.stars > 0 && <span className="pill">★ {skill.stars}</span>}
-                {skill.verified && <span className="pill ok">官方认证</span>}
-                {skill.security && (
-                  <span className={`pill${skill.security.includes('安全') ? ' ok' : ' warn'}`}>
-                    {skill.security}
-                  </span>
-                )}
-                {skill.requires_api_key && <span className="pill warn">需要 API 密钥</span>}
-              </div>
-
-              <p className="card-sub" style={{ marginTop: 6, lineHeight: 1.6 }}>
-                {skill.description || '（无描述）'}
-              </p>
-
-              <div className="row" style={{ gap: 10, marginTop: 'auto' }}>
-                <a
-                  className="btn ghost"
-                  href={skill.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{ marginLeft: 'auto' }}
-                >
-                  在市场查看 ↗
-                </a>
-              </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
 
@@ -307,5 +406,6 @@ function formatCount(value: number): string {
 }
 
 function describe(error: unknown): string {
+  if (error instanceof ApiError) return `${error.status} · ${error.message}`
   return error instanceof Error ? error.message : String(error)
 }

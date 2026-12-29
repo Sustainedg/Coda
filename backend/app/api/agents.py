@@ -117,13 +117,16 @@ async def _skill_briefs(
         # 用户技能库按用户隔离：旧分配关系里指向别人技能的条目不再展示。
         if row.owner_id is not None and row.owner_id != owner_id:
             continue
+        origin_kind, _, origin_label = skill_service.origin_info(row)
         briefs.append(
             AgentSkillBrief(
                 id=row.id,
                 name=row.name,
-                type_id=row.type_id,
+                type_id=row.type_id or None,
                 source_kind=row.source_kind,
                 available=row.available,
+                origin_kind=origin_kind,
+                origin_label=origin_label,
             )
         )
     return briefs
@@ -706,13 +709,18 @@ async def delete_agent(
 
 
 async def _drop_incompatible_skills(profile: AgentProfile, session: AsyncSession) -> None:
+    """换内核后清理技能分配：目标内核不支持技能时清空，另清掉指向不存在行的孤儿绑定。"""
+    try:
+        supports_skills = get_definition(profile.type_id).capabilities.skills
+    except KeyError:
+        supports_skills = False
     for link in (
         await session.execute(
             select(AgentSkill).where(AgentSkill.agent_profile_id == profile.id)
         )
     ).scalars().all():
         row = await session.get(Skill, link.skill_id)
-        if row is None or row.type_id != profile.type_id:
+        if not supports_skills or row is None:
             await session.delete(link)
     await session.flush()
 

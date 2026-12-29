@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__, collab
+from .collab import migration as collab_migration
 from . import backup as backup_service
 from .agents import all_agents
 from .im import im_manager
@@ -94,6 +95,12 @@ async def _scan_skills(session) -> None:
         logger.info("%s", summary)
     except Exception:  # noqa: BLE001 - 界面里还有「重新扫描」按钮可以重试
         logger.warning("技能编目失败，可在「技能」页点击重新扫描重试", exc_info=True)
+    try:
+        migrated_graphs = await collab_migration.migrate_legacy_skill_ids(session)
+        if migrated_graphs:
+            logger.info("协作图旧技能标识迁移完成：%s 张图已收口", migrated_graphs)
+    except Exception:  # noqa: BLE001 - 迁移失败不阻塞启动，下次启动会重试
+        logger.warning("协作图旧技能标识迁移失败", exc_info=True)
 
 
 # ---- P1 启动预热（warmup）：重活后台化，health 秒级可用 -------------------

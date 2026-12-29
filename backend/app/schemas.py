@@ -222,9 +222,12 @@ class AgentSkillBrief(BaseModel):
 
     id: str
     name: str
-    type_id: str
+    type_id: str | None = None
     source_kind: str
     available: bool = True
+    #: 正交来源分类与展示名（自制 / 市场 / 内核自带 / 内核插件 / 宿主机共享）
+    origin_kind: str = ""
+    origin_label: str = ""
 
 
 class AgentMcpBrief(BaseModel):
@@ -446,13 +449,18 @@ class SkillRead(BaseModel):
     """技能列表项。"""
 
     id: str
-    type_id: str
+    #: 来源内核 id；平台技能库里的技能为 ``None``（内核无关）
+    type_id: str | None = None
     type_name: str | None = None
     slug: str
     name: str
     description: str = ""
     source_kind: str
     source_label: str = ""
+    #: 正交来源分类（前端展示与筛选唯一口径）
+    origin_kind: str = ""
+    origin_source: str | None = None
+    origin_label: str = ""
     version: str | None = None
     author: str | None = None
     when_to_use: str | None = None
@@ -473,8 +481,6 @@ class SkillRead(BaseModel):
     owner_name: str | None = None
     #: 这条技能是否在当前用户自己的技能库里
     is_own: bool = False
-    #: 这份技能实体被哪些内核引用（用户技能库按 slug 只存一份；共享技能为空列表）
-    mounted_kernels: list[str] = Field(default_factory=list)
 
 
 class SkillDetail(SkillRead):
@@ -504,52 +510,38 @@ class SkillRescanResult(BaseModel):
 
 
 class SkillImportIn(BaseModel):
-    """把一个技能压缩包导入指定内核。
+    """把一个技能压缩包导入当前用户的技能中心（唯一一行，内核无关）。
 
     内容走 base64 而不是 multipart：与附件上传同一套做法，不必引入
     ``python-multipart`` 依赖（见 AGENTS.md「不要新增依赖」）。
     """
 
-    #: 目标内核 id（如 claude-code / codex）；导入到该内核的用户技能根
-    type_id: str
+    #: 已废弃：旧客户端可能仍传目标内核 id，服务端忽略它（技能中心与内核无关）
+    type_id: str | None = Field(default=None, description="已废弃，仅兼容旧客户端传参")
     #: zip 的原始文件名；压缩包没有顶层目录时用它推导技能目录名
     name: str | None = Field(default=None, max_length=200)
     #: zip 的字节内容（base64，不带 data: 前缀）
     content_base64: str = Field(min_length=1)
-
-
-class SkillCopyIn(BaseModel):
-    """把一份技能挂载到另一个内核（技能库按 slug 只存一份，不复制文件）。"""
-
-    #: 目标内核 id；与技能所属内核相同时接口会拒绝
-    type_id: str
-
-
-class SkillCopyAllResult(BaseModel):
-    """「挂载到全部内核」的结果：成功与被跳过的内核分开汇报。"""
-
-    name: str
-    #: 本次成功挂载的内核 id 列表
-    mounted: list[str] = Field(default_factory=list)
-    #: 被跳过的内核（冲突 / 失败），每项带原因
-    skipped: list[dict[str, str]] = Field(default_factory=list)
-    warnings: list[str] = Field(default_factory=list)
+    #: 导入后立即追加分配的智能体 id 列表（可选，可多选、不限内核）
+    agent_profile_ids: list[str] = Field(default_factory=list)
 
 
 # --- 技能市场（SkillHub）-----------------------------------------------------
 
 
 class SkillHubInstallIn(BaseModel):
-    """把一个市场技能装进当前用户的技能中心（默认全部支持技能的内核共用）。"""
+    """把一个市场技能装进当前用户的技能中心（唯一一行，内核无关）。"""
 
     #: 市场里的技能标识（slug）
     slug: str
     #: 指定版本；留空装最新版
     version: str | None = None
+    #: 安装后立即追加分配的智能体 id 列表（可选，可多选、不限内核）
+    agent_profile_ids: list[str] = Field(default_factory=list)
 
 
 class SkillHubUninstallIn(BaseModel):
-    """从技能中心整体卸载一个市场技能（``skill_id`` 是任一内核的编目行 id）。"""
+    """从技能中心整体卸载一个市场技能（``skill_id`` 是技能中心里的唯一技能标识）。"""
 
     skill_id: str
 

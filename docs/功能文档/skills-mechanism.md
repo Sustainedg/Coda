@@ -2,7 +2,7 @@
 
 > 适用对象：想搞清楚「技能怎么编目、怎么分配、怎么生效、怎么管理」的使用者，以及要改技能代码的工程师。
 >
-> 事实基线：Coda `main` 分支，提交 `2b23ded`（技能物化快速路径 / 硬链接 / 跨内核批量挂载之后的完整形态）。
+> 事实基线：Coda `main` 分支，统一技能中心与直装智能体（T01–T09）之后的完整形态。
 > **代码是唯一事实来源**；本文与代码冲突时，以代码为准。
 >
 > 相关文档：`docs/架构/architecture.md` §5（技能编目 / 分配 / 物化的架构视角）、`AGENTS.md` §3.8（技能契约铁律）、
@@ -16,14 +16,14 @@
 | --- | --- |
 | 技能是什么 | 一个装着 `SKILL.md` 的文件夹：教智能体「什么时候、怎么做某件事」的说明书 |
 | 智能体怎么获得技能 | **只有一条路**：在智能体配置里勾选（`agent_skills` 分配表）。没分配就绝对用不到（「严格仅分配」） |
-| 技能文件存在哪 | 共享技能留在内核原生目录；用户技能（导入 / 市场 / 挂载）统一放 `<数据目录>/skill-libraries/<用户id>/<slug>/`，**一份技能只存一份文件** |
-| 多个内核能共用一份技能吗 | 能。「挂载到别的内核」只是登记一条引用（`.mounts.json`），不复制文件；市场更新一次全部内核同时生效 |
+| 技能文件存在哪 | 共享技能留在内核原生目录；用户技能（导入 / 市场安装）统一放 `<数据目录>/skill-libraries/<用户id>/<slug>/`，**一份技能只存一份文件** |
+| 多个内核能共用一份技能吗 | 能。技能中心里每个技能只有唯一一行（内核无关），可跨内核直接分配给任意支持技能的智能体；市场更新覆盖唯一实体后所有智能体同时生效 |
 | 运行时技能在哪 | 每轮运行物化到 `agent-homes/<对话id>/<内核家目录>/skills/`，用完的隔离目录，内核通过环境变量（如 `CLAUDE_CONFIG_DIR`）指过去 |
 | 取消分配后技能会消失吗 | 会，下一轮立刻消失（物化集合变了必触发重建） |
 | 每轮都重抄一遍文件吗 | 不。集合与内容都没变时走快速路径直接复用；变了（更新 / 取消 / 清单坏了）才全量重建 |
 | 物化是复制还是链接 | 同盘优先**硬链接**（零拷贝 inode 共享），不支持时自动降级普通复制 |
 | 能删内核自带技能吗 | 不能。`system` / `plugin` 来源只读；个人 / 市场技能才能删（市场卸载走技能页） |
-| 技能市场是什么 | 腾讯 SkillHub（skillhub.cn）：在市场页浏览、装进自己的技能中心（一份实体全部内核共用），与导入同一套管理 |
+| 技能市场是什么 | 腾讯 SkillHub（skillhub.cn）：在市场页浏览、装进自己的技能中心（唯一一行、可跨内核分配），可在智能体页直接安装并分配 |
 | 别人能看到我的技能吗 | 不能。用户技能按 `owner_id` 隔离；管理员可以看全部并带归属用户名 |
 | 给技能加了前缀后内核调不到？ | 物化时会同步改写副本的 frontmatter `name`（Claude Code 按目录名调，Hermes 按 name 找），源目录不改 |
 
@@ -35,8 +35,8 @@
 内核原生目录 / 用户技能库 / 技能市场
  │  ① discover_skills() 只读扫描（适配器声明 skill_roots）
  ▼
-统一编目（skills 表，按 type_id × slug × owner 一行）
- │  ② 智能体配置页勾选（agent_skills 多对多分配）
+统一编目（skills 表：平台库技能唯一一行 lib:<owner>:<slug>，共享技能一行 <type>:<slug>）
+ │  ② 智能体配置页勾选 / 技能页分配 / 导入与市场直装（agent_skills 多对多分配）
  ▼
 运行时物化（runtime/skills.materialize）
  │  ③ 每轮运行：期望集合 == 上轮 manifest → 复用；否则 rmtree + 重建（硬链接优先）
@@ -66,22 +66,24 @@ agent-homes/<对话id>/<home>/skills/<slug>/
 | --- | --- | --- | --- |
 | 共享技能 | `system`（内核自带） | 内核自己 | ❌ 只读 |
 | 共享技能 | `plugin`（已安装插件里的） | 插件管理器 | ❌ 整包卸载走插件管理器 |
-| 共享技能 | `user` / `project`（宿主机扫到的） | 宿主机主人 | ✅（可导出 / 挂载） |
+| 共享技能 | `user` / `project`（宿主机扫到的） | 宿主机主人 | ✅（管理员可删） |
 | 用户技能库 | `user`（导入的）、`market`（市场装的） | 当前用户 | ✅ / 卸载 |
-| 用户技能库 | 挂载到别的内核的引用 | 当前用户 | ✅（摘引用） |
 
-用户技能库的行带 `owner_id`，标识是 `<type_id>:lib:<owner 或 local>:<slug>`；
-共享技能是 `<type_id>:<slug>`。不同用户导同名技能互不冲突。
+用户技能库的行带 `owner_id`，库里存 `type_id=""`，标识是内核无关的 `lib:<owner 或 local>:<slug>`；
+共享技能是 `<type_id>:<slug>`。不同用户导同名技能互不冲突。API 的 `type_id` 把空串转成 `null`，
+并派生正交来源字段 `origin_kind`（`custom` / `market` / `kernel_bundled` / `kernel_plugin` /
+`host_shared`）、`origin_source`、`origin_label`，前端展示与筛选统一用它们。
 
 ### 2.3 数据表
 
 | 表 | 作用 |
 | --- | --- |
-| `skills` | 统一编目：每「内核 × slug × 归属」一行，`path` 指向唯一实体目录，`fingerprint` 记内容指纹，`available` 标记这一轮扫没扫到 |
+| `skills` | 统一编目：平台库技能每个实体唯一一行（`lib:<owner>:<slug>`，`type_id=""`），共享技能每「内核 × slug」一行；`path` 指向实体目录，`fingerprint` 记内容指纹，`available` 标记这一轮扫没扫到 |
 | `agent_skills` | 分配表（多对多）：智能体 → 技能，带 `position` 排序；「严格仅分配」的唯一事实源 |
-| `skill-libraries/<owner>/.mounts.json` | 引用登记：`{"<slug>": ["claude-code", …]}`，磁盘上的跨内核共享凭据 |
 
-同一份用户技能实体被 N 个内核引用时，编目展开成 N 行（每内核一行），**所有行共享同一个 `path`**。
+用户技能库不再使用 `.mounts.json` / 每内核展开；老库里的 `<type>:lib:<owner>:<slug>` 旧行在
+`rescan()` 时幂等合并成唯一新行（先补插新 `Skill`、再把 `agent_skills` 改指新标识并去重、
+最后删旧行，兼容 SQLite 外键 RESTRICT）；协作图里的旧技能标识由 `collab/migration.py` 同步收口。
 
 ---
 
@@ -93,8 +95,8 @@ max_depth, namespace)`），框架 `scan_skill_roots()` 统一扫描。框架不
 
 **能力判定只看 `Capabilities.skills`，不从技能根推断**：进程内内核（`openai-harness`）没有
 原生技能目录，但可以通过索引 + `read_skill` 使用分配到的技能；`skill_roots()` 只负责
-「本机原生技能怎么扫描 / 安装」，不再兼任能力开关。导入、复制、市场安装与批量挂载都按能力声明
-判断目标内核是否可用。
+「本机原生技能怎么扫描 / 安装」，不再兼任能力开关。分配、导入直装与市场直装都按能力声明
+判断目标智能体内核是否可用。
 
 重扫（`POST /api/skills/rescan`）以磁盘为准，三种情况三种处理：
 
@@ -104,8 +106,8 @@ max_depth, namespace)`），框架 `scan_skill_roots()` 统一扫描。框架不
 | 目录还在、这轮没扫到 | `available=False`「未扫描到」 | **保留**（防扫描落空清光分配） |
 | 连技能根都不在（卷没挂上） | 同上，按「无法判断」 | **保留** |
 
-旧布局 `<owner>/<type_id>/<slug>` 升级时自动迁移成新布局（同 slug 合并引用，内容冲突时
-市场份优先、另一份挪 `.conflicts/`）。
+旧布局 `<owner>/<type_id>/<slug>` 升级时自动迁移成新布局 `<owner>/<slug>`（同 slug 合并，
+内容冲突时市场份优先、另一份挪 `.conflicts/`）。
 
 同名技能靠 `SkillRoot.namespace` 加前缀共存（两个插件各带 `access` → `telegram-access` /
 `discord-access`），原始目录名存 `extra["original_slug"]`。内核按**目录名**调用，前缀
@@ -119,18 +121,23 @@ max_depth, namespace)`），框架 `scan_skill_roots()` 统一扫描。框架不
 
 ## 4. 分配：智能体能用什么，只看这一张表
 
-`agent_skills` 是智能体技能的**唯一来源**（`PUT /api/agents/{id}/skills` 整表替换）。服务端
-三层兜底校验：
+`agent_skills` 是智能体技能的**唯一来源**（`PUT /api/agents/{id}/skills` 整表替换）。统一技能
+中心支持**跨内核直接分配**，服务端校验：
 
-1. 技能存在；
-2. `type_id` 与智能体内核一致（跨内核用「挂载」而不是直接分配）；
-3. 用户技能必须归属本人（别人的技能 422）。
+1. 目标智能体内核 `Capabilities.skills` 必须为 `True`；
+2. 技能存在且归属合法（共享技能或本人技能库；别人的技能 422）；
+3. **同智能体目录名（slug）互斥**：不能同时分配两个 `slug` 相同的技能，冲突返回 422 并点名两份技能；
+4. 不再校验技能来源内核与智能体内核一致。
+
+运行时 `skills_for_agent()` 按分配顺序加载并做同样的能力 / 归属校验；历史脏数据若出现同 `slug`
+重复，保留先出现的、跳过后者并记告警日志。换内核时：新内核仍支持技能则分配完整保留，换到不支持
+技能的内核才清空。导入 / 市场安装可带 `agent_profile_ids` 直装（`append_skill_to_agents()`）：
+逐个智能体校验归属 / 已删除 / 能力 / 同 `slug` 冲突 / 已绑定，通过则追加到末尾，冲突或越权跳过并
+返回 `assign_warnings`，不回滚已入库的技能。
 
 协作域有节点级覆盖：`NodeSpec.skill_ids` 非 `None` 时以它为准（`None` = 跟随智能体配置），
-安全边界与默认路径完全一致（同内核、可用、归属校验，见 `runtime/skills.skills_for_agent`）。
-
-换内核时丢弃不匹配的分配；复制智能体时分配跟着走；软删除智能体不再算「使用中」但分配保留
-（历史对话仍能复现技能）。
+校验跨内核与归属，并对同节点 `slug` 冲突返回 422（`collab/api.py` 只查 `Skill` 表，不 import runtime）。
+复制智能体时分配跟着走；软删除智能体不再算「使用中」但分配保留（历史对话仍能复现技能）。
 
 ---
 
@@ -215,44 +222,43 @@ name / description / when_to_use / location，总长 8 KiB，超长先压描述�
 
 ---
 
-## 6. 用户技能库：一份实体 + N 个引用
+## 6. 用户技能库：一个技能唯一一行
 
 ```
 <数据目录>/skill-libraries/<owner_id>/
  ├─ <slug>/                    # 技能实体（一份）
- ├─ <slug>/.skillhub.json      # 市场安装标记（市场技能才有）
- └─ .mounts.json               # {"<slug>": ["claude-code", "codex", …]}
+ └─ <slug>/.skillhub.json      # 市场安装标记（市场技能才有）
 ```
 
-三个动作只动「目录 / 引用登记」，不碰智能体分配：
+两个动作只动「技能目录」，并按需追加智能体绑定：
 
 | 动作 | API | 磁盘动作 |
 | --- | --- | --- |
-| 导入 zip | `POST /api/skills/import` | 解压进自己技能库 + 挂到指定内核 |
+| 导入 zip | `POST /api/skills/import` | 解压进自己技能库（可选 `agent_profile_ids` 一步追加分配） |
 | 导出 zip | `GET /api/skills/{id}/export` | 只读打包，顶层目录名用 slug |
-| 挂载到别的内核 | `POST /api/skills/{id}/copy` | 共享技能第一次收进库；之后**只登记引用** |
-| 挂载到全部内核 | `POST /api/skills/{id}/copy-all` | 批量：逐内核尽力挂载，冲突的跳过并汇报 |
 
-删除语义（`DELETE /api/skills/{id}`）：先摘本内核引用、断本内核分配；还有别的内核在用就
-保留实体；最后一个引用消失才删目录与全部编目行。市场卸载（`POST /api/skillhub/uninstall`）
-不按单个内核摘引用，而是按**实体整体**移除（见 §7），`remaining_kernels` 恒为空、仅为兼容旧界面保留。
+删除语义（`DELETE /api/skills/{id}`）：平台库技能只有唯一一行，校验 `_is_declared_skill_dir()`
+护栏后移除唯一目录、断开所有智能体分配并删除编目行；响应里的 `remaining_kernels` 恒为空、仅为
+兼容旧调用方保留。市场卸载（`POST /api/skillhub/uninstall`）同样按实体整体移除（见 §7）。
 
-同名护栏：同内核同 slug 已有技能时导入 / 挂载都拒绝（物化会撞名）；内容一致时幂等成功。
-所有磁盘操作（导出 / 复制 / 删除）先验 `_is_declared_skill_dir()`：数据库路径被改坏也
-只能碰到声明过的技能根内部。
+同名护栏：导入只拒绝技能库内已有同名实体（不覆盖），同 slug 共享技能不再拦截导入；撞名在
+**分配 / 直装**时校验（同一智能体 / 节点不能同时分配两个同 `slug` 技能）。所有磁盘操作
+（导出 / 删除）先验 `_is_declared_skill_dir()`：数据库路径被改坏也只能碰到声明过的技能根内部。
 
 ---
 
 ## 7. 技能市场（SkillHub）
 
 市场页浏览腾讯 SkillHub（skillhub.cn）的技能目录，安装时下载 zip → 落盘
-`skill-libraries/<owner>/<slug>` → 写市场标记 → 默认挂到全部支持技能的内核 → 重扫。
-安装**不要求指定内核**（接口也不再收 `type_id`）：一份实体全内核共用，某个内核已有同 slug
-的技能时跳过它并在 `warnings` 里说明（物化会撞名）。重新安装就是**更新**，覆盖唯一实体后
-所有内核同时生效；库里已有同 slug 的个人技能（非市场）时拒绝，不能悄悄覆盖用户自己的东西。
+`skill-libraries/<owner>/<slug>` → 写市场标记 → 重扫。
+安装**不要求指定内核**（接口不改收 `type_id`）：唯一一行、内核无关；即使某内核自带同 slug
+技能也照常安装（冲突在分配时校验）。重新安装就是**更新**，覆盖唯一实体后所有已分配智能体
+同时生效；库里已有同 slug 的个人技能（非市场）时拒绝，不能悄悄覆盖用户自己的东西。
+安装可带 `agent_profile_ids`：安装成功后追加绑定到指定智能体，同 slug 冲突 / 越权跳过并返回
+`assign_warnings`，技能本身仍保留在技能中心。
 
-卸载按**实体整体**进行：断开全部智能体分配、删除所有编目行并移除唯一目录，不再按单个
-内核摘引用。升级前装进内核原生 `.skillhub` 的老市场技能仍走兼容删除路径。
+卸载按**实体整体**进行：校验护栏后移除唯一目录、断开全部智能体分配并删除编目行。升级前装进
+内核原生 `.skillhub` 的老市场技能仍走兼容删除路径。
 
 ---
 
@@ -260,16 +266,15 @@ name / description / when_to_use / location，总长 8 KiB，超长先压描述�
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
-| GET | `/api/skills` | 列表（共享 + 自己；管理员全部；支持 `q` / `source_kind` / `available` / `type_id` 过滤） |
+| GET | `/api/skills` | 列表（共享 + 自己；管理员全部；支持 `q` / `origin_kind` / `source_kind` / `available` / `type_id` 过滤；返回 `origin_labels`） |
 | POST | `/api/skills/rescan` | 重扫（返回 added / updated / missing / removed / unassigned / total） |
-| POST | `/api/skills/import` | 导入 zip（base64） |
+| POST | `/api/skills/import` | 导入 zip（base64；可选 `agent_profile_ids` 一步追加分配） |
 | GET | `/api/skills/{id}` | 详情（正文 / 文件清单 / 使用它的智能体） |
 | GET | `/api/skills/{id}/export` | 导出 zip |
-| POST | `/api/skills/{id}/copy` | 挂载到指定内核 |
-| POST | `/api/skills/{id}/copy-all` | 挂载到全部支持技能的内核（冲突跳过并汇报） |
-| DELETE | `/api/skills/{id}` | 删除 / 卸载（`remaining_kernels` 汇报保留情况） |
+| DELETE | `/api/skills/{id}` | 删除平台技能（移除唯一目录与全部分配，`remaining_kernels` 恒为空） |
 | PUT | `/api/agents/{id}/skills` | 整表替换智能体的分配 |
-| POST | `/api/skillhub/…` | 市场目录 / 安装 / 卸载（见 `api/skillhub.py`） |
+| POST | `/api/skillhub/install` | 安装市场技能（可选 `agent_profile_ids` 一步追加分配） |
+| POST | `/api/skillhub/uninstall` | 整体卸载市场技能 |
 
 多用户归属：列表 / 详情 / 分配 / 删除全链路按 `owner_id` 过滤（`_visible` / `_can_manage`）；
 管理员可看全部并带归属用户名，但对话内容不豁免（那是另一条规则）。
@@ -282,7 +287,7 @@ name / description / when_to_use / location，总长 8 KiB，超长先压描述�
 | --- | --- | --- |
 | 技能页显示「未扫描到」 | 目录还在但这轮没扫到（扫描失败 / 内核没装好） | 分配不受影响；点「重新扫描」 |
 | 分配了技能但智能体用不到 | ① 内核没实现 `skill_mount`；② 物化告警被忽略（看对话里的 log 事件） | 检查内核是否声明 `Capabilities.skills`；看告警 |
-| 挂载报「同名技能」 | 目标内核已有同 slug 的共享 / 个人技能 | 删掉或改名后再挂；内容一致时重试会幂等成功 |
+| 分配 / 直装报「目录名同名」 | 目标智能体 / 节点已有一个同 slug 的不同技能 | 取消其中一个，或给技能换目录名后重试；直装时该项会写入 `assign_warnings` |
 | 删不掉的技能 | `system` / `plugin` 来源只读 | 插件技能走插件管理器整包卸载 |
 | 删除报「目录删除失败」 | 磁盘权限 | 按提示检查权限；编目行还在（不留半截状态） |
 | 市场更新后行为没变 | 旧 inode 被副本持有 | 下一轮物化自动重建；实在不行删对话隔离目录 |
@@ -297,11 +302,11 @@ name / description / when_to_use / location，总长 8 KiB，超长先压描述�
 | --- | --- |
 | 技能契约（SkillSpec / SkillMount / SkillRoot / 扫描） | `backend/app/agents/skills.py` |
 | 进程内内核的技能索引 / `read_skill` | `backend/app/agents/builtin/harness_skills.py` |
-| 编目 / 分配 / 物化 / 用户库 / 市场安装 | `backend/app/runtime/skills.py` |
+| 编目 / 分配 / 物化 / 用户库 / 市场安装 / 直装 | `backend/app/runtime/skills.py` |
 | 隔离目录工具 | `backend/app/runtime/isolation.py` |
 | 接口层 | `backend/app/api/skills.py`、`api/skillhub.py` |
 | 市场下载 / 解压 | `backend/app/skillhub.py` |
-| 测试 | `backend/tests/test_skills.py`（71 个用例） |
+| 测试 | `backend/tests/test_skills.py`、`test_skill_libraries.py`、`test_skillhub.py` |
 
 **让新内核支持技能**（AGENTS.md §4.6 四步）：
 
@@ -317,14 +322,14 @@ name / description / when_to_use / location，总长 8 KiB，超长先压描述�
 
 - 不要用 mtime 断言「发生了重建」——本机文件系统时间粒度粗，重建后 mtime 可能不变；
   用「塞残留文件看是否被清」观测；
-- 共享技能挂进库时**源内核不登记引用**（它用原生目录），幂等检查要从库行出发。
+- 平台库技能与内核自带技能同 slug 时允许共存于技能中心，冲突只在同一智能体 / 节点分配时校验，
+  测试要按「技能中心允许、分配时 422」两段断言。
 
 ---
 
 ## 11. 验证记录（本次核对）
 
-- `pytest backend/tests/test_skills.py`：71 个用例全绿（含快速路径 5 例、硬链接 3 例、
-  符号链接回归 1 例、批量挂载 1 例）；
-- 后端全量 `pytest tests`：880 passed + 1 skipped；
+- 后端技能相关用例与架构守卫（`test_architecture.py`、`test_collab_architecture.py`）通过；
+- 移动端隔离守卫 `test_mobile_web.py` 通过；
 - 前端 `tsc --noEmit` + `npm run build` 通过；
-- 本文所述行为均有对应代码坐标与测试用例支撑（提交 `926b871` / `22e024c` / `2b23ded`）。
+- 本文所述行为均有对应代码坐标与测试用例支撑（统一技能中心与直装智能体方案 T01–T09）。

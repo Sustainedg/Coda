@@ -14,7 +14,7 @@ interface Props {
 /**
  * 可展开 / 折叠的分组：标题一行（点一下切换），内容只在展开时渲染。
  *
- * 两端共用的纯展示组件（不含数据）：技能页按内核分组、智能体页按分组展示都用它。
+ * 两端共用的纯展示组件（不含数据）：技能页按来源分组、智能体页按分组展示都用它。
  * 样式两端各写一份、共享段逐字一致（见 index.css / mobile.css 的「折叠分组」横幅）。
  */
 export function CollapsibleGroup({ title, count, expanded, onToggle, children }: Props) {

@@ -201,7 +201,17 @@ def _brief(row: dict[str, Any], fields: Sequence[str]) -> dict[str, Any]:
 
 
 AGENT_BRIEF = ("id", "name", "type_id", "type_name", "model", "enabled", "is_default", "group_name")
-SKILL_BRIEF = ("id", "slug", "name", "type_id", "type_name", "source_kind", "available")
+SKILL_BRIEF = (
+    "id",
+    "slug",
+    "name",
+    "type_id",
+    "type_name",
+    "source_kind",
+    "origin_kind",
+    "origin_label",
+    "available",
+)
 MCP_BRIEF = ("id", "slug", "name", "transport", "type_id", "source_kind", "enabled", "available")
 TEAM_BRIEF = ("id", "name", "description", "entry_key", "node_count", "updated_at")
 GATEWAY_BRIEF = ("id", "name", "kind", "type_id", "base_url")
@@ -685,17 +695,24 @@ def team_delete(arguments: dict[str, Any], config: dict[str, Any]) -> str:
 
 @tool(
     "skill_list",
-    "列出平台技能目录（可按内核类型 / 来源 / 关键词过滤）。技能必须分配给智能体才生效。",
+    "列出平台技能目录（可按内核类型 / 来源 / 正交来源分类 / 关键词过滤）。技能必须分配给智能体才生效。",
     {
         "type": "object",
         "properties": {
             "type_id": {"type": "string", "description": "按内核类型过滤（可选）"},
+            "origin_kind": {
+                "type": "string",
+                "description": (
+                    "按来源分类过滤（可选）：custom / market / kernel_bundled / "
+                    "kernel_plugin / host_shared"
+                ),
+            },
             "q": {"type": "string", "description": "关键词过滤（可选）"},
         },
     },
 )
 def skill_list(arguments: dict[str, Any], config: dict[str, Any]) -> str:
-    query = {k: arguments[k] for k in ("type_id", "q") if arguments.get(k)}
+    query = {k: arguments[k] for k in ("type_id", "origin_kind", "q") if arguments.get(k)}
     data = call_api(config, "GET", "/skills", query=query or None)
     return _list_out(data.get("items", []), SKILL_BRIEF, "技能")
 
@@ -729,8 +746,19 @@ def _resolve_skill(name_or_id: Any, config: dict[str, Any]) -> dict[str, Any]:
         raise ApiError("请提供技能的 id 或 slug（name_or_id）。")
     items = call_api(config, "GET", "/skills").get("items", [])
     for row in items:
-        if row.get("id") == key or row.get("slug") == key:
+        if row.get("id") == key:
             return row
+    matches = [row for row in items if row.get("slug") == key]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        candidates = "、".join(
+            f"{row.get('id')}（{row.get('origin_label') or row.get('source_label') or row.get('source_kind')}）"
+            for row in matches
+        )
+        raise ApiError(
+            f"技能「{key}」匹配到多个同名技能，请改用 id 指定：{candidates}"
+        )
     raise ApiError(
         f"找不到技能「{key}」。可先用 skill_list 按关键词搜一下。"
     )

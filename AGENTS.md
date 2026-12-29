@@ -283,14 +283,19 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
 ### 3.8 技能契约（`agents/skills.py`）
 - `SkillSpec`：一个技能的只读描述（`type_id` / `slug` / `name` / `description` / `source_kind` / `path` /
   `fingerprint` / `files` / `owner_id` …）。共享技能（内核自带 / 宿主机）的 `id` 是
-  `<type_id>:<slug>`；用户技能库里的技能是 `<type_id>:lib:<owner_id 或 local>:<slug>`，
-  同名技能在不同用户下互不冲突。
-- **用户技能库按用户隔离、按 slug 只存一份**：导入、市场安装、挂载到其它内核的技能都落在平台数据目录
-  `<数据目录>/skill-libraries/<owner_id>/<slug>`（**不再按内核分子目录**）；一份技能被哪些内核引用
-  登记在同级的 `<owner_id>/.mounts.json`，编目时按引用展开成「一个内核一行」，所有行共享同一个
-  `path`——市场更新（重新安装）覆盖唯一实体后，挂载到它的全部内核同时生效。
-  「复制到内核」实际只是登记引用，不再复制文件。**禁止**把用户技能写进内核的全局技能目录
-  （那会让所有人共享）。
+  `<type_id>:<slug>`；用户技能库里的技能是内核无关的 `lib:<owner_id 或 local>:<slug>`
+  （库里 `type_id=""`，API 序列化转 `null`），同名技能在不同用户下互不冲突。
+- **用户技能库按用户隔离、按 slug 只存一份**：导入、市场安装的技能都落在平台数据目录
+  `<数据目录>/skill-libraries/<owner_id>/<slug>`；技能中心里每个用户技能只有唯一一行
+  （不再按内核展开、不再写 `.mounts.json`）。**禁止**把用户技能写进内核的全局技能目录
+  （那会让所有人共享）。来源由 `origin_kind`（`custom` / `market` / `kernel_bundled` /
+  `kernel_plugin` / `host_shared`）+ `origin_label` 正交标注。
+- **跨内核直接分配 + 同 slug 互斥**：分配校验内核 `Capabilities.skills`、技能存在与归属，
+  不再要求技能来源内核与智能体内核一致；同一智能体 / 协作节点不能同时分配两个目录名（slug）
+  相同的技能（422）。换到仍支持技能的内核时分配完整保留，换到不支持技能的内核才清空。
+  导入 / 市场安装可带 `agent_profile_ids` 直装（`runtime/skills.py:append_skill_to_agents`），
+  冲突或越权逐项跳过并返回 `assign_warnings`。旧库 `<内核>:lib:<owner>:<slug>` 行在重扫时
+  幂等迁移为唯一新行；协作图旧标识由 `collab/migration.py` 收口（`collab/` 不 import `runtime`）。
 - `SkillMount`：适配器声明的**物化计划**（`home_name`、`skills_subdir`、`carry` 要携带的配置文件、
   `patch` 配置文件补丁、`notes` 用户提示）。框架只按这份声明执行，不认识具体内核。
 - 适配器钩子：`skill_roots()`（声明本机原生技能根：路径 + 来源 + 是否可安装；用户技能库由框架自己

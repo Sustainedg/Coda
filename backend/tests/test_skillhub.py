@@ -140,10 +140,6 @@ def skills_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
     monkeypatch.setattr(skill_service, "skill_roots_for_type", lambda type_id: roots)
     monkeypatch.setattr(skill_service, "discover_catalog", fake_catalog)
-    # 市场安装默认挂到全部支持技能的内核；测试里固定这两个，避免依赖真实适配器枚举。
-    monkeypatch.setattr(
-        skill_service, "_skill_capable_type_ids", lambda: ["claude-code", "codex"]
-    )
     # 市场技能装进「当前用户技能库」（鉴权关闭时是 local，按 slug 只存一份），返回根目录方便断言。
     return skill_service.get_settings().skill_libraries_root / "local"
 
@@ -165,23 +161,14 @@ async def test_market_list_endpoint(client, market):
     assert response.json()["items"][0]["slug"] == "market-skill"
 
 
-async def test_kernels_endpoint_lists_skill_capable_kernels(client):
-    """导入 / 复制技能仍要选目标内核，所以这个列表必须保留。"""
-    items = (await client.get("/api/skillhub/kernels")).json()["items"]
-    ids = {item["type_id"] for item in items}
-    assert {"claude-code", "codex"} <= ids
-
-
 async def test_install_then_appears_and_uninstall(client, market, skills_home: Path):
-    # 安装不再指定内核：技能落进技能中心，默认挂到全部支持技能的内核。
+    # 安装不再指定内核：技能落进技能中心唯一一行（内核无关）。
     response = await client.post("/api/skillhub/install", json={"slug": "market-skill"})
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["skill_id"] == "claude-code:lib:local:market-skill"
-    assert set(body["skill_ids"]) == {
-        "claude-code:lib:local:market-skill",
-        "codex:lib:local:market-skill",
-    }
+    assert body["skill_id"] == "lib:local:market-skill"
+    assert body["skill_ids"] == ["lib:local:market-skill"]
+    assert body["warnings"] == []
     assert body["requires_api_key"] is True
 
     # 落盘位置正确，且带上了市场安装标记
@@ -189,22 +176,23 @@ async def test_install_then_appears_and_uninstall(client, market, skills_home: P
     assert (installed / "SKILL.md").is_file()
     assert (installed / ".skillhub.json").is_file()
 
-    # 编目里每个内核一行，但共享同一实体；没有按内核分目录。
+    # 编目里只有唯一一行，不按内核展开；没有按内核分目录。
     items = (await client.get("/api/skills", params={"source_kind": "market"})).json()["items"]
     assert {item["slug"] for item in items} == {"market-skill"}
-    assert {item["type_id"] for item in items} == {"claude-code", "codex"}
+    assert {item["type_id"] for item in items} == {None}
+    assert items[0]["origin_kind"] == "market"
+    assert items[0]["origin_label"] == "腾讯 SkillHub"
     assert items[0]["source_label"] == "腾讯 SkillHub"
     assert items[0]["is_market"] is True
 
-    # 卸载：一次移除整份实体，两个内核的编目行都消失。
+    # 卸载：一次移除整份实体与唯一编目行。
     removed = await client.post(
-        "/api/skillhub/uninstall", json={"skill_id": "claude-code:lib:local:market-skill"}
+        "/api/skillhub/uninstall", json={"skill_id": "lib:local:market-skill"}
     )
     assert removed.status_code == 200, removed.text
     assert removed.json()["remaining_kernels"] == []
     assert not installed.exists()
-    assert (await client.get("/api/skills/claude-code:lib:local:market-skill")).status_code == 404
-    assert (await client.get("/api/skills/codex:lib:local:market-skill")).status_code == 404
+    assert (await client.get("/api/skills/lib:local:market-skill")).status_code == 404
     left = (await client.get("/api/skills", params={"source_kind": "market"})).json()["items"]
     assert left == []
 
@@ -218,7 +206,7 @@ async def test_installed_market_skill_can_be_assigned(client, market, skills_hom
     agent = await make_profile(
         client, name="Claude 智能体", type_id="claude-code", gateway_id=gateway["id"], model=None
     )
-    market_skill_id = "claude-code:lib:local:market-skill"
+    market_skill_id = "lib:local:market-skill"
     assigned = await client.put(
         f"/api/agents/{agent['id']}/skills", json={"skill_ids": [market_skill_id]}
     )
@@ -305,7 +293,7 @@ async def test_market_skill_installed_globally_and_uninstalled_as_one(
 
     first = await client.post("/api/skillhub/install", json={"slug": "market-skill"})
     assert first.status_code == 200, first.text
-    # 一份实体 + 全部内核引用，不再按内核各装一次。
+    # 一份实体 + 唯一编目行，不按内核各装一次。
     assert (skills_home / "market-skill" / "SKILL.md").is_file()
     assert not (skills_home / "claude-code").exists()
     assert not (skills_home / "codex").exists()
@@ -313,7 +301,8 @@ async def test_market_skill_installed_globally_and_uninstalled_as_one(
     rows = (
         await client.get("/api/skills", params={"source_kind": "market"})
     ).json()["items"]
-    assert {row["type_id"] for row in rows} == {"claude-code", "codex"}
+    assert [row["id"] for row in rows] == ["lib:local:market-skill"]
+    assert rows[0]["type_id"] is None
     paths = {
         (await client.get(f"/api/skills/{row['id']}")).json()["path"] for row in rows
     }
@@ -330,7 +319,7 @@ async def test_market_skill_installed_globally_and_uninstalled_as_one(
 
     # 一次卸载：实体与全部内核的编目一起消失。
     removed = await client.post(
-        "/api/skillhub/uninstall", json={"skill_id": "codex:lib:local:market-skill"}
+        "/api/skillhub/uninstall", json={"skill_id": "lib:local:market-skill"}
     )
     assert removed.status_code == 200, removed.text
     assert removed.json()["remaining_kernels"] == []
@@ -339,47 +328,23 @@ async def test_market_skill_installed_globally_and_uninstalled_as_one(
     assert left == []
 
 
-async def test_install_keeps_mounts_of_kernels_not_scanned(
-    client, market, skills_home: Path, monkeypatch: pytest.MonkeyPatch
+async def test_install_succeeds_even_when_kernel_has_same_slug_skill(
+    client, market, skills_home: Path
 ):
-    """本轮没扫到的内核保留原挂载，不因一次扫描落空就被永久抹掉。"""
-    first = await client.post("/api/skillhub/install", json={"slug": "market-skill"})
-    assert first.status_code == 200, first.text
-    assert set(skill_service.read_library_mounts(skills_home)["market-skill"]) == {
-        "claude-code",
-        "codex",
-    }
+    """某内核自带同 slug 技能时，市场安装仍成功进入技能中心（不再按内核跳过）。"""
+    root = Path(skill_service.skill_roots_for_type("claude-code")[-1].path)
+    shared = root / "market-skill"
+    shared.mkdir(parents=True)
+    (shared / "SKILL.md").write_text(SKILL_MD, encoding="utf-8")
 
-    # 模拟 codex 本轮临时扫不到（适配器异常 / 内核没装好）。
-    monkeypatch.setattr(skill_service, "_skill_capable_type_ids", lambda: ["claude-code"])
-    again = await client.post("/api/skillhub/install", json={"slug": "market-skill"})
-    assert again.status_code == 200, again.text
-    # 更新时不能把 codex 的引用一起抹掉，否则它恢复后也永远拿不到这份技能。
-    assert set(skill_service.read_library_mounts(skills_home)["market-skill"]) == {
-        "claude-code",
-        "codex",
-    }
-
-
-async def test_install_skips_kernel_with_conflicting_skill(
-    client, market, skills_home: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """某个内核已有同名技能时跳过它，其余内核照常安装，并给用户告警。"""
-    real = skill_service._same_slug_conflict
-
-    async def fake_conflict(session, *, type_id, slug, owner_id, new_id):
-        if type_id == "codex":
-            return True
-        return await real(
-            session, type_id=type_id, slug=slug, owner_id=owner_id, new_id=new_id
-        )
-
-    monkeypatch.setattr(skill_service, "_same_slug_conflict", fake_conflict)
     response = await client.post("/api/skillhub/install", json={"slug": "market-skill"})
     assert response.status_code == 200, response.text
-    warnings = response.json()["warnings"]
-    assert len(warnings) == 1 and "跳过" in warnings[0]
+    body = response.json()
+    assert body["warnings"] == []
+    assert body["skill_id"] == "lib:local:market-skill"
     rows = (
         await client.get("/api/skills", params={"source_kind": "market"})
     ).json()["items"]
-    assert {row["type_id"] for row in rows} == {"claude-code"}
+    assert [row["id"] for row in rows] == ["lib:local:market-skill"]
+    assert rows[0]["origin_kind"] == "market"
+    assert rows[0]["origin_label"] == "腾讯 SkillHub"

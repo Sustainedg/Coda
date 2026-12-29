@@ -265,9 +265,10 @@ export function CollabNodeForm({
       {pickerOpen === 'skills' && (
         <MobileSheet full title={`协作技能 · ${form.label || form.key}`} onClose={() => setPickerOpen(null)}>
           <SkillPicker
-            skills={skills.filter((skill) => skill.type_id === agent?.type_id)}
+            skills={skills}
             selected={form.skill_ids ?? []}
             onChange={(next) => set({ skill_ids: next })}
+            agentTypeId={agent?.type_id}
           />
         </MobileSheet>
       )}
@@ -301,7 +302,6 @@ function NodeOverridesFields({
   const agentType = types.find((item) => item.id === agent?.type_id)
   const supportsSkills = !!agentType?.capabilities.skills
   const supportsMcp = !!agentType?.capabilities.mcp
-  const matchingSkills = skills.filter((skill) => skill.type_id === agent?.type_id)
   const assignableMcp = assignableCollabMcp(mcpServers, agent)
   const skillIds = form.skill_ids ?? null
   const mcpIds = form.mcp_ids ?? null
@@ -326,7 +326,7 @@ function NodeOverridesFields({
               <input
                 type="radio"
                 checked={skillIds !== null && skillIds.length > 0}
-                disabled={matchingSkills.length === 0}
+                disabled={skills.length === 0}
                 onChange={() => onOpenPicker('skills')}
               />
               自定义{skillIds && skillIds.length > 0 ? `（${skillIds.length}）` : ''}

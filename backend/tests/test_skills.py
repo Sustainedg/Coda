@@ -20,6 +20,9 @@ from app.agents import AgentContext, get_agent
 from app.agents.skills import (
     SkillMount,
     SkillSpec,
+    canonical_library_skill_id,
+    is_library_skill_id,
+    library_skill_id,
     parse_skill_dir,
     safe_skill_dirname,
     scan_skill_root,
@@ -885,6 +888,8 @@ async def read_sse(response: httpx.Response) -> list[dict]:
 @pytest.fixture
 def catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """把编目结果替换成临时目录里的技能，避免依赖开发机上的真实技能。"""
+    from dataclasses import replace
+
     root = tmp_path / "catalog"
     write_skill(root, "alpha")
     write_skill(root, "beta")
@@ -894,6 +899,11 @@ def catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         return {spec.id: spec for spec in scan_skill_root(root, type_id="custom-cli")}
 
     monkeypatch.setattr(skill_service, "discover_catalog", fake)
+    # custom-cli 在真实注册表里不支持技能；这里用临时根模拟一个支持技能的内核。
+    custom = get_agent("custom-cli")
+    monkeypatch.setattr(
+        custom, "capabilities", replace(custom.capabilities, skills=True)
+    )
     return root
 
 
@@ -1024,28 +1034,26 @@ async def test_corrupt_library_owner_does_not_break_rescan(client: httpx.AsyncCl
     assert response.json()["removed"] >= 1
 
 
-async def test_gone_library_skill_is_pruned_with_its_mounts(
+async def test_gone_library_skill_is_pruned_with_its_assignments(
     client: httpx.AsyncClient, transfer_home: Path
 ):
-    """用户技能库实体目录消失：编目行、智能体分配与 `.mounts.json` 引用一起清掉。"""
+    """用户技能库实体目录消失：唯一编目行与智能体分配一起清掉。"""
     library = skill_service.get_settings().skill_libraries_root / "local"
     write_skill(library, "alpha")
-    skill_service.write_library_mounts(library, {"alpha": ["custom-cli"]})
     await client.post("/api/skills/rescan")
 
     agent = await make_agent(client)
     await client.put(
         f"/api/agents/{agent['id']}/skills",
-        json={"skill_ids": ["custom-cli:lib:local:alpha"]},
+        json={"skill_ids": ["lib:local:alpha"]},
     )
     skill_service.shutil.rmtree(library / "alpha")
     result = (await client.post("/api/skills/rescan")).json()
     assert result["removed"] == 1
     assert result["unassigned"] == 1
-    assert skill_service.read_library_mounts(library) == {}
-    assert (await client.get("/api/skills/custom-cli:lib:local:alpha")).status_code == 404
+    assert (await client.get("/api/skills/lib:local:alpha")).status_code == 404
     listed = (await client.get(f"/api/agents/{agent['id']}")).json()
-    assert "custom-cli:lib:local:alpha" not in listed["skill_ids"]
+    assert "lib:local:alpha" not in listed["skill_ids"]
 
 
 async def test_removed_market_skills_are_hidden_from_list(client: httpx.AsyncClient):
@@ -1222,6 +1230,8 @@ async def test_agent_skills_come_only_from_assignment(client: httpx.AsyncClient,
     assert response.status_code == 200, response.text
     assert response.json()["skill_ids"] == ["custom-cli:alpha"]
     assert [brief["name"] for brief in response.json()["skills"]] == ["alpha"]
+    assert response.json()["skills"][0]["origin_kind"] == "host_shared"
+    assert response.json()["skills"][0]["origin_label"].endswith("宿主机")
 
     roles = (await client.get("/api/agents")).json()["items"]
     listed = next(item for item in roles if item["id"] == role["id"])
@@ -1230,14 +1240,14 @@ async def test_agent_skills_come_only_from_assignment(client: httpx.AsyncClient,
     detail = (await client.get("/api/skills/custom-cli:alpha")).json()
     assert [entry["name"] for entry in detail["agents"]] == ["审查员"]
 
-    # 类型不匹配 / 不存在的技能都要被服务端挡住（界面同样禁止选择）。
+    # 跨内核技能可以直接分配（不再限制技能来源内核与智能体内核一致）。
     codex_agent = await make_agent(client, "codex")
     codex_role = await make_role(client, codex_agent)
-    mismatch = await client.put(
+    cross = await client.put(
         f"/api/agents/{codex_role['id']}/skills", json={"skill_ids": ["custom-cli:alpha"]}
     )
-    assert mismatch.status_code == 422
-    assert "不匹配" in mismatch.json()["detail"]
+    assert cross.status_code == 200, cross.text
+    assert cross.json()["skill_ids"] == ["custom-cli:alpha"]
 
     unknown = await client.put(
         f"/api/agents/{role['id']}/skills", json={"skill_ids": ["custom-cli:不存在"]}
@@ -1267,7 +1277,7 @@ async def test_deleted_agent_stops_counting_as_a_skill_user(client: httpx.AsyncC
         assert await skill_service.agent_skill_ids(session, role["id"]) == ["custom-cli:alpha"]
 
 
-async def test_agent_copies_skills_on_duplicate_and_drops_mismatch_on_retype(
+async def test_agent_keeps_skills_on_supported_retype_and_clears_on_unsupported(
     client: httpx.AsyncClient, catalog: Path
 ):
     await client.post("/api/skills/rescan")
@@ -1279,14 +1289,22 @@ async def test_agent_copies_skills_on_duplicate_and_drops_mismatch_on_retype(
     clone = (await client.post(f"/api/agents/{role['id']}/duplicate")).json()
     assert clone["skill_ids"] == ["custom-cli:alpha"]
 
-    # 换网关（内核不变）时保留；换内核时丢弃不匹配的技能。
+    # 换网关（内核不变）时保留；换到另一个支持技能的内核也保留。
     same = (
         await client.patch(f"/api/agents/{role['id']}", json={"gateway_id": other["gateway_id"]})
     ).json()
     assert same["skill_ids"] == ["custom-cli:alpha"]
 
-    rebound = (await client.patch(f"/api/agents/{role['id']}", json={"type_id": "codex"})).json()
-    assert rebound["skill_ids"] == []
+    supported = (
+        await client.patch(f"/api/agents/{role['id']}", json={"type_id": "codex"})
+    ).json()
+    assert supported["skill_ids"] == ["custom-cli:alpha"]
+
+    # 换到不支持技能的内核时清空分配。
+    unsupported = (
+        await client.patch(f"/api/agents/{role['id']}", json={"type_id": "antigravity-cli"})
+    ).json()
+    assert unsupported["skill_ids"] == []
 
 
 async def test_run_materializes_assigned_skills_into_isolated_home(
@@ -1513,7 +1531,7 @@ async def test_export_missing_directory_is_reported(client: httpx.AsyncClient, c
 async def test_import_skill_extracts_into_user_root(
     client: httpx.AsyncClient, transfer_home: Path
 ):
-    """导入的 zip 落在目标内核的用户技能根，并立刻进入统一编目。"""
+    """导入的 zip 落在当前用户的技能中心，并立刻进入统一编目。"""
     archive = _make_zip(
         {
             "SKILL.md": SKILL_MD.format(name="导入技能", description="导入的示例", extra=""),
@@ -1524,7 +1542,6 @@ async def test_import_skill_extracts_into_user_root(
     response = await client.post(
         "/api/skills/import",
         json={
-            "type_id": "custom-cli",
             "name": "随便起的名字.zip",
             "content_base64": base64.b64encode(archive).decode(),
         },
@@ -1532,7 +1549,7 @@ async def test_import_skill_extracts_into_user_root(
     assert response.status_code == 200, response.text
     body = response.json()
     # 目录名取压缩包里的顶层目录，而不是上传时的文件名；落点是当前用户的技能库。
-    assert body["skill_id"] == "custom-cli:lib:local:imported-skill"
+    assert body["skill_id"] == "lib:local:imported-skill"
     assert body["slug"] == "imported-skill"
     # 技能库按 slug 只存一份：路径里不再有内核子目录。
     library = skill_service.get_settings().skill_libraries_root / "local"
@@ -1542,6 +1559,9 @@ async def test_import_skill_extracts_into_user_root(
     assert [item["slug"] for item in items] == ["imported-skill"]
     assert items[0]["available"] is True
     assert items[0]["is_own"] is True
+    assert items[0]["type_id"] is None
+    assert items[0]["origin_kind"] == "custom"
+    assert items[0]["origin_label"] == "自制技能"
 
 
 async def test_import_flat_archive_uses_filename_as_slug(
@@ -1554,7 +1574,6 @@ async def test_import_flat_archive_uses_filename_as_slug(
     response = await client.post(
         "/api/skills/import",
         json={
-            "type_id": "custom-cli",
             "name": "flat-skill.zip",
             "content_base64": base64.b64encode(archive).decode(),
         },
@@ -1571,7 +1590,6 @@ async def test_import_rejects_bad_archive_and_missing_skill_md(
     bad = await client.post(
         "/api/skills/import",
         json={
-            "type_id": "custom-cli",
             "content_base64": base64.b64encode(b"not a zip").decode(),
         },
     )
@@ -1580,7 +1598,6 @@ async def test_import_rejects_bad_archive_and_missing_skill_md(
     no_skill = await client.post(
         "/api/skills/import",
         json={
-            "type_id": "custom-cli",
             "content_base64": base64.b64encode(_make_zip({"readme.md": "hi"}, top="pkg")).decode(),
         },
     )
@@ -1588,7 +1605,7 @@ async def test_import_rejects_bad_archive_and_missing_skill_md(
     assert "SKILL.md" in no_skill.json()["detail"]
 
     not_base64 = await client.post(
-        "/api/skills/import", json={"type_id": "custom-cli", "content_base64": "!!!"}
+        "/api/skills/import", json={"content_base64": "!!!"}
     )
     assert not_base64.status_code == 422
 
@@ -1596,6 +1613,7 @@ async def test_import_rejects_bad_archive_and_missing_skill_md(
 async def test_import_refuses_same_name_without_overwriting(
     client: httpx.AsyncClient, transfer_home: Path
 ):
+    """同名技能不会覆盖：共享技能同名不拦截导入，但技能库内已有同名实体则拒绝。"""
     write_skill(transfer_home / "custom" / "skills", "alpha")
     await client.post("/api/skills/rescan")
     original = (transfer_home / "custom" / "skills" / "alpha" / "SKILL.md").read_text(
@@ -1607,144 +1625,177 @@ async def test_import_refuses_same_name_without_overwriting(
     )
     response = await client.post(
         "/api/skills/import",
-        json={"type_id": "custom-cli", "content_base64": base64.b64encode(archive).decode()},
+        json={"content_base64": base64.b64encode(archive).decode()},
     )
-    assert response.status_code == 422
-    assert "同名技能" in response.json()["detail"]
-    # 旧技能原样保留
+    # 内核共享的同名技能不再挡住导入（冲突在分配时校验）。
+    assert response.status_code == 200, response.text
+    assert response.json()["skill_id"] == "lib:local:alpha"
+    # 共享技能原样保留
     assert (transfer_home / "custom" / "skills" / "alpha" / "SKILL.md").read_text(
         encoding="utf-8"
     ) == original
 
-
-async def test_copy_skill_to_another_kernel_mounts_the_same_copy(
-    client: httpx.AsyncClient, transfer_home: Path
-):
-    """挂载到另一个内核：只收一份文件、登记一条引用，两个内核共用同一个实体目录。"""
-    write_skill(transfer_home / "custom" / "skills", "alpha")
-    await client.post("/api/skills/rescan")
-
-    response = await client.post(
-        "/api/skills/custom-cli:alpha/copy", json={"type_id": "claude-code"}
-    )
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["skill_id"] == "claude-code:lib:local:alpha"
-    library = skill_service.get_settings().skill_libraries_root / "local"
-    assert (library / "alpha" / "SKILL.md").is_file()
-    # 只有一份实体：原来按内核分的子目录不再产生。
-    assert not (library / "claude-code").exists()
-    assert not (library / "custom-cli").exists()
-    assert (transfer_home / "custom" / "skills" / "alpha" / "SKILL.md").is_file()
-
-    items = (await client.get("/api/skills")).json()["items"]
-    shared = next(item for item in items if item["id"] == "claude-code:lib:local:alpha")
-    assert shared["mounted_kernels"] == ["claude-code"]
-    assert shared["slug"] == "alpha"
-    # 两行的 path 指向同一个技能实体。
-    detail = (await client.get("/api/skills/claude-code:lib:local:alpha")).json()
-    assert detail["path"] == str(library / "alpha")
-
-    slugs = {item["id"] for item in items}
-    assert {"custom-cli:alpha", "claude-code:lib:local:alpha"} <= slugs
-
-    # 再从库里的那一行挂到原内核会报「同名」（同一个内核不能重复引用）。
+    # 再导一次同名技能到技能库：拒绝覆盖已有实体。
     again = await client.post(
-        "/api/skills/claude-code:lib:local:alpha/copy", json={"type_id": "custom-cli"}
+        "/api/skills/import",
+        json={"content_base64": base64.b64encode(archive).decode()},
     )
     assert again.status_code == 422
     assert "同名技能" in again.json()["detail"]
 
-    # 再次从共享行挂到同一内核：目标实体内容一致，应幂等成功，不能被当成「同名」拒绝。
-    repeat = await client.post(
-        "/api/skills/custom-cli:alpha/copy", json={"type_id": "claude-code"}
-    )
-    assert repeat.status_code == 200, repeat.text
-    assert repeat.json()["skill_id"] == "claude-code:lib:local:alpha"
 
-
-async def test_copy_all_kernels_mounts_everywhere_and_reports_conflicts(
+async def test_platform_and_other_kernel_skills_can_be_assigned_and_materialized(
     client: httpx.AsyncClient, transfer_home: Path
 ):
-    """「挂载到全部内核」：逐个登记引用，冲突的内核只跳过并汇报，不挡住其它内核。"""
-    write_skill(transfer_home / "custom" / "skills", "alpha")
+    """平台技能与内核自带技能都能跨内核分配给智能体，并物化进目标内核隔离目录。"""
+    write_skill(transfer_home / "custom" / "skills", "kernel-skill")
+    library = skill_service.get_settings().skill_libraries_root / "local"
+    write_skill(library, "platform-skill")
     await client.post("/api/skills/rescan")
 
-    response = await client.post("/api/skills/custom-cli:alpha/copy-all")
+    codex_agent = await make_agent(client, "codex")
+    role = await make_role(client, codex_agent)
+    platform_id = "lib:local:platform-skill"
+    kernel_id = "custom-cli:kernel-skill"
+    response = await client.put(
+        f"/api/agents/{role['id']}/skills",
+        json={"skill_ids": [platform_id, kernel_id]},
+    )
     assert response.status_code == 200, response.text
-    body = response.json()
-    # transfer_home 只声明了 custom-cli 与 claude-code 两个支持技能的内核
-    #（fake_roots 只覆盖这两个），所以批量挂载也只会命中它们。
-    # 源是共享技能：收进技能库时只登记目标内核的引用（源内核用的是自己的原生目录）。
-    assert body["mounted"] == ["claude-code"]
-    assert body["skipped"] == []
-    library = skill_service.get_settings().skill_libraries_root / "local"
-    mounts = skill_service.read_library_mounts(library)
-    assert set(mounts["alpha"]) == {"claude-code"}
+    assert response.json()["skill_ids"] == [platform_id, kernel_id]
 
-    # 幂等：从库里的行再挂一次，源内核有同名共享技能会被跳过，但没有新目标可挂。
-    again = await client.post("/api/skills/claude-code:lib:local:alpha/copy-all")
-    assert again.status_code == 200, again.text
-    assert again.json()["mounted"] == []
-    assert [item["type_id"] for item in again.json()["skipped"]] == ["custom-cli"]
-    assert "同名技能" in again.json()["skipped"][0]["reason"]
+    async with SessionLocal() as session:
+        from app.models import AgentProfile
 
-    # 同名冲突的内核被跳过：目标内核根下有内容不同的同名共享技能。
-    write_skill(transfer_home / "claude" / "skills", "beta", name="claude 版")
-    write_skill(transfer_home / "custom" / "skills", "beta")
-    await client.post("/api/skills/rescan")
-    conflict = await client.post("/api/skills/custom-cli:beta/copy-all")
-    assert conflict.status_code == 200, conflict.text
-    skipped = conflict.json()["skipped"]
-    assert [item["type_id"] for item in skipped] == ["claude-code"]
-    assert "同名技能" in skipped[0]["reason"]
-
-    missing = await client.post("/api/skills/custom-cli:missing/copy-all")
-    assert missing.status_code == 404
+        profile = await session.get(AgentProfile, role["id"])
+        specs = await skill_service.skills_for_agent(session, profile)
+        assert {spec.slug for spec in specs} == {"platform-skill", "kernel-skill"}
+        home = transfer_home / "materialized"
+        warnings = skill_service.materialize(
+            home, SkillMount(home_name="codex-home"), specs
+        )
+        assert warnings == []
+        assert (home / "skills" / "platform-skill" / "SKILL.md").is_file()
+        assert (home / "skills" / "kernel-skill" / "SKILL.md").is_file()
 
 
-async def test_copy_shared_skill_refuses_existing_personal_with_same_slug(
+async def test_set_agent_skills_rejects_same_slug_conflict(
     client: httpx.AsyncClient, transfer_home: Path
 ):
-    """库里有同名个人技能时，复制共享技能不能悄悄把个人那份当成挂载点。
-
-    回归：`copy_skill_to_kernel` 只判断目标目录「有没有 SKILL.md」，不看内容，
-    导致接口回 200，但返回的是用户自己的同名技能（共享版根本没被复制）。
-    """
+    """同一智能体不能同时分配目录名相同的两个技能；失败时原分配不变。"""
+    write_skill(transfer_home / "custom" / "skills", "pdf")
     library = skill_service.get_settings().skill_libraries_root / "local"
-    archive = _make_zip(
-        {"SKILL.md": SKILL_MD.format(name="个人版", description="个人技能", extra="")},
-        top="alpha",
-    )
-    imported = await client.post(
-        "/api/skills/import",
-        json={"type_id": "custom-cli", "content_base64": base64.b64encode(archive).decode()},
-    )
-    assert imported.status_code == 200, imported.text
-
-    # 共享技能里也有一个 alpha，但内容与个人版不同。
-    write_skill(transfer_home / "claude" / "skills", "alpha", name="共享版")
+    write_skill(library, "pdf")
     await client.post("/api/skills/rescan")
 
-    conflict = await client.post(
-        "/api/skills/claude-code:alpha/copy", json={"type_id": "custom-cli"}
+    agent = await make_agent(client, "codex")
+    role = await make_role(client, agent)
+    first = await client.put(
+        f"/api/agents/{role['id']}/skills",
+        json={"skill_ids": ["custom-cli:pdf"]},
     )
-    assert conflict.status_code == 422, conflict.text
-    assert "同名技能" in conflict.json()["detail"]
+    assert first.status_code == 200, first.text
 
-    # 个人技能的原文件没有被共享版顶替。
-    text = (library / "alpha" / "SKILL.md").read_text(encoding="utf-8")
-    assert "个人版" in text
-    detail = (await client.get("/api/skills/custom-cli:lib:local:alpha")).json()
-    assert detail["name"] == "个人版"
+    conflict = await client.put(
+        f"/api/agents/{role['id']}/skills",
+        json={"skill_ids": ["custom-cli:pdf", "lib:local:pdf"]},
+    )
+    assert conflict.status_code == 422
+    detail = conflict.json()["detail"]
+    assert "目录名同为「pdf」" in detail
+    assert "同一个智能体不能同时分配" in detail
+    after = await client.get(f"/api/agents/{role['id']}")
+    assert after.json()["skill_ids"] == ["custom-cli:pdf"]
 
 
-def test_uninstall_legacy_native_market_skill_does_not_write_mounts(tmp_path: Path):
-    """旧布局原生目录里的市场技能（目录已消失）卸载时，不能写幽灵引用登记。
+async def test_append_skill_to_agents_is_idempotent_and_reports_conflict(
+    client: httpx.AsyncClient, transfer_home: Path
+):
+    """直装追加：不覆盖已有技能、重复调用幂等、同 slug 冲突跳过并告警、越权拦截。"""
+    from app.models import AgentProfile
 
-    回归：`_remove_installed_skill` 对非库行也走了 `mounts_for_row()` 的默认挂载分支，
-    会把一个根本不存在的实体的 slug 写进 `.mounts.json`，污染后续同名技能的挂载。
-    """
+    write_skill(transfer_home / "custom" / "skills", "alpha")
+    write_skill(transfer_home / "custom" / "skills", "beta")
+    library = skill_service.get_settings().skill_libraries_root / "local"
+    write_skill(library, "alpha")
+    await client.post("/api/skills/rescan")
+
+    agent_a = await make_agent(client, "codex")
+    agent_b = await make_agent(client, "codex")
+    agent_c = await make_agent(client, "codex")
+    await client.put(
+        f"/api/agents/{agent_a['id']}/skills",
+        json={"skill_ids": ["custom-cli:alpha"]},
+    )
+    await client.put(
+        f"/api/agents/{agent_b['id']}/skills",
+        json={"skill_ids": ["custom-cli:beta"]},
+    )
+    async with SessionLocal() as session:
+        profile_c = await session.get(AgentProfile, agent_c["id"])
+        profile_c.owner_id = "other-owner"
+        await session.commit()
+        first = await skill_service.append_skill_to_agents(
+            session,
+            skill_id="lib:local:alpha",
+            agent_profile_ids=[agent_a["id"], agent_b["id"], agent_c["id"]],
+            owner_id=None,
+        )
+    assert first["assigned_agent_ids"] == [agent_b["id"]]
+    reasons = {item["agent_id"]: item["reason"] for item in first["assign_warnings"]}
+    assert "已分配同名技能" in reasons[agent_a["id"]]
+    assert reasons[agent_c["id"]] == "无权操作该智能体"
+    warning_c = next(item for item in first["assign_warnings"] if item["agent_id"] == agent_c["id"])
+    assert warning_c["agent_name"] == ""
+    detail_b = await client.get(f"/api/agents/{agent_b['id']}")
+    assert detail_b.json()["skill_ids"] == ["custom-cli:beta", "lib:local:alpha"]
+
+    # 重复调用幂等：不重复插绑定，已绑定视为成功。
+    async with SessionLocal() as session:
+        second = await skill_service.append_skill_to_agents(
+            session,
+            skill_id="lib:local:alpha",
+            agent_profile_ids=[agent_a["id"], agent_b["id"]],
+            owner_id=None,
+        )
+    assert second["assigned_agent_ids"] == [agent_b["id"]]
+    assert any(item["agent_id"] == agent_a["id"] for item in second["assign_warnings"])
+    async with SessionLocal() as session:
+        ids = await skill_service.agent_skill_ids(session, agent_b["id"])
+    assert ids == ["custom-cli:beta", "lib:local:alpha"]
+
+    # 不存在的智能体与越权智能体回报同一口径，避免探测存在性。
+    async with SessionLocal() as session:
+        missing = await skill_service.append_skill_to_agents(
+            session,
+            skill_id="lib:local:alpha",
+            agent_profile_ids=["missing-agent-id"],
+            owner_id=None,
+        )
+    assert missing["assigned_agent_ids"] == []
+    assert missing["assign_warnings"][0]["reason"] == "无权操作该智能体"
+    assert missing["assign_warnings"][0]["agent_name"] == ""
+
+    # 管理员也不能把某用户技能库里的技能绑定到别人名下的智能体（运行时会被过滤成幽灵绑定）。
+    async with SessionLocal() as session:
+        skill_row = await session.get(Skill, "lib:local:alpha")
+        skill_row.owner_id = "owner-a"
+        profile_c = await session.get(AgentProfile, agent_c["id"])
+        profile_c.owner_id = "owner-b"
+        await session.commit()
+        cross_owner = await skill_service.append_skill_to_agents(
+            session,
+            skill_id="lib:local:alpha",
+            agent_profile_ids=[agent_c["id"]],
+            owner_id="owner-a",
+            is_admin=True,
+        )
+    assert cross_owner["assigned_agent_ids"] == []
+    assert "不在该智能体的技能库里" in cross_owner["assign_warnings"][0]["reason"]
+
+
+def test_uninstall_legacy_native_market_skill_with_missing_dir_is_safe(tmp_path: Path):
+    """旧布局原生目录里的市场技能目录已消失时，卸载保持安全幂等。"""
     row = Skill(
         id="claude-code:ghost",
         type_id="claude-code",
@@ -1753,38 +1804,13 @@ def test_uninstall_legacy_native_market_skill_does_not_write_mounts(tmp_path: Pa
         source_kind=skill_service.MARKET_SOURCE,
         path=str(tmp_path / "gone"),
     )
-    assert skill_service._remove_installed_skill("claude-code", row) == []
-    library = skill_service.get_settings().skill_libraries_root / "local"
-    assert "ghost" not in skill_service.read_library_mounts(library)
+    assert skill_service._remove_installed_skill(row) is None
 
 
-async def test_copy_rejects_same_kernel_and_existing_target(
-    client: httpx.AsyncClient, transfer_home: Path
-):
-    write_skill(transfer_home / "custom" / "skills", "alpha")
-    write_skill(transfer_home / "claude" / "skills", "alpha")
-    await client.post("/api/skills/rescan")
-
-    same = await client.post("/api/skills/custom-cli:alpha/copy", json={"type_id": "custom-cli"})
-    assert same.status_code == 422
-    assert "相同" in same.json()["detail"]
-
-    conflict = await client.post(
-        "/api/skills/custom-cli:alpha/copy", json={"type_id": "claude-code"}
-    )
-    assert conflict.status_code == 422
-    assert "同名技能" in conflict.json()["detail"]
-
-    missing = await client.post(
-        "/api/skills/custom-cli:missing/copy", json={"type_id": "claude-code"}
-    )
-    assert missing.status_code == 404
-
-
-async def test_export_and_copy_refuse_paths_outside_declared_roots(
+async def test_export_refuses_paths_outside_declared_roots(
     client: httpx.AsyncClient, catalog: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """数据库里的路径越出适配器声明的技能根时，导出 / 复制都要拒绝（与删除同一道护栏）。"""
+    """数据库里的路径越出适配器声明的技能根时，导出要拒绝（与删除同一道护栏）。"""
     from app.models import Skill
 
     monkeypatch.setattr(
@@ -1810,17 +1836,11 @@ async def test_export_and_copy_refuse_paths_outside_declared_roots(
     assert exported.status_code == 422
     assert "不在它所属的技能目录内" in exported.json()["detail"]
 
-    copied = await client.post(
-        "/api/skills/custom-cli:outside/copy", json={"type_id": "claude-code"}
-    )
-    assert copied.status_code == 422
-    assert "不在它所属的技能目录内" in copied.json()["detail"]
-
 
 async def test_rescan_migrates_legacy_per_kernel_library(
     client: httpx.AsyncClient, transfer_home: Path
 ):
-    """旧的「每内核一份」布局自动迁成「按 slug 一份 + 引用登记」。"""
+    """旧的「每内核一份」布局自动迁成「按 slug 一份」，每个技能只生成唯一一行。"""
     library = skill_service.get_settings().skill_libraries_root / "local"
     write_skill(library / "claude-code", "alpha")
     write_skill(library / "custom-cli", "alpha")  # 内容一致：应合并成一份
@@ -1832,47 +1852,74 @@ async def test_rescan_migrates_legacy_per_kernel_library(
     assert (library / "beta" / "SKILL.md").is_file()
     assert not (library / "claude-code").exists()
     assert not (library / "custom-cli").exists()
-    mounts = skill_service.read_library_mounts(library)
-    assert set(mounts["alpha"]) == {"claude-code", "custom-cli"}
-    assert mounts["beta"] == ["claude-code"]
 
     items = (await client.get("/api/skills")).json()["items"]
-    assert {
-        "claude-code:lib:local:alpha",
-        "custom-cli:lib:local:alpha",
-        "claude-code:lib:local:beta",
-    } <= {item["id"] for item in items}
-    detail = (await client.get("/api/skills/custom-cli:lib:local:alpha")).json()
+    assert {item["id"] for item in items} == {"lib:local:alpha", "lib:local:beta"}
+    assert {item["type_id"] for item in items} == {None}
+    detail = (await client.get("/api/skills/lib:local:alpha")).json()
     assert detail["path"] == str(library / "alpha")
 
 
-async def test_delete_shared_library_skill_unmounts_one_kernel(
+async def test_delete_platform_library_skill_removes_dir_and_all_assignments(
     client: httpx.AsyncClient, transfer_home: Path
 ):
-    """删除只摘本内核引用；最后一个引用消失才删实体目录。"""
-    archive = _make_zip(
-        {"SKILL.md": SKILL_MD.format(name="共享版", description="共享", extra="")}, top="alpha"
-    )
-    imported = await client.post(
-        "/api/skills/import",
-        json={"type_id": "custom-cli", "content_base64": base64.b64encode(archive).decode()},
-    )
-    assert imported.status_code == 200, imported.text
-    mounted = await client.post(
-        "/api/skills/custom-cli:lib:local:alpha/copy", json={"type_id": "claude-code"}
-    )
-    assert mounted.status_code == 200, mounted.text
+    """删除平台技能直接移除唯一目录和所有智能体绑定。"""
     library = skill_service.get_settings().skill_libraries_root / "local"
-    assert (library / "alpha" / "SKILL.md").is_file()
+    write_skill(library, "alpha")
+    await client.post("/api/skills/rescan")
+    agent = await make_agent(client)
+    assigned = await client.put(
+        f"/api/agents/{agent['id']}/skills",
+        json={"skill_ids": ["lib:local:alpha"]},
+    )
+    assert assigned.status_code == 200, assigned.text
 
-    removed = await client.delete("/api/skills/claude-code:lib:local:alpha")
+    removed = await client.delete("/api/skills/lib:local:alpha")
     assert removed.status_code == 200, removed.text
-    assert removed.json()["remaining_kernels"] == ["custom-cli"]
-    assert (library / "alpha" / "SKILL.md").is_file()
-    left = (await client.get("/api/skills")).json()["items"]
-    assert [item["id"] for item in left] == ["custom-cli:lib:local:alpha"]
-
-    final = await client.delete("/api/skills/custom-cli:lib:local:alpha")
-    assert final.status_code == 200, final.text
-    assert final.json()["remaining_kernels"] == []
+    assert removed.json()["remaining_kernels"] == []
     assert not (library / "alpha").exists()
+    assert (await client.get("/api/skills/lib:local:alpha")).status_code == 404
+    read = await client.get(f"/api/agents/{agent['id']}")
+    assert read.json()["skill_ids"] == []
+
+
+async def test_deprecated_mount_endpoints_are_removed(
+    client: httpx.AsyncClient, transfer_home: Path
+):
+    """废弃的内核挂载端点与技能市场内核列表已清理。"""
+    write_skill(transfer_home / "custom" / "skills", "alpha")
+    await client.post("/api/skills/rescan")
+    copied = await client.post(
+        "/api/skills/custom-cli:alpha/copy", json={"type_id": "claude-code"}
+    )
+    assert copied.status_code in (404, 405)
+    copied_all = await client.post("/api/skills/custom-cli:alpha/copy-all")
+    assert copied_all.status_code in (404, 405)
+    kernels = await client.get("/api/skillhub/kernels")
+    assert kernels.status_code == 404
+
+
+def test_library_skill_id_is_kernel_agnostic():
+    """平台技能库标识与内核无关：``lib:<owner 或 local>:<slug>``。"""
+    assert library_skill_id("pdf", "u1") == "lib:u1:pdf"
+    assert library_skill_id("pdf", None) == "lib:local:pdf"
+
+
+def test_is_library_skill_id_recognizes_new_and_legacy_formats():
+    """新旧两种库标识都能识别，共享技能标识不误判。"""
+    assert is_library_skill_id("lib:u1:pdf")
+    assert is_library_skill_id("kernel-a:lib:u1:pdf")
+    assert not is_library_skill_id("kernel-a:pdf")
+
+
+def test_canonical_library_skill_id_normalizes_only_legacy_ids():
+    """旧格式转换为新格式；新格式与共享技能返回 None。"""
+    assert canonical_library_skill_id("kernel-a:lib:u1:pdf") == "lib:u1:pdf"
+    assert canonical_library_skill_id("lib:u1:pdf") is None
+    assert canonical_library_skill_id("kernel-a:pdf") is None
+
+
+def test_skill_spec_library_id_is_kernel_agnostic():
+    """库技能规格的 id 不携带内核 id，即使 type_id 为空也稳定。"""
+    spec = SkillSpec(slug="pdf", name="PDF", library=True, owner_id="u1")
+    assert spec.id == "lib:u1:pdf"

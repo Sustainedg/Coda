@@ -166,6 +166,49 @@ async def test_usage_overview_counts_skill_calls(client: httpx.AsyncClient):
     assert skills["top"][0]["calls"] == 2
 
 
+async def test_usage_overview_resolves_platform_library_skill(client: httpx.AsyncClient):
+    """运行时调用 ``<内核>:<slug>`` 时，能匹配到统一技能中心里 type_id 为空的平台库技能。"""
+    profile = await make_profile(client, type_id="claude-code", options={})
+    async with SessionLocal() as session:
+        session.add(
+            Skill(
+                id="claude-code:dev-god",
+                type_id="claude-code",
+                slug="dev-god",
+                name="内核自带编程大神",
+                source_kind="system",
+            )
+        )
+        session.add(
+            Skill(
+                id="lib:local:dev-god",
+                type_id="",
+                slug="dev-god",
+                name="平台里的编程大神",
+                source_kind="user",
+                owner_id=None,
+            )
+        )
+        await session.commit()
+
+    await _seed_conversation(
+        profile["id"],
+        [
+            {
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+                "parts": [_skill_part("dev-god")],
+            }
+        ],
+    )
+
+    skills = (await client.get("/api/usage/overview")).json()["skills"]
+    assert skills["calls"] == 1
+    top = skills["top"][0]
+    assert top["id"] == "lib:local:dev-god"
+    assert top["name"] == "平台里的编程大神"
+    assert top["source_label"] == "自制技能"
+
+
 async def test_usage_overview_only_counts_declared_skill_invocations(client: httpx.AsyncClient):
     """未声明「技能调用」识别方式的内核不会被计入（默认 ``skill_invocation`` 返回 None）。"""
     profile = await make_profile(client)  # custom-cli：不识别技能调用

@@ -74,6 +74,17 @@ async def _assert_graph_agents_owned(
             )
 
 
+def _skill_slug_key(slug: str) -> str:
+    """节点技能防撞用的目录名口径（与技能分配一致，协作域不反向依赖技能契约）。"""
+    text = (slug or "").strip()
+    if not text or text in {".", ".."} or "/" in text or "\\" in text:
+        return slug
+    allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+    if any(ch not in allowed for ch in text):
+        return slug
+    return text
+
+
 async def _assert_graph_refs_owned(
     session: AsyncSession, user: User, graph: GraphSpec
 ) -> None:
@@ -89,44 +100,81 @@ async def _assert_graph_refs_owned(
     """
     actor_owner = owner_id_for(user)
     await _assert_identity_refs_owned(session, user, graph, actor_owner)
-    if user.role == "admin":
-        return
-    owner_id = user.id
-    skill_ids = {
-        row[0]
-        for row in (
-            await session.execute(
-                select(Skill.id).where(or_(Skill.owner_id.is_(None), Skill.owner_id == owner_id))
-            )
-        ).all()
-    }
-    mcp_ids = {
-        row[0]
-        for row in (
-            await session.execute(
-                select(McpServer.id).where(
-                    or_(McpServer.owner_id == owner_id, McpServer.type_id.is_not(None))
-                )
-            )
-        ).all()
-    }
-    for node in graph.nodes:
-        for field, allowed, label in (
-            ("skill_ids", skill_ids, "技能"),
-            ("mcp_ids", mcp_ids, "MCP 服务器"),
-        ):
-            value = getattr(node, field, None)
-            if value is None:
-                continue
-            for ref in value:
-                if ref not in allowed:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=(
-                            f"节点「{node.label or node.key}」引用了"
-                            f"不属于你的{label}，请重新选择自己的"
-                        ),
+    allowed_skill_ids: set[str] | None = None
+    if user.role != "admin":
+        owner_id = user.id
+        allowed_skill_ids = {
+            row[0]
+            for row in (
+                await session.execute(
+                    select(Skill.id).where(
+                        or_(Skill.owner_id.is_(None), Skill.owner_id == owner_id)
                     )
+                )
+            ).all()
+        }
+        mcp_ids = {
+            row[0]
+            for row in (
+                await session.execute(
+                    select(McpServer.id).where(
+                        or_(McpServer.owner_id == owner_id, McpServer.type_id.is_not(None))
+                    )
+                )
+            ).all()
+        }
+        for node in graph.nodes:
+            for field, allowed, label in (
+                ("skill_ids", allowed_skill_ids, "技能"),
+                ("mcp_ids", mcp_ids, "MCP 服务器"),
+            ):
+                value = getattr(node, field, None)
+                if value is None:
+                    continue
+                for ref in value:
+                    if ref not in allowed:
+                        raise HTTPException(
+                            status_code=422,
+                            detail=(
+                                f"节点「{node.label or node.key}」引用了"
+                                f"不属于你的{label}，请重新选择自己的"
+                            ),
+                        )
+    # 同节点技能防撞目录名：放在归属校验之后，避免报错信息泄露他人私有技能名。
+    # 只查 Skill 表（不 import runtime）；所有用户都校验。
+    ref_ids = {
+        ref for node in graph.nodes for ref in (node.skill_ids or [])
+    }
+    skill_meta: dict[str, tuple[str, str]] = {}
+    if ref_ids:
+        rows = (
+            await session.execute(
+                select(Skill.id, Skill.slug, Skill.name).where(Skill.id.in_(ref_ids))
+            )
+        ).all()
+        skill_meta = {row[0]: (row[1], row[2]) for row in rows}
+    for node in graph.nodes:
+        if not node.skill_ids:
+            continue
+        seen_slugs: dict[str, tuple[str, str]] = {}
+        for ref in node.skill_ids:
+            if allowed_skill_ids is not None and ref not in allowed_skill_ids:
+                continue
+            meta = skill_meta.get(ref)
+            if meta is None:
+                continue
+            slug, name = meta
+            key = _skill_slug_key(slug)
+            prior = seen_slugs.get(key)
+            if prior is not None and prior[0] != ref:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"节点「{node.label or node.key}」同时配置了目录名同为「{key}」的技能"
+                        f"「{prior[1]}」与「{name}」，同一个节点不能同时使用同名技能"
+                    ),
+                )
+            seen_slugs[key] = (ref, name)
 
 
 async def _assert_identity_refs_owned(

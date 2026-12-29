@@ -1,8 +1,8 @@
 """技能：统一编目与智能体分配。
 
 内核自带 / 宿主机上的技能由适配器只读扫描，全平台共享；用户自己的技能库
-（导入、市场安装、挂载到其它内核）存放在平台数据目录里，按 ``owner_id`` 隔离，
-一份技能按 slug 只存一份、多个内核引用共用；接口只回当前用户可见的部分。
+（导入、市场安装）存放在平台数据目录里，按 ``owner_id`` 隔离，一份技能在技能中心
+只有唯一一行（内核无关），可跨内核直接分配给智能体；接口只回当前用户可见的部分。
 智能体能用的技能仍只能通过分配关系获得。
 """
 from __future__ import annotations
@@ -22,8 +22,6 @@ from ..db import get_session
 from ..models import Skill, User
 from ..runtime import skills as skill_service
 from ..schemas import (
-    SkillCopyAllResult,
-    SkillCopyIn,
     SkillDetail,
     SkillImportIn,
     SkillRead,
@@ -73,30 +71,21 @@ def _describe(
     counts: dict[str, int],
     user: User,
     owner_names: dict[str, str],
-    mounts_cache: dict[str | None, dict[str, list[str]]] | None = None,
 ) -> SkillRead:
-    mounted: list[str] = []
-    if skill_service.is_library_row(row):
-        if mounts_cache is None:
-            mounted = skill_service.mounts_for_row(row)
-        else:
-            # 列表里同一 owner 的多行共用一个缓存：`.mounts.json` 只读一次。
-            if row.owner_id not in mounts_cache:
-                mounts_cache[row.owner_id] = skill_service.read_library_mounts(
-                    skill_service.library_root(row.owner_id)
-                )
-            mounted = skill_service.mounts_for_row(
-                row, mounts=mounts_cache[row.owner_id]
-            )
+    origin_kind, origin_source, origin_label = skill_service.origin_info(row)
+    kernel_type_id = row.type_id or None
     return SkillRead(
         id=row.id,
-        type_id=row.type_id,
-        type_name=_type_name(row.type_id),
+        type_id=kernel_type_id,
+        type_name=_type_name(kernel_type_id) if kernel_type_id else None,
         slug=row.slug,
         name=row.name,
         description=row.description or "",
         source_kind=row.source_kind,
         source_label=_source_label(row),
+        origin_kind=origin_kind,
+        origin_source=origin_source,
+        origin_label=origin_label,
         version=row.version,
         author=row.author,
         when_to_use=row.when_to_use,
@@ -111,7 +100,6 @@ def _describe(
         owner_id=row.owner_id,
         owner_name=owner_names.get(row.owner_id or ""),
         is_own=_is_own(row, user),
-        mounted_kernels=mounted,
     )
 
 
@@ -128,6 +116,7 @@ async def _owner_names(session: AsyncSession, rows: list[Skill]) -> dict[str, st
 async def list_skills(
     type_id: str | None = None,
     source_kind: str | None = None,
+    origin_kind: str | None = None,
     available: bool | None = None,
     q: str | None = None,
     session: AsyncSession = Depends(get_session),
@@ -142,6 +131,7 @@ async def list_skills(
         session,
         type_id=type_id,
         source_kind=source_kind,
+        origin_kind=origin_kind,
         available=available,
         query=q,
         owner_id=None if is_admin else owner_id_for(user),
@@ -151,13 +141,13 @@ async def list_skills(
         session, None if is_admin else owner_id_for(user)
     )
     names = await _owner_names(session, rows)
-    mounts_cache: dict[str | None, dict[str, list[str]]] = {}
     return {
         "items": [
-            _describe(row, counts, user, names, mounts_cache).model_dump()
+            _describe(row, counts, user, names).model_dump()
             for row in rows
         ],
         "source_labels": skill_service.SOURCE_LABELS,
+        "origin_labels": skill_service.ORIGIN_LABELS,
     }
 
 
@@ -195,13 +185,29 @@ async def import_skill(
     try:
         result = await skill_service.import_skill_archive(
             session,
-            type_id=payload.type_id,
             archive=archive,
             owner_id=owner_id_for(user),
             filename=payload.name,
         )
     except skill_service.SkillError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
+    result = {
+        "assigned_agent_ids": [],
+        "assign_warnings": [],
+        **result,
+    }
+    if payload.agent_profile_ids:
+        try:
+            binding = await skill_service.append_skill_to_agents(
+                session,
+                skill_id=result["skill_id"],
+                agent_profile_ids=payload.agent_profile_ids,
+                owner_id=owner_id_for(user),
+                is_admin=user.role == "admin",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        result.update(binding)
     return result
 
 
@@ -266,54 +272,6 @@ async def export_skill(
     )
 
 
-@router.post("/{skill_id}/copy")
-async def copy_skill(
-    skill_id: str,
-    payload: SkillCopyIn,
-    session: AsyncSession = Depends(get_session),
-    user: Annotated[User, Depends(current_user)] = None,
-) -> dict:
-    """把一份技能挂载到当前用户的另一个内核（技能库按 slug 只存一份，不复制文件）。
-
-    源可以是共享技能（第一次挂载时收进自己的技能库），也可以是自己库里的技能；
-    目标内核里已有同 slug 的共享技能时拒绝（物化会撞名）。
-    """
-    row = await skill_service.get_row(session, skill_id)
-    if row is None or not _visible(row, user):
-        raise HTTPException(status_code=404, detail=f"技能不存在：{skill_id}")
-    try:
-        result = await skill_service.copy_skill_to_kernel(
-            session,
-            skill_id=skill_id,
-            type_id=payload.type_id,
-            owner_id=owner_id_for(user),
-        )
-    except skill_service.SkillNotFound as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from None
-    except skill_service.SkillError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
-    return result
-
-
-@router.post("/{skill_id}/copy-all")
-async def copy_skill_to_all(
-    skill_id: str,
-    session: AsyncSession = Depends(get_session),
-    user: Annotated[User, Depends(current_user)] = None,
-) -> dict:
-    """把一份技能挂载到全部支持技能的内核（尽力而为，冲突的内核只跳过并汇报）。"""
-    row = await skill_service.get_row(session, skill_id)
-    if row is None or not _visible(row, user):
-        raise HTTPException(status_code=404, detail=f"技能不存在：{skill_id}")
-    try:
-        result = await skill_service.copy_skill_to_all_kernels(
-            session, skill_id=skill_id, owner_id=owner_id_for(user)
-        )
-    except skill_service.SkillNotFound as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from None
-    return SkillCopyAllResult(**result).model_dump()
-
-
 @router.delete("/{skill_id}")
 async def delete_skill(
     skill_id: str,
@@ -322,9 +280,8 @@ async def delete_skill(
 ) -> dict:
     """删除技能：只能删自己技能库里的技能；管理员可删共享 / 他人的技能。
 
-    内核自带（system）与已安装插件（plugin）里的技能只读。用户技能库里的一份实体
-    可能被多个内核引用：删除先摘本内核引用并断开本内核分配，还有别的内核在用时保留实体；
-    最后一个引用消失才删目录与全部编目行（响应里的 ``remaining_kernels`` 说明保留情况）。
+    内核自带（system）与已安装插件（plugin）里的技能只读。平台技能库里的技能只有
+    唯一一行：删除会移除实体目录并解除所有智能体对它的分配。
     """
     row = await skill_service.get_row(session, skill_id)
     if row is None or not _visible(row, user):

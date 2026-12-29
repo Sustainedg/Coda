@@ -325,7 +325,7 @@ function NodePanel({
  *
  * - **跟随智能体**（`skill_ids` / `mcp_ids` 为 null，默认）：完全用智能体页面的分配；
  * - **本协作不给**（空列表）：这个岗位在协作运行里不带任何技能 / MCP；
- * - **自定义**：从同内核的可选项里挑（与智能体表单同一套选择器）。
+ * - **自定义**：从技能中心全部技能里挑（与智能体表单同一套选择器，支持跨内核与撞名互斥）。
  *
  * 只影响协作运行，保存时写进图（`PUT /teams/{id}`），不写回智能体配置 ——
  * 方便某个任务临时给岗位增减技能，用完删掉即可。
@@ -344,7 +344,6 @@ function NodeOverridesSection({
   const agentType = types.find((item) => item.id === agent?.type_id)
   const supportsSkills = !!agentType?.capabilities.skills
   const supportsMcp = !!agentType?.capabilities.mcp
-  const matchingSkills = skills.filter((skill) => skill.type_id === agent?.type_id)
   // 独立身份服务只允许选「这个节点智能体已绑定」的那些；共享服务仍按内核过滤。
   const assignableMcp = assignableCollabMcp(mcpServers, agent)
   const skillIds = node.skill_ids ?? null
@@ -394,7 +393,7 @@ function NodeOverridesSection({
     pickerServers.map((server) => server.id),
   )
   const nameOf = (id: string) =>
-    matchingSkills.find((skill) => skill.id === id)?.name
+    skills.find((skill) => skill.id === id)?.name
     ?? mcpServers.find((server) => server.id === id)?.name
     ?? id
 
@@ -423,7 +422,7 @@ function NodeOverridesSection({
                   onClick={() => onPatch({ skill_ids: null })}
                   title="用智能体页面的常规技能分配"
                 >
-                  跟随智能体{skillIds === null ? `（${matchingSkills.filter((s) => agent.skill_ids?.includes(s.id)).length} 个）` : ''}
+                  跟随智能体{skillIds === null ? `（${skills.filter((s) => agent.skill_ids?.includes(s.id)).length} 个）` : ''}
                 </button>
                 <button
                   type="button"
@@ -437,7 +436,7 @@ function NodeOverridesSection({
                   type="button"
                   className={`collab-toggle${skillIds !== null && skillIds.length > 0 ? ' on' : ''}`}
                   onClick={() => setPickerOpen('skills')}
-                  disabled={matchingSkills.length === 0}
+                  disabled={skills.length === 0}
                 >
                   自定义{skillIds && skillIds.length > 0 ? `（${skillIds.length} 个）` : ''}
                 </button>
@@ -597,9 +596,10 @@ function NodeOverridesSection({
           }
         >
           <SkillPicker
-            skills={matchingSkills}
+            skills={skills}
             selected={skillIds ?? []}
             onChange={(next) => onPatch({ skill_ids: next })}
+            agentTypeId={agent?.type_id}
           />
         </Modal>
       )}

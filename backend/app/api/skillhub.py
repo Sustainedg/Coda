@@ -1,21 +1,19 @@
 """技能市场（SkillHub）：浏览、安装、卸载。
 
 把 https://skillhub.cn 的技能接进「技能」页：浏览 / 搜索 / 安装到**当前用户的技能中心**
-（按用户隔离，一份实体全部支持技能的内核共用），并卸载由平台装入的（``source_kind=market``）
-技能。**装完仍需在智能体配置里分配**，运行时才会生效（与内核自带技能同一套规则）。
+（按用户隔离，技能中心唯一一行、内核无关），并卸载由平台装入的（``source_kind=market``）
+技能。可在安装时直接绑定到指定智能体（``agent_profile_ids``），否则仍需在智能体配置里分配。
 
 本层保持薄：只做参数校验、调用 :mod:`app.skillhub` 与 :mod:`app.runtime.skills`、
 并把结果翻成 HTTP 状态码。
 """
 from __future__ import annotations
 
-import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..agents import all_agents
 from ..db import get_session
 from ..models import User
 from ..runtime import skills as skill_service
@@ -25,8 +23,6 @@ from ..skillhub import download_skill as fetch_skill_archive
 from ..skillhub import get_skill as fetch_skill_detail
 from ..skillhub import list_skills as fetch_skill_list
 from .auth import current_user, owner_id_for
-
-logger = logging.getLogger("coda")
 
 #: 整个路由器都要求登录：浏览市场、安装到自己的技能中心都需要当前用户。
 router = APIRouter(prefix="/skillhub", tags=["skillhub"], dependencies=[Depends(current_user)])
@@ -57,34 +53,6 @@ async def market_skills(
         raise HTTPException(status_code=502, detail=str(exc)) from None
 
 
-@router.get("/kernels")
-async def market_kernels(
-    user: Annotated[User, Depends(current_user)] = None,
-) -> dict:
-    """哪些内核可以装技能（声明了技能目录的适配器），供导入 / 复制时的目标选择。
-
-    市场**安装**不再需要指定内核（技能中心全内核共用）；但这个列表仍服务于
-    「导入技能」与「复制技能到其它内核」——它们的目标是单个内核的编目行。
-    ``path`` 是**当前用户**的技能库目录 —— 技能按 slug 只存一份，所有内核共用。
-    """
-    items: list[dict[str, str | None]] = []
-    for definition in all_agents():
-        try:
-            if not definition.skill_roots():
-                continue
-        except Exception as exc:  # noqa: BLE001 - 单个适配器异常不影响选择列表
-            logger.warning("读取内核 %s 的技能根失败：%s", definition.id, exc)
-            continue
-        items.append(
-            {
-                "type_id": definition.id,
-                "name": definition.name,
-                "path": str(skill_service.library_root(owner_id_for(user))),
-            }
-        )
-    return {"items": items}
-
-
 @router.get("/skills/{slug}")
 async def market_skill_detail(slug: str) -> dict:
     """技能市场里一个技能的详情。"""
@@ -101,7 +69,7 @@ async def install_market_skill(
     session: AsyncSession = Depends(get_session),
     user: Annotated[User, Depends(current_user)] = None,
 ) -> dict:
-    """把一个市场技能下载并安装到**当前用户的技能中心**（全部支持技能的内核共用）。"""
+    """把一个市场技能下载并安装到**当前用户的技能中心**，可一步分配到指定智能体。"""
     slug = (payload.slug or "").strip()
     if not slug:
         raise HTTPException(status_code=422, detail="缺少技能标识（slug）")
@@ -134,12 +102,27 @@ async def install_market_skill(
     except skill_service.SkillError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
-    return {
+    merged = {
         **result,
         "slug": slug,
         "version": version,
         "requires_api_key": requires_api_key,
+        "assigned_agent_ids": [],
+        "assign_warnings": [],
     }
+    if payload.agent_profile_ids:
+        try:
+            binding = await skill_service.append_skill_to_agents(
+                session,
+                skill_id=result["skill_id"],
+                agent_profile_ids=payload.agent_profile_ids,
+                owner_id=owner_id_for(user),
+                is_admin=user.role == "admin",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        merged.update(binding)
+    return merged
 
 
 @router.post("/uninstall")

@@ -2,8 +2,8 @@
 
 技能是各智能体内核自带的能力包：一个目录里含 ``SKILL.md``（YAML frontmatter
 描述元数据），以及可选的 ``scripts/`` ``references/`` ``assets/`` 等资源。
-用户也可以有自己的技能库（导入 / 市场安装 / 挂载到其它内核），由平台托管、按用户隔离；
-技能实体按 slug 只存一份，多个内核通过引用登记共用。
+用户也可以有自己的技能库（导入 / 市场安装），由平台托管、按用户隔离；
+技能实体按 slug 只存一份，编目为内核无关的唯一一行，可跨内核直接分配给智能体。
 
 平台扫描内核技能根与用户技能库，把技能**统一编目**、分配给智能体；运行时再由适配器
 声明「我的内核从哪里读技能」（:class:`SkillMount`），框架按这份声明把分配到的技能
@@ -51,9 +51,9 @@ class SkillFile:
 class SkillSpec:
     """一个技能的只读描述；平台编目、分配与物化都以它为单位。"""
 
-    type_id: str
     slug: str
     name: str
+    type_id: str = ""
     description: str = ""
     source_kind: str = "user"
     path: str = ""
@@ -80,11 +80,11 @@ class SkillSpec:
         """稳定标识。
 
         共享技能（内核自带 / 宿主机）是 ``<智能体类型>:<技能目录名>``；
-        用户技能库里的技能是 ``<智能体类型>:lib:<用户 id 或 local>:<技能目录名>``，
-        这样不同用户导入同名技能也不会互相覆盖。
+        用户技能库里的技能是内核无关的 ``lib:<用户 id 或 local>:<技能目录名>``，
+        这样不同用户导入同名技能也不会互相覆盖，且一份技能只对应一个标识。
         """
         if self.library:
-            return library_skill_id(self.type_id, self.slug, self.owner_id)
+            return library_skill_id(self.slug, self.owner_id)
         return f"{self.type_id}:{self.slug}"
 
     def to_row(self) -> dict[str, Any]:
@@ -138,18 +138,36 @@ class SkillMount:
 #: 只有这种来源的技能是「由平台装入」的，可以卸载；其余来源（user/plugin/system…）只读。
 MARKET_SOURCE = "market"
 
-#: 用户技能库的标识分隔符：``<type_id>:lib:<owner 或 local>:<slug>``。
-LIBRARY_ID_MARK = ":lib:"
+#: 用户技能库标识的前缀：``lib:<owner 或 local>:<slug>``（内核无关）。
+LIBRARY_ID_PREFIX = "lib:"
+#: 升级前「每内核展开」标识里的固定片段：``<type_id>:lib:<owner 或 local>:<slug>``。
+LEGACY_LIBRARY_ID_MARK = ":lib:"
+#: 过渡别名（保留给尚未改造的调用方）。
+LIBRARY_ID_MARK = LEGACY_LIBRARY_ID_MARK
 
 
-def library_skill_id(type_id: str, slug: str, owner_id: str | None) -> str:
-    """用户技能库里的稳定标识（与共享技能的 ``<type>:<slug>`` 区分开）。"""
-    return f"{type_id}{LIBRARY_ID_MARK}{owner_id or 'local'}:{slug}"
+def library_skill_id(slug: str, owner_id: str | None = None) -> str:
+    """用户技能库里的唯一稳定标识（内核无关）：``lib:<owner 或 local>:<slug>``。"""
+    return f"{LIBRARY_ID_PREFIX}{owner_id or 'local'}:{slug}"
+
+
+def is_legacy_library_skill_id(skill_id: str) -> bool:
+    """是否是升级前的每内核展开标识（``<type_id>:lib:<owner>:<slug>``）。"""
+    return LEGACY_LIBRARY_ID_MARK in (skill_id or "")
 
 
 def is_library_skill_id(skill_id: str) -> bool:
-    """这个标识是否来自用户技能库（而不是内核自带 / 宿主机共享技能）。"""
-    return LIBRARY_ID_MARK in (skill_id or "")
+    """是否来自平台托管的用户技能库（兼容识别新旧两种格式）。"""
+    text = skill_id or ""
+    return text.startswith(LIBRARY_ID_PREFIX) or is_legacy_library_skill_id(text)
+
+
+def canonical_library_skill_id(skill_id: str) -> str | None:
+    """把旧格式库技能 ID 归一化为新格式；不是旧格式返回 ``None``。"""
+    if not is_legacy_library_skill_id(skill_id):
+        return None
+    _, _, rest = skill_id.partition(LEGACY_LIBRARY_ID_MARK)
+    return f"{LIBRARY_ID_PREFIX}{rest}" if rest else None
 
 
 @dataclass(slots=True)
@@ -158,7 +176,7 @@ class SkillRoot:
 
     这是「哪个内核把技能放在哪」的权威声明：适配器用 :meth:`AgentDefinition.skill_roots`
     列出自己的技能根，框架据此**统一扫描**（编目）。用户技能库由平台自己托管
-    （``<数据目录>/skill-libraries/<owner>/<skill>`` + ``.mounts.json`` 引用登记），不写进这些根；
+    （``<数据目录>/skill-libraries/<owner>/<skill>``），不写进这些根；
     ``installable`` 仅标记本机可写根，用于升级前老市场技能的卸载护栏。
     框架不认识任何具体内核，也不硬编码任何路径。
 
@@ -423,7 +441,8 @@ def scan_skill_files(base: Path) -> tuple[list[SkillFile], int]:
                 size = path.stat().st_size
             except OSError:
                 continue
-            files.append(SkillFile(path=str(path.relative_to(base)), size=size))
+            # 统一用 / 作为相对路径分隔符：编目与接口跨平台一致，不随宿主系统变化。
+            files.append(SkillFile(path=path.relative_to(base).as_posix(), size=size))
             total += size
             if len(files) >= MAX_SKILL_FILES:
                 return files, total

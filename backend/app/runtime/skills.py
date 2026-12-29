@@ -2,11 +2,9 @@
 
 * 内核自带 / 宿主机上的技能由适配器的 :meth:`AgentDefinition.discover_skills` 只读扫描，
   全平台共享；
-* 用户自己的技能（导入 / 市场安装 / 挂载到其它内核）**按 slug 只存一份**：
-  ``<数据目录>/skill-libraries/<owner_id>/<slug>``，按用户隔离；
-* 「各内核引用同一份技能」登记在 ``<owner_id>/.mounts.json``，编目时按引用展开成
-  「一个内核一行」（``skills.id = <type>:lib:<owner>:<slug>``）。所有行指向同一个
-  ``path``，因此市场更新覆盖实体后，挂载到它的所有内核同时生效；
+* 用户自己的技能（导入 / 市场安装）**按 slug 只存一份**：
+  ``<数据目录>/skill-libraries/<owner_id>/<slug>``，按用户隔离；编目时每个技能只生成
+  唯一一行（``skills.id = lib:<owner>:<slug>``，内核无关），可跨内核直接分配；
 * 两类技能都汇进 ``skills`` 表，并按智能体的分配结果在运行时物化到该内核的隔离目录，
   从而保证「智能体能用的技能 == 分配到的技能」。
 """
@@ -21,7 +19,6 @@ import re
 import shutil
 import tempfile
 import zipfile
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -32,7 +29,8 @@ from sqlmodel import select
 
 from ..agents import AgentContext, AgentDefinition, all_agents, get_agent
 from ..agents.skills import (
-    LIBRARY_ID_MARK,
+    LEGACY_LIBRARY_ID_MARK,
+    LIBRARY_ID_PREFIX,
     MARKET_MARKER_FILE,
     MARKET_SOURCE,
     MAX_SKILL_BYTES,
@@ -93,9 +91,14 @@ def owner_key(owner_id: str | None) -> str:
     return owner_id
 
 
-#: 用户技能库里的「内核引用」登记文件：``{"<slug>": ["<type-id>", ...]}``。
-#: 技能实体按 slug 只存一份；这个文件记录它被哪些内核挂载（编目时据此展开成每内核一行）。
-MOUNTS_FILE = ".mounts.json"
+#: 正交来源分类的展示名（前端筛选与接口 ``origin_labels`` 共用唯一口径）。
+ORIGIN_LABELS = {
+    "custom": "自制技能",
+    "market": "腾讯 SkillHub",
+    "kernel_bundled": "内核自带",
+    "kernel_plugin": "内核插件",
+    "host_shared": "宿主机共享",
+}
 
 
 def library_root(owner_id: str | None) -> Path:
@@ -115,52 +118,6 @@ def library_skill_dir(owner_id: str | None, slug: str) -> Path:
     return library_root(owner_id) / safe
 
 
-def read_library_mounts(owner_dir: Path) -> dict[str, list[str]]:
-    """读取技能库的内核引用登记；文件不存在 / 损坏时返回空表（尽力而为）。
-
-    条目缺失表示「这份技能还没登记过引用」，由调用方决定默认值（新放进去的技能
-    默认对全部支持技能的内核可见）。
-    """
-    try:
-        data = json.loads((Path(owner_dir) / MOUNTS_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    mounts: dict[str, list[str]] = {}
-    for slug, kernels in data.items():
-        if not isinstance(slug, str) or not slug or not isinstance(kernels, list):
-            continue
-        # 这里只做「读」：键不会用来拼路径（扫描时按真实目录名查），保留原样即可。
-        # 不按 ASCII 过滤，否则手工放进来的中文目录名会丢引用登记。
-        mounts[slug] = list(dict.fromkeys(str(item) for item in kernels if item))
-    return mounts
-
-
-def write_library_mounts(owner_dir: Path, mounts: dict[str, list[str]]) -> None:
-    """原子写入内核引用登记（先写临时文件再替换，避免读到半截 JSON）。"""
-    owner_dir = Path(owner_dir)
-    owner_dir.mkdir(parents=True, exist_ok=True)
-    clean = {
-        slug: list(dict.fromkeys(kernels))
-        for slug, kernels in sorted(mounts.items())
-        if isinstance(slug, str) and slug and kernels
-    }
-    payload = json.dumps(clean, ensure_ascii=False, indent=2)
-    # 临时文件名要唯一：多进程 / 并发请求同时写时，公用一个 .tmp 会互相踩内容。
-    fd, tmp_name = tempfile.mkstemp(prefix=f"{MOUNTS_FILE}.", dir=owner_dir)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-        os.replace(tmp_name, owner_dir / MOUNTS_FILE)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
 def _skill_capable_type_ids() -> list[str]:
     """声明了 ``Capabilities.skills`` 的内核 id 列表。
 
@@ -174,6 +131,30 @@ def _skill_capable_type_ids() -> list[str]:
 def is_library_row(row: Skill) -> bool:
     """这一行是否是平台托管的用户技能（区别于内核自带 / 宿主机共享技能）。"""
     return is_library_skill_id(row.id)
+
+
+def origin_info(row: Skill) -> tuple[str, str | None, str]:
+    """按正交来源口径给出一行技能的 ``(origin_kind, origin_source, origin_label)``。
+
+    来源分类与内核无关：平台托管技能区分自制 / 市场，内核扫描技能按来源内核与
+    来源类型区分自带 / 插件 / 宿主机。
+    """
+    source_kind = row.source_kind or "user"
+    if source_kind == MARKET_SOURCE:
+        meta = row.meta if isinstance(row.meta, dict) else {}
+        source = str(meta.get("market_source") or "skillhub")
+        label = ORIGIN_LABELS["market"]
+        if not is_library_row(row):
+            label = f"{label}（共享）"
+        return ("market", source, label)
+    if is_library_row(row):
+        return ("custom", None, ORIGIN_LABELS["custom"])
+    kernel_label = _type_label(row.type_id)
+    if source_kind == "system":
+        return ("kernel_bundled", row.type_id, f"{kernel_label} 自带")
+    if source_kind == "plugin":
+        return ("kernel_plugin", row.type_id, f"{kernel_label} 插件")
+    return ("host_shared", row.type_id, f"{kernel_label} 宿主机")
 
 
 # --- 编目 -------------------------------------------------------------------
@@ -197,21 +178,17 @@ def _annotate_library_spec(spec: SkillSpec, *, owner_id: str | None) -> SkillSpe
 
 
 def discover_library_skills(owners: Iterable[str | None]) -> dict[str, SkillSpec]:
-    """扫描这些用户的技能库（``<用户>/<slug>``），按「内核引用」展开成每内核一行。
+    """扫描这些用户的技能库（``<用户>/<slug>``），每个有效技能只生成唯一一行。
 
-    技能实体只解析一次，然后按 ``.mounts.json`` 里的引用来复制描述（``type_id`` 不同）。
-    没有登记过的技能目录（例如用户手工放进去的）默认挂到所有支持技能的内核上；
-    引用了未知 / 不支持技能的内核时跳过该条，避免一条坏登记拖垮整个技能库。
+    技能实体与内核无关（``type_id=""``），跨内核分配由智能体侧的技能分配决定。
     """
     catalog: dict[str, SkillSpec] = {}
-    capable = set(_skill_capable_type_ids())
     for owner_id in owners:
         owner_dir = library_root(owner_id)
         try:
             entries = sorted(child for child in owner_dir.iterdir() if child.is_dir())
         except OSError:
             continue
-        mounts = read_library_mounts(owner_dir)
         for skill_dir in entries:
             try:
                 base = parse_skill_dir(skill_dir, type_id="", source_kind="user")
@@ -220,23 +197,17 @@ def discover_library_skills(owners: Iterable[str | None]) -> dict[str, SkillSpec
                 continue
             if base is None:
                 continue
-            kernels = mounts.get(skill_dir.name)
-            if not kernels:
-                kernels = sorted(capable)
-            for type_id in dict.fromkeys(kernels):
-                if type_id not in capable:
-                    continue
-                spec = _annotate_library_spec(replace(base, type_id=type_id), owner_id=owner_id)
-                catalog[spec.id] = spec
+            spec = _annotate_library_spec(base, owner_id=owner_id)
+            catalog[spec.id] = spec
     return catalog
 
 
 def migrate_library_layout(owners: Iterable[str | None]) -> int:
-    """把旧的「每内核一份」布局迁到「按 slug 一份 + 引用登记」，返回迁移的目录数。
+    """把旧的「每内核一份」目录布局迁到「按 slug 一份」，返回迁移的目录数。
 
-    旧布局：``<owner>/<type_id>/<slug>``；新布局：``<owner>/<slug>`` + ``.mounts.json``。
-    * 目标不存在：直接移动，并把旧内核登记为引用；
-    * 目标已存在、内容一致：删掉重复的一份，合并引用；
+    旧布局：``<owner>/<type_id>/<slug>``；新布局：``<owner>/<slug>``。
+    * 目标不存在：直接移动；
+    * 目标已存在、内容一致：删掉重复的一份；
     * 目标已存在、内容不同：优先保留市场安装的那份；都非市场时保留先到的一份，
       另一份挪进 ``<owner>/.conflicts/``（不参与扫描），并记一条告警。
     迁移尽力而为：单个目录失败只记日志，绝不阻塞启动 / 重扫。
@@ -248,8 +219,6 @@ def migrate_library_layout(owners: Iterable[str | None]) -> int:
             children = sorted(child for child in owner_dir.iterdir() if child.is_dir())
         except OSError:
             continue
-        mounts = read_library_mounts(owner_dir)
-        touched = False
         for type_dir in children:
             # 新布局的技能目录直接含 SKILL.md；旧布局的内核目录不含（子目录才是技能）。
             if (type_dir / SKILL_FILE).is_file():
@@ -271,17 +240,11 @@ def migrate_library_layout(owners: Iterable[str | None]) -> int:
                 except OSError as exc:
                     logger.warning("迁移技能库目录 %s 失败：%s", skill_dir, exc)
                     continue
-                mounts.setdefault(slug, [])
-                if type_dir.name not in mounts[slug]:
-                    mounts[slug].append(type_dir.name)
-                touched = True
                 moved += 1
             try:
                 type_dir.rmdir()
             except OSError:
                 pass
-        if touched:
-            write_library_mounts(owner_dir, mounts)
     return moved
 
 
@@ -355,7 +318,12 @@ async def _library_owners(session: AsyncSession) -> list[str | None]:
         pass
     # 目录暂时不见、但库里还登记着的技能也要扫一次（这样它们才会被标记为失效）；
     # 不扫的话它们会永远停在「可用」状态。
-    statement = select(Skill.owner_id).where(Skill.id.like(f"%{LIBRARY_ID_MARK}%")).distinct()
+    statement = select(Skill.owner_id).where(
+        or_(
+            Skill.id.like(f"{LIBRARY_ID_PREFIX}%"),
+            Skill.id.like(f"%{LEGACY_LIBRARY_ID_MARK}%"),
+        )
+    ).distinct()
     for (owner_id,) in (await session.execute(statement)).all():
         try:
             keys.add(owner_key(owner_id))
@@ -365,11 +333,105 @@ async def _library_owners(session: AsyncSession) -> list[str | None]:
     return [None if key == LOCAL_OWNER_KEY else key for key in sorted(keys)]
 
 
+async def migrate_legacy_library_rows(session: AsyncSession) -> int:
+    """把旧格式的「每内核一行」库技能收口为唯一的新格式行（幂等）。
+
+    旧行形如 ``<type_id>:lib:<owner>:<slug>``，新行是内核无关的
+    ``lib:<owner>:<slug>``（``type_id=""``）。迁移顺序严格为：
+    先为新标识补插 ``Skill`` 行并 ``flush`` → 再把 ``AgentSkill`` 的旧绑定改指新标识
+    （同一智能体去重，保留最小 ``position``）→ 最后删除旧 ``Skill`` 行，
+    以满足 ``agent_skills.skill_id`` 对 ``skills.id`` 的 RESTRICT 外键。
+    返回删除的旧行数量；没有旧行时零开销返回 0。
+    """
+    legacy_rows = list(
+        (
+            await session.execute(
+                select(Skill).where(Skill.id.like(f"%{LEGACY_LIBRARY_ID_MARK}%"))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not legacy_rows:
+        return 0
+
+    groups: dict[tuple[str | None, str], list[Skill]] = {}
+    for row in legacy_rows:
+        groups.setdefault((row.owner_id, row.slug), []).append(row)
+
+    for (owner_id, slug), members in groups.items():
+        new_id = library_skill_id(slug, owner_id)
+        new_row = await session.get(Skill, new_id)
+        if new_row is None:
+            available_members = [item for item in members if item.available]
+            pool = available_members or members
+            template = max(pool, key=lambda item: (item.updated_at, item.id))
+            new_row = Skill(
+                id=new_id,
+                type_id="",
+                slug=template.slug,
+                name=template.name,
+                description=template.description,
+                source_kind=template.source_kind,
+                path=template.path,
+                fingerprint=template.fingerprint,
+                version=template.version,
+                author=template.author,
+                when_to_use=template.when_to_use,
+                allowed_tools=list(template.allowed_tools or []),
+                files=[dict(item) for item in (template.files or [])],
+                total_bytes=template.total_bytes,
+                meta=dict(template.meta or {}),
+                available=template.available,
+                note=template.note,
+                source_url=template.source_url or "",
+                owner_id=template.owner_id,
+                discovered_at=template.discovered_at,
+                updated_at=template.updated_at,
+            )
+            session.add(new_row)
+            await session.flush()
+
+        old_ids = [row.id for row in members]
+        links = list(
+            (
+                await session.execute(
+                    select(AgentSkill)
+                    .where(AgentSkill.skill_id.in_(old_ids))
+                    .order_by(AgentSkill.agent_profile_id, AgentSkill.position)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        by_agent: dict[str, list[AgentSkill]] = {}
+        for link in links:
+            by_agent.setdefault(link.agent_profile_id, []).append(link)
+        for agent_id, agent_links in by_agent.items():
+            existing = await session.get(AgentSkill, (agent_id, new_id))
+            if existing is None:
+                agent_links[0].skill_id = new_id
+                await session.flush()
+                duplicates = agent_links[1:]
+            else:
+                duplicates = agent_links
+            for link in duplicates:
+                await session.delete(link)
+            await session.flush()
+
+        for row in members:
+            await session.delete(row)
+        await session.flush()
+
+    return len(legacy_rows)
+
+
 async def rescan(session: AsyncSession) -> dict[str, int]:
     """重新扫描内核技能目录与各用户的技能库，并同步到 ``skills`` 表。
 
-    先做一次（幂等的）旧布局迁移：``<owner>/<type>/<slug>`` → ``<owner>/<slug>``
-    并补齐引用登记，否则升级上来的技能库会扫不到。
+    先做一次（幂等的）旧布局与旧标识迁移：目录 ``<owner>/<type>/<slug>`` →
+    ``<owner>/<slug>``、库行 ``<内核>:lib:<owner>:<slug>`` → ``lib:<owner>:<slug>``，
+    否则升级上来的技能库会扫不到或重复展开。
     技能目录**真的从磁盘上消失**时，连同 ``agent_skills`` 里的分配一起清掉 ——
     技能都没了，分配就是幽灵引用（运行时本来也会跳过），留着只会让智能体的
     技能列表和磁盘对不上。只有「目录还在、只是这次没扫到」（适配器扫失败等）
@@ -385,6 +447,9 @@ async def rescan(session: AsyncSession) -> dict[str, int]:
         migrated = 0
     if migrated:
         logger.info("技能库布局迁移完成：%s 份技能已改为按 slug 存一份", migrated)
+    migrated_rows = await migrate_legacy_library_rows(session)
+    if migrated_rows:
+        logger.info("技能库旧标识迁移完成：%s 行已收口为唯一标识", migrated_rows)
     discovered = discover_catalog()
     discovered.update(discover_library_skills(owners))
     rows = {row.id: row for row in (await session.execute(select(Skill))).scalars().all()}
@@ -418,11 +483,9 @@ async def rescan(session: AsyncSession) -> dict[str, int]:
             row.updated_at = now
             missing += 1
 
-    removed, unassigned, prunable = await _purge_gone_skills(session, gone)
+    removed, unassigned = await _purge_gone_skills(session, gone)
 
     await session.commit()
-    # 磁盘登记在事务提交之后再摘：提交失败时不能留下「库里有行、登记已删」的错位。
-    _prune_stale_library_mounts(prunable)
     return {
         "added": added,
         "updated": updated,
@@ -453,69 +516,22 @@ def _skill_dir_gone(row: Skill) -> bool:
 
 async def _purge_gone_skills(
     session: AsyncSession, gone: list[Skill]
-) -> tuple[int, int, list[tuple[str | None, str]]]:
+) -> tuple[int, int]:
     """目录已从磁盘消失的技能：解除智能体分配并删除编目行。
 
-    返回 ``(删除的行数, 解除的分配数, 待清理引用登记的用户技能)``。技能本体都没了，
+    返回 ``(删除的行数, 解除的分配数)``。技能本体都没了，
     指向它的分配就是幽灵引用（运行时本来也会跳过），留着只会让智能体的技能列表和
     磁盘对不上。技能重新出现后重扫会重新登记，但分配要重新勾选 —— 这是技能消失后
     必然的结果。
-
-    引用登记（``.mounts.json``）由调用方在事务提交后再摘：提交失败时不能留下
-    「库里有行、登记已删」的错位；而且提交后的 ORM 行已被删除，不能再读属性。
     """
     if not gone:
-        return 0, 0, []
-    prunable = [(row.owner_id, row.slug) for row in gone if is_library_row(row)]
+        return 0, 0
     ids = [row.id for row in gone]
     result = await session.execute(delete(AgentSkill).where(AgentSkill.skill_id.in_(ids)))
     unassigned = result.rowcount or 0
     for row in gone:
         await session.delete(row)
-    return len(gone), unassigned, prunable
-
-
-def _prune_stale_library_mounts(entries: list[tuple[str | None, str]]) -> None:
-    """实体目录已消失的用户技能：把 ``.mounts.json`` 里的失效引用登记摘掉。
-
-    留着就是「幽灵引用」——以后导入同名技能会被错误地挂到这些内核上。
-    只处理调用方确认过「技能目录不存在、但技能根还在」的条目；技能库根目录本身
-    不见了（数据卷没挂上）或归属被改坏时一律不动登记，免得把用户的引用清单清空。
-    """
-    prunable: dict[str | None, set[str]] = {}
-    for owner_id, slug in entries:
-        prunable.setdefault(owner_id, set()).add(slug)
-
-    for owner_id, slugs in prunable.items():
-        try:
-            owner_dir = library_root(owner_id)
-        except SkillError:
-            # 库里的归属被改坏时跳过这一行，不能让整个编目失败（与 _library_owners 一致）。
-            logger.warning("技能库归属不合法，跳过引用登记清理：%r", owner_id)
-            continue
-        if not owner_dir.is_dir():
-            # 根目录都不在：可能是数据卷暂时不可用，不能据此清空引用登记。
-            continue
-        mounts = read_library_mounts(owner_dir)
-        gone: list[str] = []
-        for slug in sorted(slugs):
-            try:
-                if library_skill_dir(owner_id, slug).is_dir():
-                    continue  # 目录还在：登记不能动
-            except SkillError:
-                continue
-            if slug in mounts:
-                gone.append(slug)
-        if not gone:
-            continue
-        for slug in gone:
-            mounts.pop(slug, None)
-        try:
-            write_library_mounts(owner_dir, mounts)
-        except OSError as exc:
-            logger.warning("清理技能库引用登记 %s 失败：%s", owner_dir, exc)
-            continue
-        logger.info("技能库 %s 已清理失效引用登记：%s", owner_dir, "、".join(gone))
+    return len(gone), unassigned
 
 
 async def list_rows(
@@ -523,6 +539,7 @@ async def list_rows(
     *,
     type_id: str | None = None,
     source_kind: str | None = None,
+    origin_kind: str | None = None,
     available: bool | None = None,
     query: str | None = None,
     owner_id: str | None = None,
@@ -538,7 +555,15 @@ async def list_rows(
                 or_(Skill.owner_id.is_(None), Skill.owner_id == owner_id)
             )
     if type_id:
-        statement = statement.where(Skill.type_id == type_id)
+        if type_id == "platform":
+            statement = statement.where(
+                or_(
+                    Skill.id.like(f"{LIBRARY_ID_PREFIX}%"),
+                    Skill.id.like(f"%{LEGACY_LIBRARY_ID_MARK}%"),
+                )
+            )
+        else:
+            statement = statement.where(Skill.type_id == type_id)
     if source_kind:
         statement = statement.where(Skill.source_kind == source_kind)
     if available is not None:
@@ -554,6 +579,8 @@ async def list_rows(
             )
         )
     rows = (await session.execute(statement)).scalars().all()
+    if origin_kind:
+        rows = [row for row in rows if origin_info(row)[0] == origin_kind]
     if query:
         needle = query.strip().lower()
         rows = [
@@ -655,22 +682,39 @@ async def set_agent_skills(
 ) -> list[str]:
     """整表替换智能体的技能分配；返回实际写入的 skill_id 列表。
 
-    只接受「与智能体内核一致且可用」的技能：界面已经禁止选择不匹配的技能，
-    这里是服务端兜底。
+    跨内核直接分配：只校验目标智能体内核支持技能、技能存在且归属合法，
+    以及同一智能体不能同时分配两个目录名（``slug``）相同的技能。
     """
     wanted = list(dict.fromkeys(skill_ids))
+    try:
+        definition = get_agent(profile.type_id)
+    except KeyError:
+        raise ValueError(f"未知的智能体类型：{profile.type_id}") from None
+    if wanted and not definition.capabilities.skills:
+        raise ValueError(f"{definition.name} 不支持技能，无法分配")
+
+    rows_in_order: list[Skill] = []
     for skill_id in wanted:
         row = await session.get(Skill, skill_id)
         if row is None:
             raise ValueError(f"技能不存在：{skill_id}")
-        if row.type_id != profile.type_id:
-            raise ValueError(
-                f"技能「{row.name}」属于 {row.type_id}，"
-                f"与该智能体的内核（{profile.type_id}）不匹配"
-            )
         # 用户技能库按用户隔离：智能体只能分配「共享技能 + 自己主人的技能」。
         if row.owner_id is not None and row.owner_id != profile.owner_id:
             raise ValueError(f"技能「{row.name}」不在该智能体的技能库里，无法分配")
+        rows_in_order.append(row)
+
+    seen_slugs: dict[str, Skill] = {}
+    for row in rows_in_order:
+        key = safe_skill_dirname(row.slug) or row.slug
+        conflict = seen_slugs.get(key)
+        if conflict is not None:
+            _, _, left_label = origin_info(conflict)
+            _, _, right_label = origin_info(row)
+            raise ValueError(
+                f"技能「{conflict.name}」（{left_label}）与「{row.name}」（{right_label}）"
+                f"目录名同为「{key}」，同一个智能体不能同时分配"
+            )
+        seen_slugs[key] = row
 
     for link in (
         await session.execute(select(AgentSkill).where(AgentSkill.agent_profile_id == profile.id))
@@ -690,26 +734,164 @@ async def skills_for_agent(
     *,
     override_ids: list[str] | None = None,
 ) -> list[SkillSpec]:
-    """智能体在本轮运行中真正生效的技能（只取同内核且目录仍在的）。
+    """智能体在本轮运行中真正生效的技能（跨内核、可用且归属合法的）。
 
     ``override_ids``：协作域的节点级分配（None = 跟随智能体页面的分配；
-    给了列表就以它为准）。安全边界与默认路径完全一致：同内核、可用、归属校验。
+    给了列表就以它为准）。安全边界与默认路径完全一致：内核支持技能、可用、归属校验。
+    历史脏数据出现同目录名重复时保留先出现的，跳过后者并记录告警，避免物化互相覆盖。
     """
+    try:
+        definition = get_agent(profile.type_id)
+    except KeyError:
+        return []
+    if not definition.capabilities.skills:
+        return []
     ids = override_ids if override_ids is not None else await agent_skill_ids(session, profile.id)
     if not ids:
         return []
     rows = (await session.execute(select(Skill).where(Skill.id.in_(ids)))).scalars().all()
     by_id = {row.id: row for row in rows}
     specs: list[SkillSpec] = []
+    seen_slugs: set[str] = set()
     for skill_id in ids:
         row = by_id.get(skill_id)
-        if row is None or not row.available or row.type_id != profile.type_id:
+        if row is None or not row.available:
             continue
         # 旧分配关系如果指向了别人的技能，运行时也必须挡住（按用户隔离）。
         if row.owner_id is not None and row.owner_id != profile.owner_id:
             continue
+        key = safe_skill_dirname(row.slug) or row.slug
+        if key in seen_slugs:
+            logger.warning(
+                "智能体 %s 同时分配了多个目录名为「%s」的技能，已跳过重复项 %s",
+                profile.id,
+                key,
+                row.id,
+            )
+            continue
+        seen_slugs.add(key)
         specs.append(spec_from_row(row))
     return specs
+
+
+async def append_skill_to_agents(
+    session: AsyncSession,
+    *,
+    skill_id: str,
+    agent_profile_ids: Iterable[str],
+    owner_id: str | None,
+    is_admin: bool = False,
+) -> dict[str, Any]:
+    """把刚安装 / 导入的技能追加分配给指定智能体（不覆盖已有技能）。
+
+    每个目标智能体独立校验：归属权、未软删除、内核支持技能、无同目录名冲突、未重复绑定。
+    通过则追加到分配末尾；已绑定视为成功（幂等）；不满足条件跳过并记入 ``assign_warnings``。
+    全部追加在同一事务提交。返回
+    ``{"assigned_agent_ids": [...], "assign_warnings": [{"agent_id", "agent_name", "reason"}]}``。
+    """
+    skill_row = await session.get(Skill, skill_id)
+    if skill_row is None:
+        raise ValueError(f"技能不存在：{skill_id}")
+    target_slug = safe_skill_dirname(skill_row.slug) or skill_row.slug
+
+    assigned: list[str] = []
+    warnings: list[dict[str, str]] = []
+    for agent_id in dict.fromkeys(agent_profile_ids or []):
+        profile = await session.get(AgentProfile, agent_id)
+        if profile is None or profile.deleted_at is not None:
+            # 对普通用户，不存在 / 已删除 / 无权操作统一回报同一口径，避免探测他人智能体。
+            warnings.append(
+                {
+                    "agent_id": agent_id,
+                    "agent_name": "",
+                    "reason": (
+                        "智能体不存在或已删除" if is_admin else "无权操作该智能体"
+                    ),
+                }
+            )
+            continue
+        if not is_admin and profile.owner_id != owner_id:
+            warnings.append(
+                {
+                    "agent_id": profile.id,
+                    # 不回传他人智能体名称，避免通过直装批量探测泄露隐私。
+                    "agent_name": "",
+                    "reason": "无权操作该智能体",
+                }
+            )
+            continue
+        if skill_row.owner_id is not None and skill_row.owner_id != profile.owner_id:
+            warnings.append(
+                {
+                    "agent_id": profile.id,
+                    "agent_name": profile.name,
+                    "reason": "技能不在该智能体的技能库里，无法分配",
+                }
+            )
+            continue
+        try:
+            definition = get_agent(profile.type_id)
+        except KeyError:
+            definition = None
+        if definition is None or not definition.capabilities.skills:
+            warnings.append(
+                {
+                    "agent_id": profile.id,
+                    "agent_name": profile.name,
+                    "reason": "该智能体所属内核不支持技能",
+                }
+            )
+            continue
+
+        links = list(
+            (
+                await session.execute(
+                    select(AgentSkill)
+                    .where(AgentSkill.agent_profile_id == profile.id)
+                    .order_by(AgentSkill.position)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        current_ids = [link.skill_id for link in links]
+        if skill_id in current_ids:
+            assigned.append(profile.id)
+            continue
+
+        conflict_row: Skill | None = None
+        if current_ids:
+            existing_rows = (
+                await session.execute(select(Skill).where(Skill.id.in_(current_ids)))
+            ).scalars().all()
+            for row in existing_rows:
+                if (safe_skill_dirname(row.slug) or row.slug) == target_slug:
+                    conflict_row = row
+                    break
+        if conflict_row is not None:
+            warnings.append(
+                {
+                    "agent_id": profile.id,
+                    "agent_name": profile.name,
+                    "reason": (
+                        f"已分配同名技能「{conflict_row.name}」（目录名 {target_slug}）"
+                    ),
+                }
+            )
+            continue
+
+        next_pos = max((link.position for link in links), default=-1) + 1
+        session.add(
+            AgentSkill(
+                agent_profile_id=profile.id,
+                skill_id=skill_id,
+                position=next_pos,
+            )
+        )
+        assigned.append(profile.id)
+
+    await session.commit()
+    return {"assigned_agent_ids": assigned, "assign_warnings": warnings}
 
 
 def spec_from_row(row: Skill) -> SkillSpec:
@@ -1246,92 +1428,22 @@ def _delete_tree(target: Path, name: str) -> None:
         raise SkillError(f"删除「{name}」的目录失败：{exc}（请检查文件权限后重试）") from exc
 
 
-def _default_mounts() -> list[str]:
-    """没有引用登记的技能默认挂到哪些内核：所有声明了技能根的内核。"""
-    return sorted(_skill_capable_type_ids())
-
-
-def mounts_for_row(
-    row: Skill, *, mounts: dict[str, list[str]] | None = None
-) -> list[str]:
-    """这一行对应的技能实体被哪些内核引用（未登记时回落到默认值）。
-
-    ``mounts`` 可传入**已经读好的**引用登记（同一 owner 批量描述多行时只读一次文件），
-    不传则现读。
-    """
-    if mounts is None:
-        mounts = read_library_mounts(library_root(row.owner_id))
-    kernels = mounts.get(row.slug)
-    return list(kernels) if kernels else _default_mounts()
-
-
-def _set_mounts(row: Skill, kernels: Iterable[str]) -> list[str]:
-    """把技能实体的内核引用改成 ``kernels``；空列表表示没人用了（删引用条目）。"""
-    owner_dir = library_root(row.owner_id)
-    mounts = read_library_mounts(owner_dir)
-    remaining = list(dict.fromkeys(kernels))
-    if remaining:
-        mounts[row.slug] = remaining
-    else:
-        mounts.pop(row.slug, None)
-    write_library_mounts(owner_dir, mounts)
-    return remaining
-
-
-def _unmount_library_skill(row: Skill) -> list[str]:
-    """从库里摘掉「这一行所属内核」的引用，返回仍引用它的内核。
-
-    只有最后一个引用消失时才删实体目录——先摘引用的语义保证另一个内核的技能继续可用。
-    """
-    target = Path(row.path)
-    if target.exists():
-        if target.is_symlink() or not target.is_dir():
-            raise SkillError(f"「{row.name}」的路径不是一个技能目录，拒绝删除")
-        if not (target / SKILL_FILE).is_file():
-            raise SkillError(f"「{row.name}」目录内没有 {SKILL_FILE}，拒绝删除")
-        if not _is_declared_skill_dir(row, target):
-            raise SkillError(f"「{row.name}」不在它所属的技能目录内，拒绝删除")
-    remaining = [kernel for kernel in mounts_for_row(row) if kernel != row.type_id]
-    remaining = _set_mounts(row, remaining)
-    if not remaining:
-        _delete_tree(target, row.name)
-    return remaining
-
-
-def _remove_installed_skill(type_id: str, row: Skill) -> list[str]:
-    """卸载一个市场技能：只摘「本内核」的引用，越界或非市场技能一律拒绝。
-
-    判据：目录里有市场安装标记（``.skillhub.json``），且目录落在当前用户技能库内。
-    技能实体被多个内核共享，所以只有最后一个引用消失时才真的删目录；
-    返回值是仍引用它的内核 id 列表（空 = 实体已删除）。
-    """
-    if row.source_kind != MARKET_SOURCE:
-        raise SkillError(f"「{row.name}」不是市场技能，不能卸载")
+def _remove_installed_skill(row: Skill) -> None:
+    """卸载升级前装进内核原生目录的老市场技能（非库技能）。"""
     target = Path(row.path)
     if not target.is_dir():
-        if not is_library_row(row):
-            # 非库技能（例如升级前装进内核原生目录的老市场技能）没有引用登记，
-            # 不能拿 mounts_for_row() 的默认值去写 `.mounts.json` —— 那会留下一条
-            # 「幽灵引用」，让以后同名技能的导入被错误地挂到一堆内核上。
-            return []
-        # 目录已经不见了：只摘掉本内核的引用，别把其它内核的引用也一起抹掉。
-        remaining = [kernel for kernel in mounts_for_row(row) if kernel != row.type_id]
-        return _set_mounts(row, remaining)
+        return
     if read_market_marker(target) is None:
         raise SkillError(
             f"「{row.name}」缺少市场安装标记，拒绝删除（可能不是平台安装的技能）"
         )
-    if is_library_row(row):
-        return _unmount_library_skill(row)
-    # 兼容升级前装进内核原生目录的老市场技能：仍按适配器声明的可写根校验。
     allowed = any(
         root.installable and _is_under(Path(root.path), target)
-        for root in skill_roots_for_type(type_id)
+        for root in skill_roots_for_type(row.type_id)
     )
     if not allowed:
         raise SkillError(f"「{row.name}」不在可写入的技能目录内，拒绝删除")
     _delete_tree(target, row.name)
-    return []
 
 
 def _remove_skill_directory(row: Skill) -> None:
@@ -1368,25 +1480,11 @@ async def _drop_skill_row(session: AsyncSession, row: Skill) -> None:
     await _drop_skill_rows(session, [row])
 
 
-async def _library_siblings(session: AsyncSession, row: Skill) -> list[Skill]:
-    """同一份技能实体在其它内核下的编目行（同一个 owner + slug）。"""
-    owner_filter = (
-        Skill.owner_id.is_(None) if row.owner_id is None else Skill.owner_id == row.owner_id
-    )
-    statement = select(Skill).where(
-        Skill.slug == row.slug,
-        owner_filter,
-        Skill.id.like(f"%{LIBRARY_ID_MARK}%"),
-    )
-    return list((await session.execute(statement)).scalars().all())
-
-
 async def delete_skill(session: AsyncSession, skill_id: str) -> dict[str, Any]:
     """删除一个由平台管理的技能（个人 / 项目 / 市场…）。
 
-    用户技能库里的一份技能可能被多个内核引用：删除 = 先摘掉本内核的引用；
-    还有别的内核在用时保留实体目录，最后一个引用消失才删目录与全部编目行。
-    返回 ``{"name", "remaining_kernels"}``。
+    平台库技能只有唯一一行：校验护栏后删除实体目录、解除所有智能体分配并删除编目行。
+    返回 ``{"name", "remaining_kernels"}``（后者恒为空列表，保留兼容旧调用方）。
     """
     row = await get_row(session, skill_id)
     if row is None:
@@ -1399,11 +1497,8 @@ async def delete_skill(session: AsyncSession, skill_id: str) -> dict[str, Any]:
         raise SkillError(f"「{row.name}」是内核自带技能，不能删除")
     name = row.name
     if is_library_row(row):
-        remaining = _unmount_library_skill(row)
-        if remaining:
-            await _drop_skill_row(session, row)
-            return {"name": name, "remaining_kernels": remaining}
-        await _drop_skill_rows(session, await _library_siblings(session, row))
+        _remove_skill_directory(row)
+        await _drop_skill_row(session, row)
         return {"name": name, "remaining_kernels": []}
     _remove_skill_directory(row)
     await _drop_skill_row(session, row)
@@ -1432,11 +1527,10 @@ async def install_market_skill(
     source_url: str | None = None,
     display_slug: str | None = None,
 ) -> dict[str, Any]:
-    """把一个市场技能的 zip 装进**当前用户**的技能中心，默认挂载全部支持技能的内核。
+    """把一个市场技能的 zip 装进**当前用户**的技能中心（唯一一行，内核无关）。
 
-    技能实体按 slug 只存一份：已经存在就是**更新**，覆盖唯一实体后所有内核同时生效；
-    某个内核已有同 slug 的其它技能时跳过它（物化会撞名），并在 ``warnings`` 里说明。
-    没有任何内核可挂时报错。步骤：``<技能库>/<slug>`` 落盘 → 市场标记 → 引用登记 → 重扫。
+    技能实体按 slug 只存一份：已经存在就是**更新**，覆盖唯一实体后分配给它的所有智能体
+    同时生效。步骤：``<技能库>/<slug>`` 落盘 → 市场标记 → 重扫。
     返回 ``{"skill_id", "skill_ids", "name", "warnings"}``；失败抛 :class:`SkillError`。
     """
     safe = safe_skill_dirname(slug)
@@ -1448,24 +1542,6 @@ async def install_market_skill(
         # 同 slug 的个人技能在库里：不能悄悄覆盖用户自己的东西。
         raise SkillError(
             f"技能库里已有同名技能「{safe}」（不是市场技能），请先删除或改名后再安装"
-        )
-    capable = _skill_capable_type_ids()
-    if not capable:
-        raise SkillError("当前没有支持技能的内核，无法安装市场技能")
-    new_ids = {type_id: library_skill_id(type_id, safe, owner_id) for type_id in capable}
-    mountable: list[str] = []
-    skipped: list[str] = []
-    for type_id in capable:
-        if await _same_slug_conflict(
-            session, type_id=type_id, slug=safe, owner_id=owner_id, new_id=new_ids[type_id]
-        ):
-            skipped.append(type_id)
-        else:
-            mountable.append(type_id)
-    if not mountable:
-        raise SkillError(
-            f"技能「{safe}」在所有支持技能的内核里都遇到同名技能，"
-            "请先删除同名技能或换个目录名后再安装"
         )
     try:
         root.mkdir(parents=True, exist_ok=True)
@@ -1482,36 +1558,19 @@ async def install_market_skill(
             installed_at=datetime.now(timezone.utc).isoformat(),
         ),
     )
-    # 显式登记可挂载的内核：跳过冲突的内核，避免物化时同名覆盖。
-    # 本轮没扫到的内核（适配器临时异常 / 内核没装好）保留原登记 —— 一次扫描落空就抹掉
-    # 挂载，会让它恢复后也永远拿不到这份技能；只有「确认能挂但撞名」的内核才移除。
-    mounts = read_library_mounts(root)
-    previous = mounts.get(safe) or []
-    mounts[safe] = list(
-        dict.fromkeys([*mountable, *(type_id for type_id in previous if type_id not in capable)])
-    )
-    write_library_mounts(root, mounts)
-
+    new_id = library_skill_id(safe, owner_id)
     await rescan(session)
-    row = await wait_for_market_registration(session, new_ids[mountable[0]])
+    row = await wait_for_market_registration(session, new_id)
     if row is None:
-        # 目录已落盘，但编目还没收录（通常是该目录被别的技能根重复覆盖）——给出可操作提示。
         raise SkillError(
             f"技能已解压到 {target}，但编目未收录；"
             "请到「技能」页点一次「重新扫描」"
         )
-    siblings = await _library_siblings(session, row)
-    skill_ids = [
-        item.id
-        for item in siblings
-        if item.available and item.id in new_ids.values()
-    ]
-    warnings = [f"已跳过 {_type_label(type_id)}：已有同名技能" for type_id in skipped]
     return {
         "skill_id": row.id,
-        "skill_ids": skill_ids or [row.id],
+        "skill_ids": [row.id],
         "name": row.name,
-        "warnings": warnings,
+        "warnings": [],
     }
 
 
@@ -1520,10 +1579,9 @@ async def uninstall_market_skill(
 ) -> dict[str, Any]:
     """从技能中心整体卸载一个市场技能。
 
-    市场安装是「一份实体、全部内核共用」，所以卸载不再按单个内核摘引用：断开所有
-    分配、删除全部编目行，并移除唯一实体目录。升级前装进内核原生目录的老市场技能
-    仍按兼容路径处理。返回 ``{"name", "remaining_kernels"}``（后者恒为空，保留字段
-    供界面复用）。
+    平台库技能只有唯一一行：校验护栏后删除实体目录、断开所有分配并删除编目行。
+    升级前装进内核原生目录的老市场技能仍按兼容路径处理。
+    返回 ``{"name", "remaining_kernels"}``（后者恒为空，保留字段供界面复用）。
     """
     row = await get_row(session, skill_id)
     if row is None:
@@ -1532,36 +1590,32 @@ async def uninstall_market_skill(
         raise SkillError(f"「{row.name}」不是市场技能，不能卸载")
     name = row.name
     if not is_library_row(row):
-        # 升级前装进内核原生目录的老市场技能：没有引用登记，仍按老路径删目录。
-        _remove_installed_skill(row.type_id, row)
+        # 升级前装进内核原生目录的老市场技能：仍按老路径删目录。
+        _remove_installed_skill(row)
         await _drop_skill_row(session, row)
         return {"name": name, "remaining_kernels": []}
 
-    rows = await _library_siblings(session, row)
-    for item in rows:
-        if item.source_kind != MARKET_SOURCE:
-            raise SkillError(f"「{name}」的技能实体混有非市场技能，拒绝整体卸载")
-    # 实体按 slug 存一份，路径由服务端拼出，不采信可能被改坏的库里的 path。
-    target = library_skill_dir(row.owner_id, row.slug)
-    if target.exists():
-        _delete_tree(target, name)
-    mounts = read_library_mounts(library_root(row.owner_id))
-    if mounts.pop(row.slug, None) is not None:
-        write_library_mounts(library_root(row.owner_id), mounts)
-    await _drop_skill_rows(session, rows)
+    _remove_skill_directory(row)
+    await _drop_skill_row(session, row)
     return {"name": name, "remaining_kernels": []}
 
 
-# --- 导出 / 导入 / 挂载到其它内核 -------------------------------------------------
+# --- 导出 / 导入 -----------------------------------------------------------------
 #
-# 三个动作都只动「技能目录 / 引用登记」，不碰智能体分配：
+# 两个动作都只动「技能目录」，不碰智能体分配：
 # * 导出是把源目录打成 zip（只读）；
-# * 导入是把一个 zip 解压进「当前用户的技能库」，并挂载到指定内核；
-# * 复制是把同一个技能实体「挂载」到当前用户的另一个内核（不再复制文件）。
-# 导入 / 复制后的新技能仍要「智能体分配」才在运行时生效（与市场安装同一套规则）。
+# * 导入是把一个 zip 解压进「当前用户的技能中心」（唯一一行，内核无关）。
+# 导入后的新技能仍要「智能体分配」才在运行时生效（与市场安装同一套规则）。
 
 #: 导入 / 复制时单个技能允许的体积上限（与技能市场下载对齐）
 MAX_TRANSFER_BYTES = MAX_ARCHIVE_BYTES
+
+
+def _type_label(type_id: str) -> str:
+    try:
+        return get_agent(type_id).name
+    except KeyError:
+        return type_id
 
 
 def _ensure_skill_capable(type_id: str) -> None:
@@ -1574,46 +1628,13 @@ def _ensure_skill_capable(type_id: str) -> None:
         raise SkillError(f"{definition.name} 不支持技能")
 
 
-async def _same_slug_conflict(
-    session: AsyncSession,
-    *,
-    type_id: str,
-    slug: str,
-    owner_id: str | None,
-    new_id: str,
-) -> bool:
-    """导入 / 复制前检查「同内核 + 同 slug」是否已被共享技能或自己的技能占用。
+def _name_taken(slug: str, action: str) -> SkillError:
+    """同名技能的报错（导入共用，避免文案走样）。
 
-    占用时拒绝：同一个内核下两份同名技能，物化到隔离目录会互相覆盖，调用名也会撞车。
-    """
-    statement = select(Skill.id).where(
-        Skill.type_id == type_id,
-        Skill.slug == slug,
-        Skill.available == True,  # noqa: E712
-    )
-    if owner_id is None:
-        statement = statement.where(Skill.owner_id.is_(None))
-    else:
-        statement = statement.where(
-            or_(Skill.owner_id.is_(None), Skill.owner_id == owner_id)
-        )
-    return any(skill_id != new_id for (skill_id,) in (await session.execute(statement)).all())
-
-
-def _type_label(type_id: str) -> str:
-    try:
-        return get_agent(type_id).name
-    except KeyError:
-        return type_id
-
-
-def _name_taken(type_id: str, slug: str, action: str) -> SkillError:
-    """同名技能的报错（导入 / 复制共用，避免两边文案走样）。
-
-    技能库按 slug 只存一份，所以冲突可能来自别的内核；提示里给出「删除 / 换名」两条路。
+    技能中心按 slug 只存一份；提示里给出「删除 / 换名」两条路。
     """
     return SkillError(
-        f"{_type_label(type_id)} 的技能库里已有同名技能「{slug}」，"
+        f"技能库里已有同名技能「{slug}」，"
         f"请先删除同名技能或换个目录名后再{action}"
     )
 
@@ -1633,7 +1654,7 @@ def _is_declared_skill_dir(row: Skill, target: Path) -> bool:
     * 用户技能库里的技能只能落在「该用户」的库目录内部（一份实体被多个内核引用）；
     * 共享技能只能落在适配器声明过的技能根内部。
 
-    导出 / 复制 / 删除前用它挡掉「数据库里的路径被改坏」的情况。
+    导出 / 删除前用它挡掉「数据库里的路径被改坏」的情况。
     """
     if is_library_row(row):
         bases = [library_root(row.owner_id)]
@@ -1736,14 +1757,13 @@ def _find_extracted_skill_dir(payload: Path) -> Path:
 async def import_skill_archive(
     session: AsyncSession,
     *,
-    type_id: str,
     archive: bytes,
     owner_id: str | None = None,
     filename: str | None = None,
 ) -> dict[str, str]:
-    """把一个技能压缩包导入**当前用户**的技能库，并挂载到指定内核。
+    """把一个技能压缩包导入**当前用户**的技能中心（唯一一行，内核无关）。
 
-    返回 ``{"skill_id", "name", "slug", "type_id"}``；失败抛 :class:`SkillError`。
+    返回 ``{"skill_id", "name", "slug"}``；失败抛 :class:`SkillError`。
     同名技能不会覆盖（避免悄悄改掉正在被调用的技能）：先删掉旧的再导入。
     """
     if not archive:
@@ -1752,7 +1772,6 @@ async def import_skill_archive(
         raise SkillError(
             f"压缩包超过 {MAX_TRANSFER_BYTES // 1024 // 1024} MB，已拒绝导入"
         )
-    _ensure_skill_capable(type_id)
     base = library_root(owner_id)
     try:
         base.mkdir(parents=True, exist_ok=True)
@@ -1778,162 +1797,26 @@ async def import_skill_archive(
             or "imported-skill"
         )
         target = base / slug
-        new_id = library_skill_id(type_id, slug, owner_id)
-        if target.exists() or await _same_slug_conflict(
-            session, type_id=type_id, slug=slug, owner_id=owner_id, new_id=new_id
-        ):
-            raise _name_taken(type_id, slug, "导入")
+        if target.exists():
+            raise _name_taken(slug, "导入")
         # 导入的是「用户技能」：市场安装标记不应跟着搬过来，否则会被误认成市场安装。
         (skill_dir / MARKET_MARKER_FILE).unlink(missing_ok=True)
         try:
             # copy 而不是 move：copytree 在目标已存在时直接报错，不会把技能塞进别人的目录里。
             shutil.copytree(skill_dir, target, symlinks=False)
         except FileExistsError:
-            raise _name_taken(type_id, slug, "导入") from None
+            raise _name_taken(slug, "导入") from None
         except OSError as exc:
             shutil.rmtree(target, ignore_errors=True)
             raise SkillError(f"导入失败：无法写入技能目录（{exc}）") from None
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
-    # 导入 = 把这一份实体挂到指定内核（不默认铺到所有内核）。
-    mounts = read_library_mounts(base)
-    mounts[slug] = list(dict.fromkeys([*mounts.get(slug, []), type_id]))
-    write_library_mounts(base, mounts)
-
+    new_id = library_skill_id(slug, owner_id)
     await rescan(session)
     row = await wait_for_market_registration(session, new_id)
     if row is None:
         raise SkillError(
             f"技能已导入到 {target}，但编目未收录；请到「技能」页点一次「重新扫描」"
         )
-    return {"skill_id": row.id, "name": row.name, "slug": row.slug, "type_id": type_id}
-
-
-def _ignore_copy_symlinks(directory: str, names: list[str]) -> set[str]:
-    """复制技能时跳过符号链接与市场安装标记（不把链接指向的外部文件带进目标内核）。"""
-    base = Path(directory)
-    ignored = {name for name in names if (base / name).is_symlink()}
-    if MARKET_MARKER_FILE in names:
-        ignored.add(MARKET_MARKER_FILE)
-    return ignored
-
-
-async def copy_skill_to_kernel(
-    session: AsyncSession, *, skill_id: str, type_id: str, owner_id: str | None = None
-) -> dict[str, str]:
-    """把一份技能**挂载**到当前用户的另一个内核（技能库按 slug 只存一份）。
-
-    * 源已经是当前用户技能库里的实体：只登记引用，不复制文件；
-    * 源是共享技能（内核自带 / 宿主机）：第一次复制时把文件收进技能库，之后同样只登记引用；
-    * 不复制智能体分配；目标内核里已有同 slug 的共享技能时拒绝（物化会撞名）。
-
-    这样市场更新覆盖唯一实体后，挂载到它的所有内核同时生效。
-    """
-    row = await get_row(session, skill_id)
-    if row is None:
-        raise SkillNotFound(f"技能不存在：{skill_id}")
-    if row.type_id == type_id:
-        raise SkillError("目标内核与技能所属内核相同，无需复制")
-    _ensure_skill_capable(type_id)
-    base = library_root(owner_id)
-    source = Path(row.path)
-    if not source.is_dir() or not (source / SKILL_FILE).is_file():
-        raise SkillError(f"「{row.name}」的源目录已不存在，无法复制")
-    if not _is_declared_skill_dir(row, source):
-        raise SkillError(f"「{row.name}」不在它所属的技能目录内，拒绝复制")
-    slug = safe_skill_dirname(row.slug)
-    if slug is None:
-        raise SkillError(f"「{row.name}」的目录名不安全，无法复制")
-    target = base / slug
-    new_id = library_skill_id(type_id, slug, owner_id)
-    if await _same_slug_conflict(
-        session, type_id=type_id, slug=slug, owner_id=owner_id, new_id=new_id
-    ):
-        raise _name_taken(type_id, slug, "复制")
-
-    # 源已经是当前用户技能库里的实体：同一份文件，只登记引用。
-    already_ours = is_library_row(row) and _is_under(base, source)
-    if not already_ours:
-        if target.exists():
-            # 技能库按 slug 只存一份：同名实体已经在了。只有内容与源一致才视为
-            # 「之前复制过」并直接登记引用；内容不同说明是用户自己的同名技能，
-            # 不能悄悄把它当成源技能的挂载点（否则接口回成功、用户却用错技能）。
-            if not (target / SKILL_FILE).is_file():
-                raise _name_taken(type_id, slug, "复制")
-            source_spec = parse_skill_dir(source, type_id="", source_kind="user")
-            target_spec = parse_skill_dir(target, type_id="", source_kind="user")
-            if (
-                source_spec is None
-                or target_spec is None
-                or source_spec.fingerprint != target_spec.fingerprint
-            ):
-                raise _name_taken(type_id, slug, "复制")
-        else:
-            try:
-                base.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(source, target, symlinks=False, ignore=_ignore_copy_symlinks)
-            except FileExistsError:
-                # 检查与复制之间目标被另一个请求建出来了：不能把别人的目录删掉。
-                raise _name_taken(type_id, slug, "复制") from None
-            except OSError as exc:
-                shutil.rmtree(target, ignore_errors=True)
-                raise SkillError(f"挂载「{row.name}」失败：{exc}") from None
-
-    mounts = read_library_mounts(base)
-    kernels = mounts.get(slug) or []
-    if type_id not in kernels:
-        kernels.append(type_id)
-    mounts[slug] = kernels
-    write_library_mounts(base, mounts)
-
-    await rescan(session)
-    new_row = await wait_for_market_registration(session, new_id)
-    if new_row is None:
-        raise SkillError(
-            f"技能已挂载到 {target}，但编目未收录；请到「技能」页点一次「重新扫描」"
-        )
-    return {
-        "skill_id": new_row.id,
-        "name": new_row.name,
-        "slug": new_row.slug,
-        "type_id": type_id,
-    }
-
-
-async def copy_skill_to_all_kernels(
-    session: AsyncSession, *, skill_id: str, owner_id: str | None = None
-) -> dict[str, Any]:
-    """把一份技能挂载到**全部**支持技能的内核（批量版 :func:`copy_skill_to_kernel`）。
-
-    尽力而为：逐个内核调用单个挂载，冲突（同名技能等）只跳过并记进
-    ``skipped``，不让一个内核挡住其余内核；返回
-    ``{"name", "mounted", "skipped", "warnings"}`` 供界面汇总展示。
-    """
-    row = await get_row(session, skill_id)
-    if row is None:
-        raise SkillNotFound(f"技能不存在：{skill_id}")
-    if is_library_row(row):
-        already = set(mounts_for_row(row))
-    else:
-        already = {row.type_id}
-    mounted: list[str] = []
-    skipped: list[dict[str, str]] = []
-    warnings: list[str] = []
-    for type_id in sorted(_skill_capable_type_ids()):
-        if type_id in already:
-            continue
-        try:
-            await copy_skill_to_kernel(
-                session, skill_id=skill_id, type_id=type_id, owner_id=owner_id
-            )
-            mounted.append(type_id)
-        except SkillError as exc:
-            skipped.append({"type_id": type_id, "reason": str(exc)})
-            warnings.append(f"挂载到 {_type_label(type_id)} 失败：{exc}")
-    return {
-        "name": row.name,
-        "mounted": mounted,
-        "skipped": skipped,
-        "warnings": warnings,
-    }
+    return {"skill_id": row.id, "name": row.name, "slug": row.slug}

@@ -400,12 +400,12 @@ class Skill(SQLModel, table=True):
     """统一编目的技能。
 
     * 内核自带 / 宿主机上已有的技能：``owner_id`` 为空，全平台共享、只读；
-    * 用户自己的技能库（导入、市场安装、挂载到其它内核）**按 slug 只存一份**：
-      ``<数据目录>/skill-libraries/<owner_id>/<slug>``，按 ``owner_id`` 隔离；被哪些内核
-      引用登记在同级 ``.mounts.json``，一行对应一个引用它的内核，所有行 ``path`` 指向同一实体。
+    * 用户自己的技能库（导入、市场安装）**按 slug 只存一份**：
+      ``<数据目录>/skill-libraries/<owner_id>/<slug>``，按 ``owner_id`` 隔离；编目为
+      内核无关的唯一一行（``type_id=""``），可跨内核直接分配给智能体。
 
     ``id`` 是稳定标识：共享技能为 ``<type_id>:<slug>``，用户技能为
-    ``<type_id>:lib:<owner_id 或 local>:<slug>``（同一 slug 在不同用户下互不冲突）。
+    ``lib:<owner_id 或 local>:<slug>``（同一 slug 在不同用户下互不冲突）。
     技能目录**确实消失**时重扫会解除 ``agent_skills`` 分配并删掉这一行；只有「目录还在、
     这一轮没扫到」才把 ``available`` 置为 False（保住分配），等下一轮恢复。技能根
     （父目录）本身也不在时按「这一轮无法判断」处理，同样只标失效、不动分配。

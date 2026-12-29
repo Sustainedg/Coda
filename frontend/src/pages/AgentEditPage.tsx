@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { CredentialEditor } from '../components/CredentialEditor'
 import { DynamicForm } from '../components/DynamicForm'
@@ -13,6 +13,9 @@ import { AgentSettingsSection } from '../components/AgentSettingsSection'
 import { McpBindingEditor, McpBindingPills } from '../components/McpBindingEditor'
 import { McpRoutePreviewNotice } from '../components/McpPicker'
 import { SkillPicker } from '../components/SkillPicker'
+import { SkillImportForm } from '../components/SkillImportForm'
+import { SkillsMarket } from '../components/SkillsMarket'
+import { Modal } from '../components/Modal'
 import {
   ChatIcon,
   KeyIcon,
@@ -33,6 +36,7 @@ import {
   type AgentDraftScope,
 } from '../lib/agentDraft'
 import { useAgentMcpAssignment } from '../lib/mcpBindings'
+import { isCrossKernelSkill } from '../lib/skills'
 import { PROMPT_TEMPLATES } from '../lib/promptTemplates'
 import type {
   AgentProfile,
@@ -40,6 +44,7 @@ import type {
   Credential,
   Gateway,
   Skill,
+  SkillTransferResult,
 } from '../lib/types'
 
 /**
@@ -821,9 +826,16 @@ function AgentSkillsPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: ()
   const [types, setTypes] = useState<AgentType[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [skillIds, setSkillIds] = useState<string[]>(agent.skill_ids ?? [])
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
+  const [marketOpen, setMarketOpen] = useState(false)
   const [saving, setSaving] = useState(false)
+  const savedIdsRef = useRef<string[]>(agent.skill_ids ?? [])
+  const agentIdRef = useRef(agent.id)
+  const draftIdsRef = useRef(skillIds)
+  draftIdsRef.current = skillIds
 
   const reload = useCallback(async () => {
     setLoading(true)
@@ -843,26 +855,74 @@ function AgentSkillsPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: ()
     void reload()
   }, [reload])
 
+  useEffect(() => {
+    const incoming = agent.skill_ids ?? []
+    const sameIds = (left: string[], right: string[]) =>
+      left.length === right.length && left.every((id, index) => id === right[index])
+    if (agentIdRef.current !== agent.id) {
+      agentIdRef.current = agent.id
+      savedIdsRef.current = incoming
+      setSkillIds(incoming)
+      setNotice(null)
+      setError(null)
+      return
+    }
+    if (sameIds(incoming, savedIdsRef.current)) return
+    const draftDirty = !sameIds(draftIdsRef.current, savedIdsRef.current)
+    savedIdsRef.current = incoming
+    if (!draftDirty) setSkillIds(incoming)
+  }, [agent.id, agent.skill_ids])
+
   const selected = types.find((type) => type.id === agent.type_id) ?? null
   const supportsSkills = !!selected?.capabilities.skills
-  const matchingSkills = useMemo(
-    () => skills.filter((skill) => skill.type_id === agent.type_id),
-    [skills, agent.type_id],
-  )
   const pickedSkills = useMemo(
-    () => matchingSkills.filter((skill) => skillIds.includes(skill.id)),
-    [matchingSkills, skillIds],
+    () => skills.filter((skill) => skillIds.includes(skill.id)),
+    [skills, skillIds],
   )
-  const otherSkills = skills.length - matchingSkills.length
 
   const toggleSkill = (id: string) =>
     setSkillIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
+
+  /** 直装 / 直接分配后同步：合并后端新增绑定并保留本地尚未保存的草稿。 */
+  const syncAfterDirectInstall = async () => {
+    const [freshSkills, freshAgent] = await Promise.all([
+      api.listSkills(),
+      api.getAgent(agent.id),
+    ])
+    const freshSaved = freshAgent.skill_ids ?? []
+    const added = freshSaved.filter((id) => !savedIdsRef.current.includes(id))
+    savedIdsRef.current = freshSaved
+    setSkills(freshSkills)
+    setSkillIds((prev) => [...new Set([...prev, ...added])])
+    await onSaved()
+  }
+
+  const handleImported = async (result: SkillTransferResult) => {
+    const warning = result.assign_warnings?.find((item) => item.agent_id === agent.id)
+    const assigned = result.assigned_agent_ids?.includes(agent.id) ?? false
+    setImportOpen(false)
+    try {
+      await syncAfterDirectInstall()
+    } catch (e) {
+      setError(describe(e))
+      return
+    }
+    setError(null)
+    setNotice(
+      assigned
+        ? `已导入「${result.name}」并分配给「${agent.name}」`
+        : warning
+          ? `已导入「${result.name}」，但未分配给「${agent.name}」：${warning.reason}`
+          : `已导入「${result.name}」到技能中心，可再勾选后保存分配`,
+    )
+  }
 
   const save = async () => {
     setSaving(true)
     try {
       // 技能分配整表替换：未勾选的技能对这次运行不生效。
       await api.setAgentSkills(agent.id, skillIds)
+      savedIdsRef.current = [...skillIds]
       await onSaved()
     } catch (e) {
       setError(describe(e))
@@ -874,6 +934,7 @@ function AgentSkillsPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: ()
   return (
     <section className="stack">
       {error && <div className="banner err">{error}</div>}
+      {notice && <div className="banner ok">{notice}</div>}
       {!supportsSkills ? (
         <div className="banner info">该内核不支持技能，这个智能体不会加载任何技能。</div>
       ) : (
@@ -889,13 +950,41 @@ function AgentSkillsPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: ()
                 type="button"
                 className="btn sm"
                 onClick={() => setPickerOpen(true)}
-                disabled={matchingSkills.length === 0}
+                disabled={skills.length === 0}
               >
-                {skillIds.length > 0 ? '管理技能' : '选择技能'}（可选 {matchingSkills.length} 个）
+                {skillIds.length > 0 ? '管理技能' : '选择技能'}（可选 {skills.length} 个）
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setImportOpen(true)}
+                title="导入一个技能压缩包并直接分配给当前智能体"
+              >
+                导入技能
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setMarketOpen(true)}
+                title="从技能市场安装并直接分配给当前智能体"
+              >
+                从市场安装
               </button>
               {pickedSkills.map((skill) => (
                 <span className="pill" key={skill.id}>
                   {skill.name}
+                  {skill.origin_label && (
+                    <span className="dim small"> · {skill.origin_label}</span>
+                  )}
+                  {isCrossKernelSkill(skill, agent.type_id) && (
+                    <span
+                      className="dim small"
+                      title={`来自「${skill.type_name ?? skill.type_id}」，跨内核请留意专有工具依赖`}
+                    >
+                      {' '}
+                      · 跨内核
+                    </span>
+                  )}
                   <button
                     type="button"
                     className="btn ghost sm"
@@ -907,14 +996,9 @@ function AgentSkillsPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: ()
                 </span>
               ))}
             </div>
-            {matchingSkills.length === 0 && !loading && (
+            {skills.length === 0 && !loading && (
               <span className="field-help">
-                还没有属于「{selected?.name}」的技能，请先到「技能」页重新扫描。
-              </span>
-            )}
-            {otherSkills > 0 && (
-              <span className="field-help">
-                另有 {otherSkills} 个技能来自其它内核，与当前内核不匹配，无法选择。
+                技能中心还没有可用的技能，请先到「技能」页重新扫描或导入。
               </span>
             )}
           </AgentSettingsSection>
@@ -936,8 +1020,44 @@ function AgentSkillsPanel({ agent, onSaved }: { agent: AgentProfile; onSaved: ()
               收起
             </button>
           </div>
-          <SkillPicker skills={matchingSkills} selected={skillIds} onChange={setSkillIds} />
+          <SkillPicker
+            skills={skills}
+            selected={skillIds}
+            onChange={setSkillIds}
+            agentTypeId={agent.type_id}
+          />
         </div>
+      )}
+      {importOpen && (
+        <Modal title={`导入技能 · ${agent.name}`} onClose={() => setImportOpen(false)}>
+          <SkillImportForm
+            targetAgent={{ id: agent.id, name: agent.name }}
+            onCancel={() => setImportOpen(false)}
+            onImported={(result) => void handleImported(result)}
+          />
+        </Modal>
+      )}
+      {marketOpen && (
+        <Modal
+          wide
+          title={`从技能市场安装 · ${agent.name}`}
+          onClose={() => setMarketOpen(false)}
+        >
+          <SkillsMarket
+            variant="desktop"
+            targetAgent={{ id: agent.id, name: agent.name }}
+            // 以服务端已保存的分配为底判断「已分配」，本地未保存草稿不参与直装判断。
+            assignedSkillIds={agent.skill_ids ?? []}
+            onInstalled={(message) => setNotice(message)}
+            onAssigned={async () => {
+              try {
+                await syncAfterDirectInstall()
+              } catch (e) {
+                setError(describe(e))
+              }
+            }}
+          />
+        </Modal>
       )}
     </section>
   )

@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
-import { api, ApiError } from '../lib/api'
-import { dayInputValue, usageRangeQuery, type UsageRangeKind } from '../lib/usage'
-import type { AgentProfile, UsageOverview } from '../lib/types'
+import { useUsageOverview } from '../lib/useUsageOverview'
+import type { UsageRangeKind } from '../lib/usage'
+import type { AgentProfile } from '../lib/types'
 import { UsageReport } from './UsageReport'
 
 const RANGES: { kind: UsageRangeKind; label: string }[] = [
@@ -20,31 +19,18 @@ const RANGES: { kind: UsageRangeKind; label: string }[] = [
  * 时间范围、加载与错误状态。
  */
 export function AgentUsagePanel({ agent }: { agent: AgentProfile }) {
-  const [data, setData] = useState<UsageOverview | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [range, setRange] = useState<UsageRangeKind>('week')
-  const [customStart, setCustomStart] = useState(() =>
-    dayInputValue(new Date(Date.now() - 6 * 86_400_000)),
-  )
-  const [customEnd, setCustomEnd] = useState(() => dayInputValue(new Date()))
-
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      const params = usageRangeQuery(range, customStart, customEnd)
-      setData(await api.usageOverview({ ...params, agent_id: agent.id }))
-      setError(null)
-    } catch (e) {
-      setError(describe(e))
-    } finally {
-      setLoading(false)
-    }
-  }, [range, customStart, customEnd, agent.id])
-
-  useEffect(() => {
-    void load()
-  }, [load])
+  const {
+    range,
+    setRange,
+    customStart,
+    setCustomStart,
+    customEnd,
+    setCustomEnd,
+    data,
+    loading,
+    error,
+    refresh,
+  } = useUsageOverview({ agentId: agent.id })
 
   return (
     <section className="stack">
@@ -64,7 +50,7 @@ export function AgentUsagePanel({ agent }: { agent: AgentProfile }) {
             </button>
           ))}
         </div>
-        <button className="btn sm" onClick={() => void load()} disabled={loading}>
+        <button className="btn sm" onClick={refresh} disabled={loading}>
           {loading ? <span className="spin">◌</span> : '↻'} 刷新
         </button>
       </div>
@@ -100,9 +86,4 @@ export function AgentUsagePanel({ agent }: { agent: AgentProfile }) {
       {data && <UsageReport data={data} range={range} agent={agent} />}
     </section>
   )
-}
-
-function describe(error: unknown): string {
-  if (error instanceof ApiError) return `${error.status} · ${error.message}`
-  return error instanceof Error ? error.message : String(error)
 }

@@ -844,6 +844,11 @@ class AgentDefinition(ABC):
         """
         return None
 
+    #: 该内核把「技能调用」表达为哪些工具名（对应 ``parts`` 里 ``tool_call.name``）。
+    #: 凡覆盖 :meth:`skill_invocation` 的适配器都必须同步声明，框架据此在查询与回填时
+    #: 跳过不支持技能识别的内核并做 SQL 级预筛选。空元组 = 不识别技能调用。
+    skill_invocation_tool_names: tuple[str, ...] = ()
+
     def skill_invocation(self, tool_name: str, tool_input: dict[str, Any]) -> str | None:
         """把一次工具调用识别成「技能调用」时返回技能目录名（slug），否则返回 ``None``。
 

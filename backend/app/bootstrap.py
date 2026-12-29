@@ -27,6 +27,7 @@ from .models import (
     Gateway,
     McpIdentity,
     McpServer,
+    SkillUsageRecord,
     UsageRecord,
     User,
 )
@@ -376,11 +377,19 @@ async def backfill_ownership(session: AsyncSession, admin: User) -> None:
         return
     owner_id = admin.id
     # 逐表回填无归属（NULL）与虚拟管理员名下（__system__）的行。用原生 UPDATE 避免整行加载进 ORM。
-    # usage_records 是后加的一手账本：鉴权关闭期间写的行 owner_id 为空，要一起回填，
-    # 否则开启鉴权后非管理员看不到自己的历史用量。
+    # usage_records / skill_usage_records 是用量侧后加的表：鉴权关闭期间写的行
+    # owner_id 为空，要一起回填，否则开启鉴权后非管理员看不到自己的历史用量。
     # 注意 ``usage_pricing``：它的 ``owner_id IS NULL`` 是「平台级」语义，不是老库无主，
-# **不能**回填给管理员，否则全局价会变成管理员私有。
-    for model in (Gateway, AgentProfile, Conversation, Credential, McpServer, UsageRecord):
+    # **不能**回填给管理员，否则全局价会变成管理员私有。
+    for model in (
+        Gateway,
+        AgentProfile,
+        Conversation,
+        Credential,
+        McpServer,
+        UsageRecord,
+        SkillUsageRecord,
+    ):
         table_name = model.__tablename__  # type: ignore[attr-defined]
         await session.execute(
             # SQLModel 的表名稳定，这里用 text 走原生 SQL 最直接。

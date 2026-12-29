@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from app.agents import AgentContext, all_agents, known_ids
-from app.agents.base import FieldType, Runtime
+from app.agents.base import AgentDefinition, FieldType, Runtime
 from app.agents.events import EventType
 
 APP_DIR = Path(__file__).resolve().parent.parent / "app"
@@ -321,3 +321,25 @@ def test_skill_capable_adapters_declare_a_mount():
         assert definition.skill_mount(ctx) is not None, (
             f"{definition.id} 声明了 skills 能力，但没有实现 skill_mount()"
         )
+
+
+def test_skill_invocation_adapters_declare_tool_names():
+    """覆盖了 ``skill_invocation()`` 的适配器必须声明工具名，供框架做 SQL 预筛选。"""
+    for definition in all_agents():
+        overridden = (
+            type(definition).skill_invocation is not AgentDefinition.skill_invocation
+        )
+        names = definition.skill_invocation_tool_names
+        if overridden:
+            assert isinstance(names, tuple) and names, (
+                f"{definition.id} 覆盖了 skill_invocation()，"
+                "必须用 skill_invocation_tool_names 声明它识别的工具名"
+            )
+            assert all(isinstance(name, str) and name.strip() for name in names), (
+                f"{definition.id}.skill_invocation_tool_names 不能包含空工具名"
+            )
+        else:
+            assert not names, (
+                f"{definition.id} 声明了 skill_invocation_tool_names，"
+                "但没有覆盖 skill_invocation()"
+            )

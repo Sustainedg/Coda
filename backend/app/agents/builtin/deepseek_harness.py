@@ -588,6 +588,8 @@ class DeepSeekHarnessAgent(AgentDefinition):
     def skill_mount(self, ctx: AgentContext) -> SkillMount:
         return SkillMount(home_name="dsh-home", skills_subdir=_SKILLS_SUBDIR)
 
+    skill_invocation_tool_names = ("skill",)
+
     def skill_invocation(self, tool_name: str, tool_input: dict[str, Any]) -> str | None:
         """dsh 的技能加载工具叫 ``skill``，入参是 ``{name}``。"""
         if tool_name != "skill":

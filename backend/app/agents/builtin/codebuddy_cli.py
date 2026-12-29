@@ -653,6 +653,8 @@ class CodeBuddyCliAgent(AgentDefinition):
             notes=notes,
         )
 
+    skill_invocation_tool_names = ("Skill",)
+
     def skill_invocation(self, tool_name: str, tool_input: dict[str, Any]) -> str | None:
         """CodeBuddy 通过内置的 ``Skill`` 工具调用技能，参数 ``skill`` 是技能目录名。"""
         if tool_name != "Skill":

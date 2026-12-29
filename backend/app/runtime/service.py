@@ -34,6 +34,7 @@ from . import context as context_service
 from . import isolation
 from . import kernel_network
 from . import recording_gateway
+from . import skill_usage
 from . import task_card_mcp
 from . import task_cards as task_card_service
 from . import usage_ledger
@@ -2286,6 +2287,28 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                     old = await session.get(Message, old_id)
                     if old is not None and old.conversation_id == message.conversation_id:
                         await session.delete(old)
+            # 技能调用轻量索引随助手消息在同一事务写入：先 flush 满足外键，再写索引，
+            # 最后由 _commit_turn 统一提交（失败一起回滚）。
+            await session.flush()
+            profile_type_id = (
+                getattr(prepared.profile, "type_id", None)
+                if prepared.profile is not None
+                else None
+            )
+            if profile_type_id:
+                await skill_usage.record_message_skill_calls(
+                    session,
+                    message_id=message.id,
+                    conversation_id=message.conversation_id,
+                    owner_id=prepared.conversation.owner_id,
+                    agent_profile_id=(
+                        message.agent_profile_id
+                        or getattr(prepared.profile, "id", None)
+                    ),
+                    type_id=profile_type_id,
+                    parts=parts,
+                    created_at=message.created_at,
+                )
             await _commit_turn(session)
         except Exception:
             await _rollback_quietly(session)

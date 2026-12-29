@@ -484,6 +484,19 @@ def test_has_billing_tokens_detects_billing_vs_context_only():
     assert ledger.has_billing_tokens(context_only) is False
 
 
+def test_accumulate_counts_skips_empty_billing_fields():
+    """标量累加原语自身也跳过全空计费字段，避免未来调用方误用虚增请求数。"""
+    bucket = ledger.new_bucket()
+    ledger.accumulate_counts(bucket, None, None, None, None, run_id="empty-run")
+    assert ledger.finalize_bucket(bucket)["requests"] == 0
+    assert bucket["messages"] == 0
+
+    ledger.accumulate_counts(bucket, 0, None, None, None, run_id="zero-run")
+    summary = ledger.finalize_bucket(bucket)
+    assert summary["requests"] == 1
+    assert summary["messages"] == 1
+
+
 async def test_backfill_legacy_messages_idempotent_and_skips_existing_run():
     """回填：只补没人入账过的历史；已有 gateway run 的消息跳过；完成后幂等短路。"""
     async with SessionLocal() as session:

@@ -207,14 +207,17 @@ export const api = {
   overview: () => request<Overview>('/api/system/overview'),
   /** 用量页：token 消耗与技能调用汇总；可传时间范围（见 `lib/usage.ts:usageRangeQuery`）。
    *  `agent_id` 只统计这一个智能体（智能体设定页「统计」标签用）。 */
-  usageOverview: (params?: { start?: string; end?: string; tz_offset?: number; agent_id?: string }) => {
+  usageOverview: (
+    params?: { start?: string; end?: string; tz_offset?: number; agent_id?: string },
+    init?: { signal?: AbortSignal },
+  ) => {
     const search = new URLSearchParams()
     if (params?.start) search.set('start', params.start)
     if (params?.end) search.set('end', params.end)
     if (params?.tz_offset !== undefined) search.set('tz_offset', String(params.tz_offset))
     if (params?.agent_id) search.set('agent_id', params.agent_id)
     const suffix = search.toString() ? `?${search.toString()}` : ''
-    return request<UsageOverview>(`/api/usage/overview${suffix}`)
+    return request<UsageOverview>(`/api/usage/overview${suffix}`, { signal: init?.signal })
   },
 
   // --- 对外 MCP Server ---

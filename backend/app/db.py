@@ -112,6 +112,12 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     # 绑定表 identity_id 上的普通查询索引：新库由 create_all 随模型建出来，
     # 老库补列时不建索引 —— 不登记就会让空库与升级后的旧库结构不一致。
     ("agent_mcp_servers", "ix_agent_mcp_servers_identity_id"),
+    # 用量页旧消息段与技能回填按 (role, created_at) 范围扫描，避免全表扫。
+    ("messages", "ix_messages_role_created"),
+    # 账本范围汇总索引：兜底确保早期版本建表也具备这些查询索引。
+    ("usage_records", "ix_usage_records_owner_created"),
+    ("usage_records", "ix_usage_records_conversation_created"),
+    ("usage_records", "ix_usage_records_profile_created"),
 )
 
 

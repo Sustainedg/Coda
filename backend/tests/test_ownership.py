@@ -18,6 +18,7 @@ from app.models import (
     Conversation,
     McpServer,
     Message,
+    SkillUsageRecord,
     SQLModel,
     User,
     utcnow,
@@ -585,6 +586,61 @@ async def test_backfill_covers_im_connections(client):
         async with SessionLocal() as session:
             rows = (
                 await session.execute(__import__("sqlmodel").select(ImConnection))
+            ).scalars().all()
+        assert rows and all(row.owner_id == alice["user"]["id"] for row in rows)
+    finally:
+        if not had_marker and marker.exists():
+            marker.unlink()
+
+
+async def test_backfill_covers_skill_usage_records(client):
+    """技能调用索引也带 owner_id：鉴权关闭期间产生的记录打开鉴权后要回填给管理员。"""
+    from app.bootstrap import backfill_ownership
+
+    alice, _bob = await _member_pair(client)
+    alice_agent = await _create_agent(client, alice["access_token"], "Alice 智能体")
+    alice_conv = await _create_conversation(client, alice["access_token"], alice_agent["id"])
+    async with SessionLocal() as session:
+        message = Message(conversation_id=alice_conv["id"], role="assistant", content="回答")
+        session.add(message)
+        await session.flush()
+        session.add_all(
+            [
+                SkillUsageRecord(
+                    message_id=message.id,
+                    conversation_id=alice_conv["id"],
+                    owner_id=None,
+                    agent_profile_id=alice_agent["id"],
+                    type_id="claude-code",
+                    skill_slug="alpha",
+                ),
+                SkillUsageRecord(
+                    message_id=message.id,
+                    conversation_id=alice_conv["id"],
+                    owner_id="__system__",
+                    agent_profile_id=alice_agent["id"],
+                    type_id="claude-code",
+                    skill_slug="beta",
+                ),
+            ]
+        )
+        await session.commit()
+
+    settings = get_settings()
+    marker = settings.data_dir / ".ownership_backfilled"
+    had_marker = marker.exists()
+    if had_marker:
+        marker.unlink()
+    try:
+        async with SessionLocal() as session:
+            admin = await session.get(User, alice["user"]["id"])
+            assert admin is not None
+            await backfill_ownership(session, admin)
+        async with SessionLocal() as session:
+            rows = (
+                await session.execute(
+                    select(SkillUsageRecord)
+                )
             ).scalars().all()
         assert rows and all(row.owner_id == alice["user"]["id"] for row in rows)
     finally:

@@ -464,9 +464,9 @@ CLI → http://127.0.0.1:<port>/api/internal/usage-gateway/<token>/... → 上�
 - **回退**：代理注册失败 / 不可达不自动改走直连（避免半轮混源）；本轮失败但已测用量保留。
 
 > 记录网关只做**同协议转发**（Anthropic Messages / OpenAI Chat / Responses），不做跨协议翻译、
-> 不做公网模型网关。用量页与上下文面板已切到账本：用量页按
-> `usage_ledger_started_at` 分段（启用前读 `messages`、之后读 `usage_records`，两段相加），
-> 并返回可选的 `by_source`；上下文面板在**运行中**优先读当前 run 最新一条账本的
+> 不做公网模型网关。用量页与上下文面板已切到账本：用量页只读 `usage_records`
+> （历史 `messages.usage` 启动时一次性回填为 `source=legacy`），并返回可选的 `by_source`；
+> 上下文面板在**运行中**优先读当前 run 最新一条账本的
 > `context_tokens`（记录网关在请求终态落账；原生 / harness 的 `context.usage` 也**实时
 > 入账**——每个 run 一行、运行中更新，收尾再把整轮计费补进同一行），运行结束后仍以
 > `messages.context_tokens` 快照为主（账本行用于校准）。可选回填脚本见
@@ -564,8 +564,10 @@ CLI → http://127.0.0.1:<port>/api/internal/usage-gateway/<token>/... → 上�
   每次运行都换目录会导致多轮对话无法续接。
 
 - **调用统计**：适配器的 `skill_invocation(tool_name, tool_input)` 声明「本内核的技能调用长什么样」
-  （Claude Code 是内置的 `Skill` 工具，参数带技能目录名；默认不识别）。「用量」页据此从已落库的
-  消息 `parts` 里数出技能**调用次数**（`GET /api/usage/overview`），不额外落库、对历史消息同样生效。
+  （Claude Code 是内置的 `Skill` 工具，参数带技能目录名；默认不识别），并用
+  `skill_invocation_tool_names` 声明工具名供 SQL 预筛选。调用次数落在轻量表
+  `skill_usage_records`（实时写入 + 启动后台回填；`runtime/skill_usage.py`）：回填完成后
+  「用量」页只聚合轻量表，不再扫描 `messages.parts`；删消息 / 删对话经外键级联清理。
 
 - **边界**：内核自带的少量技能（如 Claude Code 的 `doctor`）需要通过 `skillOverrides` 逐个关闭；
   内核还会读取工作目录下的 `<工作目录>/.claude/skills`，这类技能不在分配范围内，运行时会给出提示。
@@ -954,6 +956,10 @@ usage_records(id, owner_id, conversation_id, run_id, request_id, upstream_reques
 usage_pricing(id, owner_id, model_pattern, input/output/cache_read/cache_creation_per_million,
               enabled, created_at, updated_at)
               # 手工价（美元/百万 token）；只对写入之后的新账本行生效，不重算历史
+skill_usage_records(id, message_id→messages CASCADE, conversation_id→conversations CASCADE,
+                    owner_id, agent_profile_id, type_id, skill_slug, calls, created_at)
+                    # 技能调用轻量索引：UNIQUE(message_id, type_id, skill_slug)
+                    # 与 Message.parts 物理隔离；回填完成后用量页不再访问 messages
 task_cards(id, conversation_id→conversations UNIQUE, anchor_message_id, title, items JSON,
            version, last_run_id, created_at, updated_at)
            # 一个对话最多一张；items = [{id,text,status,done,done_at,updated_at}]

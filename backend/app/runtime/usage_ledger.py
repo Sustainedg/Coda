@@ -636,24 +636,40 @@ def new_bucket() -> dict[str, Any]:
     }
 
 
-def accumulate_bucket(bucket: dict[str, Any], row: UsageRecord) -> None:
-    """把一行账本累加进桶里（账本里的输入已是「普通输入」）。
+def accumulate_counts(
+    bucket: dict[str, Any],
+    input_tokens: int | None,
+    output_tokens: int | None,
+    cache_read_tokens: int | None,
+    cache_creation_tokens: int | None,
+    *,
+    run_id: str | None = None,
+) -> None:
+    """把一组标量计数累加进桶里（账本里的输入已是「普通输入」）。
 
-    **空计费行直接跳过**：只有窗口快照 / 上游失败的行不算一次请求，也不虚增成本覆盖率。
-    所有调用方（总览、单对话汇总、ledger_totals）都经过这里，口径自然一致。
+    直接供只读标量列的查询使用，避免为了累加而构造完整 ORM 实例（那会把 ``raw_usage``
+    / ``cost_pricing`` 等大 JSON 列一起拖进内存）。四个计费字段全为空时视为空计费行直接跳过。
     """
-    if not has_billing_tokens(row):
+    if all(
+        value is None
+        for value in (
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+        )
+    ):
         return
-    input_tokens = row.input_tokens or 0
-    output_tokens = row.output_tokens or 0
-    cache_read = row.cache_read_tokens or 0
-    cache_creation = row.cache_creation_tokens or 0
+    input_tokens = input_tokens or 0
+    output_tokens = output_tokens or 0
+    cache_read = cache_read_tokens or 0
+    cache_creation = cache_creation_tokens or 0
     bucket["requests"] += 1
     # 轮次去重：同一 run 的多笔请求只算一轮；没有 run_id 的行退化为「一行一轮」。
-    if row.run_id:
+    if run_id:
         run_ids = bucket.setdefault("_run_ids", set())
-        if row.run_id not in run_ids:
-            run_ids.add(row.run_id)
+        if run_id not in run_ids:
+            run_ids.add(run_id)
             bucket["messages"] += 1
     else:
         bucket["messages"] += 1
@@ -663,6 +679,24 @@ def accumulate_bucket(bucket: dict[str, Any], row: UsageRecord) -> None:
     bucket["cache_creation"] += cache_creation
     bucket["total"] += input_tokens + output_tokens + cache_read + cache_creation
     bucket["_cache_base"] += input_tokens + cache_read + cache_creation
+
+
+def accumulate_bucket(bucket: dict[str, Any], row: UsageRecord) -> None:
+    """把一行账本累加进桶里（账本里的输入已是「普通输入」）。
+
+    **空计费行直接跳过**：只有窗口快照 / 上游失败的行不算一次请求，也不虚增成本覆盖率。
+    所有调用方（总览、单对话汇总、ledger_totals）都经过这里，口径自然一致。
+    """
+    if not has_billing_tokens(row):
+        return
+    accumulate_counts(
+        bucket,
+        row.input_tokens,
+        row.output_tokens,
+        row.cache_read_tokens,
+        row.cache_creation_tokens,
+        run_id=row.run_id,
+    )
 
 
 def finalize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
@@ -1146,6 +1180,7 @@ __all__ = [
     "record_native_snapshot_isolated",
     "ledger_totals",
     "new_bucket",
+    "accumulate_counts",
     "accumulate_bucket",
     "finalize_bucket",
 ]

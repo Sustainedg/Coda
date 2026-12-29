@@ -40,6 +40,7 @@ from .lan_guard import LanGuardMiddleware
 from .runtime import availability as availability_service
 from .runtime import custom_kernels
 from .runtime import mcp as mcp_service
+from .runtime import skill_usage as skill_usage_service
 from .runtime import skills as skill_service
 from .runtime import usage_ledger
 from .settings import get_settings
@@ -122,7 +123,7 @@ async def _run_warmup_step(
 
 
 async def _background_warmup() -> None:
-    """P1 后台预热串行队列：技能扫描 / 内置 MCP / 协作恢复。
+    """P1 后台预热串行队列：技能扫描 / 内置 MCP / 协作恢复 / 技能调用索引回填。
 
     每一步都**自建 SessionLocal**——lifespan 里那个 session 随 `async with` 退出
     已关闭，捕获复用必现 InvalidRequestError（方案 §6.3 的必踩坑）。
@@ -150,9 +151,19 @@ async def _background_warmup() -> None:
             if recovered:
                 logger.info("协作：%s 次运行因重启被标记为 interrupted", recovered)
 
+    async def backfill_skill_usage() -> None:
+        result = await skill_usage_service.backfill_skill_usage()
+        if not result.get("skipped"):
+            logger.info(
+                "技能调用索引回填完成：扫描 %s 条消息，写入 %s 条记录",
+                result["scanned"],
+                result["inserted"],
+            )
+
     await _run_warmup_step("skills", scan_skills)
     await _run_warmup_step("builtin-mcp", seed_builtin_mcp)
     await _run_warmup_step("collab-recover", recover_collab)
+    await _run_warmup_step("skill-usage-backfill", backfill_skill_usage)
     warmup_state.done = True
     warmup_state.current = None
 

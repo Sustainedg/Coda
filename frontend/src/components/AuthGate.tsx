@@ -11,6 +11,7 @@ import { api, ApiError } from '../lib/api'
 import { clearSession, getAccessToken, getStoredUser, UNAUTHORIZED_EVENT } from '../lib/auth'
 import { desktopConnections } from '../lib/desktop'
 import type { AuthConfig, AuthSession, AuthUser } from '../lib/types'
+import { clearUsageOverviewCache } from '../lib/useUsageOverview'
 import { LoginScreen } from './LoginScreen'
 
 interface AuthState {
@@ -76,6 +77,7 @@ export function AuthGate({ children, mobile }: { children: ReactNode; mobile?: b
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
         clearSession()
+        clearUsageOverviewCache()
         setUser(null)
         setStatus('anon')
       } else {
@@ -92,6 +94,7 @@ export function AuthGate({ children, mobile }: { children: ReactNode; mobile?: b
   useEffect(() => {
     const onUnauthorized = () => {
       clearSession()
+      clearUsageOverviewCache()
       setUser(null)
       setStatus('anon')
     }
@@ -108,6 +111,7 @@ export function AuthGate({ children, mobile }: { children: ReactNode; mobile?: b
 
   const logout = useCallback(() => {
     clearSession()
+    clearUsageOverviewCache()
     setUser(null)
     setStatus('anon')
   }, [])

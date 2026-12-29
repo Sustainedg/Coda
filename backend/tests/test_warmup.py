@@ -94,7 +94,7 @@ async def test_warmup_task_cancellable():
 
 
 async def test_background_warmup_runs_steps_in_order_and_marks_done(monkeypatch):
-    """真实队列逻辑：三步按序执行、过程中 done=False、结束后 done=True。"""
+    """真实队列逻辑：各步骤按序执行、过程中 done=False、结束后 done=True。"""
     await reset_database()
     calls: list[str] = []
     done_during_steps: list[bool] = []
@@ -115,10 +115,17 @@ async def test_background_warmup_runs_steps_in_order_and_marks_done(monkeypatch)
         calls.append("collab-recover")
         return 0
 
+    async def fake_backfill_skill_usage() -> dict[str, int]:
+        calls.append("skill-usage-backfill")
+        return {"skipped": 1, "scanned": 0, "inserted": 0}
+
     monkeypatch.setattr(app_main, "_scan_skills", fake_scan)
     monkeypatch.setattr(app_main.mcp_service, "ensure_builtin_servers_for_all", fake_seed)
     monkeypatch.setattr(app_main.collab, "backfill_run_graphs", fake_pin)
     monkeypatch.setattr(app_main.collab, "recover_interrupted", fake_recover)
+    monkeypatch.setattr(
+        app_main.skill_usage_service, "backfill_skill_usage", fake_backfill_skill_usage
+    )
 
     warmup_state = app_main.warmup_state
     saved = (warmup_state.done, warmup_state.current, warmup_state.started_at)
@@ -127,7 +134,13 @@ async def test_background_warmup_runs_steps_in_order_and_marks_done(monkeypatch)
         warmup_state.current = "stale"
         await app_main._background_warmup()
 
-        assert calls == ["skills", "builtin-mcp", "collab-graphs", "collab-recover"]
+        assert calls == [
+            "skills",
+            "builtin-mcp",
+            "collab-graphs",
+            "collab-recover",
+            "skill-usage-backfill",
+        ]
         assert done_during_steps == [False]
         assert warmup_state.done is True
         assert warmup_state.current is None

@@ -5,13 +5,14 @@ token 用量的权威来源是运行时写入的 ``usage_records``（一手账�
 所以本模块**只读一张表**即可覆盖全历史，不再按消息 / 账本双源分段拼接。归一化在
 ``runtime.usage_ledger`` / ``agents.metering`` 里完成，与前端 ``lib/usage.ts`` 同一口径。
 
-技能调用是从已落库的消息 ``parts`` 里数出来的：某次工具调用是不是「技能调用」由
-**适配器**判定（见 ``AgentDefinition.skill_invocation``，Claude Code 是内置的 ``Skill`` 工具）。
-好处是无需新表、对历史数据同样生效；代价是只能统计到「声明了识别方式」的内核。
+技能调用由 ``runtime.skill_usage`` 维护的轻量索引表 ``skill_usage_records`` 提供
+（实时写入 + 启动后台回填），查询不再扫描体积巨大的 ``messages.parts``；某次工具调用
+是不是「技能调用」仍由**适配器**判定（见 ``AgentDefinition.skill_invocation``）。
 """
 from __future__ import annotations
 
 import csv
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from typing import Annotated, Any
@@ -28,12 +29,12 @@ from ..db import get_session
 from ..models import (
     AgentProfile,
     Conversation,
-    Message,
     Skill,
     UsagePricing,
     UsageRecord,
     User,
 )
+from ..runtime import skill_usage
 from ..runtime import skills as skill_service
 from ..runtime import usage_ledger
 from .auth import current_user, owner_id_for
@@ -86,28 +87,10 @@ def _parse_instant(value: str | None, label: str) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def _in_range(instant: datetime, lower: datetime | None, upper: datetime | None) -> bool:
-    """时间窗过滤：``lower`` 含、``upper`` 开区间。"""
-    if lower is not None and instant < lower:
-        return False
-    if upper is not None and instant >= upper:
-        return False
-    return True
-
-
-def _count_skill_calls(parts: Any, type_id: str, counts: dict[str, int]) -> None:
-    """从一条消息的 ``parts`` 里数出技能调用；识别方式由适配器声明。"""
-    try:
-        definition = get_agent(type_id)
-    except KeyError:
-        return
-    for part in parts or ():
-        if not isinstance(part, dict) or part.get("kind") != "tool_call":
-            continue
-        slug = definition.skill_invocation(part.get("name") or "", part.get("input") or {})
-        if slug:
-            skill_id = f"{type_id}:{slug}"
-            counts[skill_id] = counts.get(skill_id, 0) + 1
+def _chunked(values: list[str], size: int = 500) -> Iterator[list[str]]:
+    """按固定大小切分 ID 列表：SQLite 默认绑定参数上限是 999，分批避免超限。"""
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
 
 
 async def _skills_summary(
@@ -118,7 +101,21 @@ async def _skills_summary(
     工具调用只带得出 ``<内核>:<目录名>``，同一内核下共享技能与个人技能可能同名：
     这里只在「共享 + 当前用户」的可见范围内解析，并优先取用户自己的那一份。
     """
-    statement = select(Skill)
+    if not calls:
+        return {"calls": 0, "skills_used": 0, "top": []}
+    slugs: set[str] = set()
+    for skill_id in calls:
+        _, _, slug = skill_id.partition(":")
+        if slug:
+            slugs.add(slug)
+    statement = select(
+        Skill.id,
+        Skill.type_id,
+        Skill.slug,
+        Skill.name,
+        Skill.source_kind,
+        Skill.owner_id,
+    )
     if user.role != "admin":
         owner = owner_id_for(user)
         if owner is None:
@@ -127,8 +124,10 @@ async def _skills_summary(
             statement = statement.where(
                 or_(Skill.owner_id.is_(None), Skill.owner_id == owner)
             )
-    rows = (await session.execute(statement)).scalars().all()
-    by_key: dict[tuple[str, str], Skill] = {}
+    rows: list[Any] = []
+    for chunk in _chunked(sorted(slugs)):
+        rows.extend((await session.execute(statement.where(Skill.slug.in_(chunk)))).all())
+    by_key: dict[tuple[str, str], Any] = {}
     for row in rows:
         key = (row.type_id, row.slug)
         current = by_key.get(key)
@@ -178,27 +177,10 @@ async def usage_overview(
     upper = _parse_instant(end, "结束时间")
     group_tz = timezone(timedelta(minutes=tz_offset))
 
-    conv_stmt = select(Conversation)
-    if user.role != "admin":
-        conv_stmt = conv_stmt.where(Conversation.owner_id == user.id)
     target: AgentProfile | None = None
     if agent_id is not None:
         target = await _check_agent(session, agent_id, user)
-        conv_stmt = conv_stmt.where(Conversation.agent_profile_id == target.id)
-    # 技能调用只从消息 parts 统计（账本不存正文）；token 一律走下方账本段。
-    message_rows = (
-        await session.execute(
-            select(Message.conversation_id, Message.created_at, Message.parts).where(
-                Message.role == "assistant"
-            )
-        )
-    ).all()
-    conversations = {
-        row.id: row for row in (await session.execute(conv_stmt)).scalars().all()
-    }
-    profiles = {
-        row.id: row for row in (await session.execute(select(AgentProfile))).scalars().all()
-    }
+    scope_owner = None if user.role == "admin" else user.id
 
     totals = usage_ledger.new_bucket()
     per_agent: dict[str, dict[str, Any]] = {}
@@ -207,28 +189,26 @@ async def usage_overview(
     per_source: dict[str, dict[str, Any]] = {}
     #: 每个对话的归属：账本行可能对应**已删除的对话**（消息已级联删除，账本仍在）。
     conv_owner: dict[str, str | None] = {}
-    skill_calls: dict[str, int] = {}
     #: 成本总额（只有真正记到价的账本行才累加）与覆盖率（reported / estimated / unknown）。
     cost_total = 0.0
     cost_has_value = False
     cost_coverage: dict[str, int] = {"reported": 0, "estimated": 0, "unknown": 0}
 
-    for conversation_id, created_at, parts in message_rows:
-        # 非管理员的会话集合已按 owner_id 过滤过；不在集合里的消息一律跳过
-        # （包括已删除的对话：管理员也不把它们的 token 计入别人的榜单）。
-        if conversation_id not in conversations:
-            continue
-        instant = _instant(created_at)
-        if instant is None or not _in_range(instant, lower, upper):
-            continue
-        conversation = conversations.get(conversation_id)
-        profile = profiles.get(conversation.agent_profile_id) if conversation else None
-        # 技能调用始终从消息 parts 统计：账本不存正文，只有消息里有工具调用。
-        if profile is not None:
-            _count_skill_calls(parts, profile.type_id, skill_calls)
-
-    # —— 账本段：单一真相源，只读 usage_records（已排除历史外部 API 残留行） ——
-    ledger_stmt = select(UsageRecord).where(
+    # —— 账本段：单一真相源，只投影标量列（绝不加载 raw_usage / cost_pricing / ORM 实例） ——
+    ledger_stmt = select(
+        UsageRecord.source,
+        UsageRecord.agent_profile_id,
+        UsageRecord.conversation_id,
+        UsageRecord.owner_id,
+        UsageRecord.created_at,
+        UsageRecord.input_tokens,
+        UsageRecord.output_tokens,
+        UsageRecord.cache_read_tokens,
+        UsageRecord.cache_creation_tokens,
+        UsageRecord.cost_usd,
+        UsageRecord.cost_source,
+        UsageRecord.run_id,
+    ).where(
         or_(
             UsageRecord.origin.is_(None),
             UsageRecord.origin != usage_ledger.ORIGIN_EXTERNAL,
@@ -240,47 +220,144 @@ async def usage_overview(
         ledger_stmt = ledger_stmt.where(UsageRecord.created_at < upper)
     if target is not None:
         ledger_stmt = ledger_stmt.where(UsageRecord.agent_profile_id == target.id)
-    if user.role != "admin":
+    if scope_owner is not None:
         # 非管理员只看自己的；管理员看平台总量。
-        ledger_stmt = ledger_stmt.where(UsageRecord.owner_id == user.id)
-    for record in (await session.execute(ledger_stmt)).scalars().all():
+        ledger_stmt = ledger_stmt.where(UsageRecord.owner_id == scope_owner)
+    for (
+        source,
+        agent_profile_id,
+        conversation_id,
+        owner_id,
+        created_at,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_creation_tokens,
+        cost_usd,
+        cost_source,
+        run_id,
+    ) in (await session.execute(ledger_stmt)).all():
         # 空计费行（仅窗口快照 / 上游失败）不计入统计，也不虚增成本覆盖率。
-        if not usage_ledger.has_billing_tokens(record):
+        if all(
+            value is None
+            for value in (
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+            )
+        ):
             continue
         # 成本覆盖率：按账本行的 cost_source 计数；有金额才累加总额。
-        source_cost = record.cost_source or usage_ledger.COST_UNKNOWN
+        source_cost = cost_source or usage_ledger.COST_UNKNOWN
         cost_coverage[source_cost] = cost_coverage.get(source_cost, 0) + 1
-        if record.cost_usd is not None:
-            cost_total += record.cost_usd
+        if cost_usd is not None:
+            cost_total += cost_usd
             cost_has_value = True
-        usage_ledger.accumulate_bucket(totals, record)
-        usage_ledger.accumulate_bucket(
-            per_source.setdefault(record.source, usage_ledger.new_bucket()), record
+        usage_ledger.accumulate_counts(
+            totals,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            run_id=run_id,
         )
-        usage_ledger.accumulate_bucket(
-            per_agent.setdefault(record.agent_profile_id or "", usage_ledger.new_bucket()), record
+        usage_ledger.accumulate_counts(
+            per_source.setdefault(source, usage_ledger.new_bucket()),
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            run_id=run_id,
         )
-        if record.conversation_id:
-            usage_ledger.accumulate_bucket(
-                per_conversation.setdefault(record.conversation_id, usage_ledger.new_bucket()),
-                record,
-            )
-            conv_owner.setdefault(record.conversation_id, record.owner_id)
-        instant = _instant(record.created_at)
-        if instant is not None:
-            usage_ledger.accumulate_bucket(
-                per_day.setdefault(
-                    instant.astimezone(group_tz).date().isoformat(), usage_ledger.new_bucket()
+        usage_ledger.accumulate_counts(
+            per_agent.setdefault(agent_profile_id or "", usage_ledger.new_bucket()),
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_creation_tokens,
+            run_id=run_id,
+        )
+        if conversation_id:
+            usage_ledger.accumulate_counts(
+                per_conversation.setdefault(
+                    conversation_id, usage_ledger.new_bucket()
                 ),
-                record,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                run_id=run_id,
+            )
+            conv_owner.setdefault(conversation_id, owner_id)
+        instant = _instant(created_at)
+        if instant is not None:
+            usage_ledger.accumulate_counts(
+                per_day.setdefault(
+                    instant.astimezone(group_tz).date().isoformat(),
+                    usage_ledger.new_bucket(),
+                ),
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_creation_tokens,
+                run_id=run_id,
             )
 
+    # —— 技能调用：走轻量索引表（回填完成时 0 次访问 messages） ——
+    skill_calls = await skill_usage.query_skill_calls(
+        session,
+        lower=lower,
+        upper=upper,
+        owner_id=scope_owner,
+        agent_profile_id=target.id if target is not None else None,
+    )
+
+    # —— 辅助元数据按需列投影：只查结果里真正出现的 ID，且分批避免 SQLite 绑定参数超限 ——
+    own_owner_id = owner_id_for(user)
+    conversation_ids = list(per_conversation.keys())
+    if user.role == "admin":
+        # 管理员看平台总量，但「按对话」只展示自己名下（含归属缺失的已删对话）——
+        # 其余对话最终一定会被过滤掉，没必要把它们的标题读进内存。
+        conversation_ids = [
+            conversation_id
+            for conversation_id in conversation_ids
+            if conv_owner.get(conversation_id) in (None, own_owner_id)
+        ]
+    conversation_rows: list[Any] = []
+    for chunk in _chunked(conversation_ids):
+        conversation_stmt = select(
+            Conversation.id,
+            Conversation.agent_profile_id,
+            Conversation.owner_id,
+            Conversation.title,
+            Conversation.updated_at,
+        ).where(Conversation.id.in_(chunk))
+        conversation_rows.extend((await session.execute(conversation_stmt)).all())
+    conversations = {row.id: row for row in conversation_rows}
+
+    profile_ids = {profile_id for profile_id in per_agent if profile_id}
+    profile_ids.update(
+        row.agent_profile_id for row in conversations.values() if row.agent_profile_id
+    )
+    profile_rows: list[Any] = []
+    for chunk in _chunked(sorted(profile_ids)):
+        profile_stmt = select(
+            AgentProfile.id,
+            AgentProfile.name,
+            AgentProfile.avatar,
+            AgentProfile.avatar_preset,
+            AgentProfile.type_id,
+        ).where(AgentProfile.id.in_(chunk))
+        profile_rows.extend((await session.execute(profile_stmt)).all())
+    profiles = {row.id: row for row in profile_rows}
+
     by_agent: list[dict[str, Any]] = []
-    for agent_id, bucket in per_agent.items():
-        profile = profiles.get(agent_id)
+    for profile_id, bucket in per_agent.items():
+        profile = profiles.get(profile_id)
         by_agent.append(
             {
-                "id": agent_id,
+                "id": profile_id,
                 "name": profile.name if profile else "（已移除的智能体）",
                 "avatar": profile.avatar if profile else "👤",
                 "avatar_preset": profile.avatar_preset if profile else None,
@@ -292,7 +369,6 @@ async def usage_overview(
     by_agent.sort(key=lambda item: item["tokens"]["total"], reverse=True)
 
     by_conversation: list[dict[str, Any]] = []
-    own_owner_id = owner_id_for(user)
     for conversation_id, bucket in per_conversation.items():
         conversation = conversations.get(conversation_id)
         # 对话标题可能来自用户正文：管理员也只在自己的对话里看到名字，

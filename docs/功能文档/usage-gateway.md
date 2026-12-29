@@ -93,6 +93,22 @@
 据此，**用量总览 = 账本明细求和 = 对话页已落库汇总**，三处 100% 一致；空计费行
 （只有窗口快照 / 上游失败）统一由 `has_billing_tokens()` 排除。
 
+### 3.4 技能调用轻量索引（`skill_usage_records`）
+
+技能调用来自 `Message.parts` 里的工具轨迹，而 `parts` 体积很大（单条可达数百 KB 至数 MB）；
+为了避免「用量」页扫全库并反序列化 `parts`，技能调用单独落在极轻量的
+`skill_usage_records`（每条助手消息的每个技能一行，同条消息多次调用合并进 `calls`）：
+
+- **实时写入**：`runtime/service.py` 落库助手消息时，在同一事务里调用
+  `runtime/skill_usage.record_message_skill_calls()`（只 `flush`、不 `commit`，随消息一起提交或回滚）；
+- **后台回填**：服务启动后的后台预热执行 `backfill_skill_usage()`，按 `(created_at, id)` keyset
+  游标分批扫描历史消息并 `INSERT OR IGNORE` 幂等写入，完成后记 `platform_settings.skill_usage_backfilled_at`；
+- **查询路径**：回填完成后只聚合轻量表（0 次访问 `messages`）；回填前（含单测不跑 lifespan）
+  走带时间 / 归属 / 智能体 / 内核 / `instr(parts, ...)` 预筛的回退路径，并与已实时入表的记录按
+  `message_id` 去重合并，两条路径响应一致；
+- **级联清理**：外键挂在 `messages.id` / `conversations.id` 并 `ON DELETE CASCADE`，删消息、
+  删对话、重生成替换旧回复时自动清理，不留脏数据。
+
 ---
 
 ## 4. 数据模型
@@ -110,6 +126,12 @@ usage_records(id, owner_id, conversation_id, run_id, request_id, source, origin,
 usage_pricing(id, owner_id, model_pattern, input/output/cache_read/cache_creation_per_million,
               enabled, created_at, updated_at)
               # 手工价（美元/百万 token）；owner_id 为空 = 平台级
+
+skill_usage_records(id, message_id, conversation_id, owner_id, agent_profile_id,
+                    type_id, skill_slug, calls, created_at)
+                    # UNIQUE(message_id, type_id, skill_slug)
+                    # 外键 messages.id / conversations.id（ON DELETE CASCADE）
+                    # 索引：(owner_id, created_at) / (agent_profile_id, created_at)
 ```
 
 - `source`：`gateway` / `native` / `harness` / `legacy`。
@@ -248,7 +270,9 @@ passthrough 模式下从客户端请求头收集凭据值，一并从上游错�
   脚本以 `force` 无视完成标记重新扫描，确保预览与写入看到的是同一批消息。
 - `GET /api/conversations/{id}` 的 `usage_summary`：单对话账本汇总（与总览同源），供对话页
   「本对话消耗」显示；在途 `active_run` 的账本行已从基线排除，流式增量由前端 `live` 叠加。
-- `bootstrap.backfill_ownership`：鉴权开启时把老账本行的 `owner_id` 回填给管理员
+- `runtime/skill_usage.backfill_skill_usage()`：启动后后台回填历史技能调用到
+  `skill_usage_records`（幂等，写 `skill_usage_backfilled_at` 标记；不阻塞 `/api/health`）。
+- `bootstrap.backfill_ownership`：鉴权开启时把老账本行与技能调用索引的 `owner_id` 回填给管理员
   （`usage_pricing` 的 `owner_id=NULL` 是平台级语义，**不回填**）。
 
 ---
@@ -289,6 +313,7 @@ passthrough 模式下从客户端请求头收集凭据值，一并从上游错�
 | `tests/test_model_catalog.py` | 目录解析、别名/前缀查价、坏数据保留旧快照 |
 | `tests/test_native_compaction.py` | Claude/Codex 原生压缩配置与窗口夹取 |
 | `tests/test_usage.py` / `test_context.py` | 单一账本合账/回填/成本覆盖率、上下文账本分支 |
+| `tests/test_usage_performance.py` | 用量总览性能护栏（不读 `messages.parts` / 不扫 `messages` / 不加载大 JSON 列 / 无技能不查 `skills` 表）、回填前后响应一致、回填幂等与级联清理 |
 
 完成定义：`bash scripts/test.sh` 全绿；前端改动时 `npm run build` 全绿。
 

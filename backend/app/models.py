@@ -798,6 +798,8 @@ class Message(SQLModel, table=True):
         Index("ix_messages_conv_created", "conversation_id", "created_at"),
         # 运行结束后按 run_id 反查助手消息（外部 MCP 观测投影的落库态入口）。
         Index("ix_messages_run_id", "run_id"),
+        # 用量页旧消息段与技能回填按 (role, created_at) 范围扫描，避免全表扫 user 消息。
+        Index("ix_messages_role_created", "role", "created_at"),
     )
 
     id: str = Field(default_factory=new_id, primary_key=True)
@@ -918,6 +920,50 @@ class UsageRecord(SQLModel, table=True):
     request_started_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
     #: 请求完成（统计分桶用它，而不是请求开始）。
     created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime, index=True))
+
+
+class SkillUsageRecord(SQLModel, table=True):
+    """技能调用轻量索引表：与 ``Message.parts`` 物理隔离，供用量页直接聚合。
+
+    每条助手消息里调用的每个技能记一行（同条消息多次调用同一技能合并进 ``calls``）。
+    外键挂在 ``messages.id`` / ``conversations.id`` 上并开启 ``ON DELETE CASCADE``：
+    删对话、重生成替换旧回复时自动级联清理，口径与直接扫 ``Message.parts`` 完全一致。
+    """
+
+    __tablename__ = "skill_usage_records"
+    __table_args__ = (
+        UniqueConstraint(
+            "message_id", "type_id", "skill_slug", name="uq_skill_usage_msg_type_slug"
+        ),
+        Index("ix_skill_usage_owner_created", "owner_id", "created_at"),
+        Index("ix_skill_usage_profile_created", "agent_profile_id", "created_at"),
+    )
+
+    id: str = Field(default_factory=new_id, primary_key=True)
+    message_id: str = Field(
+        sa_column=Column(
+            String(64),
+            ForeignKey("messages.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    conversation_id: str = Field(
+        sa_column=Column(
+            String(64),
+            ForeignKey("conversations.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    owner_id: str | None = Field(default=None, sa_column=Column(String(64), index=True))
+    agent_profile_id: str | None = Field(default=None, sa_column=Column(String(64), index=True))
+    type_id: str = Field(sa_column=Column(String(64), nullable=False))
+    skill_slug: str = Field(sa_column=Column(String(120), nullable=False))
+    calls: int = Field(default=1, sa_column=Column(Integer, nullable=False, default=1))
+    created_at: datetime = Field(
+        default_factory=utcnow, sa_column=Column(UTCDateTime, nullable=False, index=True)
+    )
 
 
 class UsagePricing(SQLModel, table=True):

@@ -326,6 +326,8 @@ class OpenAIHarnessBase(AgentDefinition):
             ),
         )
 
+    skill_invocation_tool_names = ("read_skill",)
+
     def skill_invocation(self, tool_name: str, tool_input: dict[str, Any]) -> str | None:
         if tool_name != "read_skill":
             return None

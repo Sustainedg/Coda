@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { RefreshIcon } from '../components/Icons'
 import { UsageReport } from '../components/UsageReport'
 import { UsageLedgerPanel } from '../components/UsageLedgerPanel'
 import { UsagePricingPanel } from '../components/UsagePricingPanel'
-import { api, ApiError } from '../lib/api'
-import { dayInputValue, usageRangeQuery, type UsageRangeKind } from '../lib/usage'
-import type { UsageOverview } from '../lib/types'
+import { usageRangeQuery, type UsageRangeKind } from '../lib/usage'
+import { useUsageOverview } from '../lib/useUsageOverview'
 
 const RANGES: { kind: UsageRangeKind; label: string }[] = [
   { kind: 'today', label: '今日' },
@@ -33,7 +32,7 @@ function resolveView(value: string | null): UsageView {
  * 用量页：平台统一账本的三个视图 —— 总览 / 账本明细 / 模型单价。
  *
  * token 一律读自后端统一账本（`usage_records`，与对话页「本对话消耗」同源）；
- * 技能用量是**调用次数**，从消息里的工具调用识别。仪表盘本体是
+ * 技能用量是**调用次数**，由后端读取技能调用轻量索引统计。仪表盘本体是
  * `components/UsageReport.tsx`（与智能体设定页「统计」标签共用唯一一份）；
  * 账本明细与单价分别由 `UsageLedgerPanel` / `UsagePricingPanel` 承载。这里只管
  * 二级视图切换、时间范围、加载与刷新。
@@ -43,12 +42,18 @@ export function UsagePage() {
   const [params, setParams] = useSearchParams()
   const view = resolveView(params.get('view'))
 
-  const [data, setData] = useState<UsageOverview | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [range, setRange] = useState<UsageRangeKind>('week')
-  const [customStart, setCustomStart] = useState(() => dayInputValue(new Date(Date.now() - 6 * 86_400_000)))
-  const [customEnd, setCustomEnd] = useState(() => dayInputValue(new Date()))
+  const {
+    range,
+    setRange,
+    customStart,
+    setCustomStart,
+    customEnd,
+    setCustomEnd,
+    data,
+    loading,
+    error,
+    refresh: refreshOverview,
+  } = useUsageOverview({ enabled: view === 'overview' })
   /** 账本明细 / 模型单价视图的重新加载信号：页头「刷新」自增即触发。 */
   const [refreshKey, setRefreshKey] = useState(0)
 
@@ -61,24 +66,8 @@ export function UsagePage() {
 
   const query = usageRangeQuery(range, customStart, customEnd)
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      setData(await api.usageOverview(usageRangeQuery(range, customStart, customEnd)))
-      setError(null)
-    } catch (e) {
-      setError(describe(e))
-    } finally {
-      setLoading(false)
-    }
-  }, [range, customStart, customEnd])
-
-  useEffect(() => {
-    if (view === 'overview') void load()
-  }, [load, view])
-
   const refresh = () => {
-    if (view === 'overview') void load()
+    if (view === 'overview') refreshOverview()
     else setRefreshKey((value) => value + 1)
   }
 
@@ -182,9 +171,4 @@ function UsageSkeleton() {
       </div>
     </div>
   )
-}
-
-function describe(error: unknown): string {
-  if (error instanceof ApiError) return `${error.status} · ${error.message}`
-  return error instanceof Error ? error.message : String(error)
 }

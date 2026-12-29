@@ -374,6 +374,8 @@ class QwenCliAgent(AgentDefinition):
             notes=notes,
         )
 
+    skill_invocation_tool_names = ("skill",)
+
     def skill_invocation(self, tool_name: str, tool_input: dict[str, Any]) -> str | None:
         """Qwen 通过内置的 ``skill`` 工具调用技能（**小写**，参数 ``skill``）。"""
         if tool_name != "skill":

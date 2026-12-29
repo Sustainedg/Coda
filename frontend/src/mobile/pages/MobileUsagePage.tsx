@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { RefreshIcon } from '../../components/Icons'
 import { AgentAvatar } from '../../components/AgentAvatar'
-import { api } from '../../lib/api'
-import { dayInputValue, usageRangeQuery, type UsageRangeKind } from '../../lib/usage'
-import type { UsageOverview, UsageTokens } from '../../lib/types'
+import { dayInputValue, type UsageRangeKind } from '../../lib/usage'
+import { useUsageOverview } from '../../lib/useUsageOverview'
+import type { UsageTokens } from '../../lib/types'
 import { MobileTopBar } from '../components/MobileTopBar'
 import { describeError } from '../util'
 
@@ -39,28 +39,18 @@ interface CompositionRow {
  */
 export function MobileUsagePage() {
   const navigate = useNavigate()
-  const [data, setData] = useState<UsageOverview | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
-  const [range, setRange] = useState<UsageRangeKind>('week')
-  const [customStart, setCustomStart] = useState(() => dayInputValue(new Date(Date.now() - 6 * 86_400_000)))
-  const [customEnd, setCustomEnd] = useState(() => dayInputValue(new Date()))
-
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      setData(await api.usageOverview(usageRangeQuery(range, customStart, customEnd)))
-      setError(null)
-    } catch (e) {
-      setError(describeError(e))
-    } finally {
-      setLoading(false)
-    }
-  }, [range, customStart, customEnd])
-
-  useEffect(() => {
-    void load()
-  }, [load])
+  const {
+    range,
+    setRange,
+    customStart,
+    setCustomStart,
+    customEnd,
+    setCustomEnd,
+    data,
+    loading,
+    error,
+    refresh,
+  } = useUsageOverview({ describeError })
 
   const tokens = data?.tokens
   const skills = data?.skills
@@ -104,7 +94,7 @@ export function MobileUsagePage() {
         actions={
           <button
             className="m-icon-btn"
-            onClick={() => void load()}
+            onClick={refresh}
             aria-label="刷新用量"
             title="刷新用量"
             disabled={loading}

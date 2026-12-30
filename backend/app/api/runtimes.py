@@ -23,15 +23,22 @@ from ..models import (
     AgentProfile,
     CustomKernel,
     Gateway,
+    KernelCredentialLease,
+    KernelCredentialMember,
+    KernelCredentialPool,
     KernelNetworkSetting,
     RuntimeStatus,
     User,
 )
 from ..runtime import availability as availability_service
-from ..runtime import custom_kernels, kernel_network, provisioning
+from ..runtime import credential_broker, custom_kernels, kernel_network, provisioning
 from ..runtime.accounts import use_account
 from ..schemas import (
     CustomKernelCreate,
+    KernelAccountFreezeRequest,
+    KernelAccountOrderUpdate,
+    KernelAccountPatch,
+    KernelAccountPoolUpdate,
     KernelNetworkSettings,
     RuntimeAction,
     RuntimeLoginInput,
@@ -69,6 +76,8 @@ def _describe(
         #: 是否实现了登录态探测。与 `provisioning.commands.login` 分开：有些内核
         #: 只能交互式登录（平台代跑不了），但依然值得把登录状态展示出来。
         "auth_supported": definition.supports_auth(),
+        "supports_accounts": definition.supports_accounts(),
+        "supports_account_pool": definition.supports_account_pool(),
         "provisioning": definition.provisioning(availability),
         #: 远端最新版本的缓存（可能还没查过 / 上次查询失败，前端按已是最新兜底）。
         "latest": latest,
@@ -207,6 +216,16 @@ async def delete_custom_kernel(
     await session.execute(
         delete(KernelNetworkSetting).where(KernelNetworkSetting.type_id == kernel_id)
     )
+    # 内核账号池配置 / 成员 / 租约同样没有意义了（同 KernelNetworkSetting 的清理口径）。
+    await session.execute(
+        delete(KernelCredentialLease).where(KernelCredentialLease.type_id == kernel_id)
+    )
+    await session.execute(
+        delete(KernelCredentialMember).where(KernelCredentialMember.type_id == kernel_id)
+    )
+    await session.execute(
+        delete(KernelCredentialPool).where(KernelCredentialPool.type_id == kernel_id)
+    )
     await session.commit()
     custom_kernels.drop(kernel_id)
     return {"ok": True}
@@ -317,7 +336,9 @@ async def uninstall_runtime(type_id: str, payload: RuntimeAction) -> StreamingRe
     return await _provision_stream(type_id, "uninstall")
 
 
-async def _auth_payload(type_id: str, *, include_accounts: bool) -> dict:
+async def _auth_payload(
+    session: AsyncSession, type_id: str, *, include_accounts: bool
+) -> dict:
     """登录状态响应体；``include_accounts`` 控制是否带出已保存的账号清单。"""
     try:
         definition = get_agent(type_id)
@@ -325,23 +346,171 @@ async def _auth_payload(type_id: str, *, include_accounts: bool) -> dict:
         raise HTTPException(status_code=404, detail=str(exc)) from None
     status = await asyncio.to_thread(definition.auth_status)
     if status is None:
-        return {"supported": False, "required": False, "logged_in": None, "detail": None, "account": None}
+        return {
+            "supported": False,
+            "required": False,
+            "logged_in": None,
+            "detail": None,
+            "account": None,
+        }
     payload = {"supported": True, **status.to_dict()}
+    payload["pool"] = None
     # 已保存账号的昵称 / 企业属于机器级（管理员）资产：普通成员只看到登录态，
     # 看不到这台机器登录过哪些账号（切换 / 删除本来就只对管理员开放）。
     if not include_accounts:
         payload["accounts"] = None
+        payload["pool"] = None
+        return payload
+    if status.accounts is not None:
+        payload["accounts"] = await credential_broker.merge_auth_accounts(
+            session, type_id, status.accounts
+        )
+        if definition.supports_account_pool():
+            payload["pool"] = await credential_broker.get_pool_config(session, type_id)
     return payload
 
 
+def _pool_definition(type_id: str) -> AgentDefinition:
+    """取一个支持内核账号池的适配器；未知 404、不支持 409。"""
+    try:
+        definition = get_agent(type_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    if not definition.supports_account_pool():
+        raise HTTPException(status_code=409, detail=f"{definition.name} 不支持内核账号池轮询")
+    return definition
+
+
+async def _sync_pool_members(
+    session: AsyncSession, type_id: str, definition: AgentDefinition
+) -> None:
+    """以适配器真实槽位为准对账一次成员表（首次操作前也能定位到账号）。"""
+    provider = definition.account_provider()
+    if provider is None:
+        return
+    live = await asyncio.to_thread(provider.list_accounts)
+    await credential_broker.sync_and_list_members(session, type_id, live)
+
+
 @router.get("/{type_id}/auth")
-async def runtime_auth(type_id: str, user: Annotated[User, Depends(current_user)]) -> dict:
+async def runtime_auth(
+    type_id: str,
+    user: Annotated[User, Depends(current_user)],
+    session: AsyncSession = Depends(get_session),
+) -> dict:
     """账号型内核的登录状态（二维码登录 / OAuth）。
 
     这是用户主动打开详情弹层时才调的接口，探测在后台线程里跑，最多等一个内部超时，
     不影响内核列表的缓存探测策略。账号清单只回给管理员。
     """
-    return await _auth_payload(type_id, include_accounts=user.role == "admin")
+    return await _auth_payload(session, type_id, include_accounts=user.role == "admin")
+
+
+@router.get("/{type_id}/account-pool")
+async def get_kernel_account_pool(
+    type_id: str,
+    admin: Annotated[User, Depends(require_admin)],
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """读取内核账号轮询策略配置（管理员）。"""
+    _pool_definition(type_id)
+    return await credential_broker.get_pool_config(session, type_id)
+
+
+@router.put("/{type_id}/account-pool")
+async def set_kernel_account_pool(
+    type_id: str,
+    payload: KernelAccountPoolUpdate,
+    admin: Annotated[User, Depends(require_admin)],
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """保存内核账号轮询策略配置（管理员）。"""
+    _pool_definition(type_id)
+    try:
+        return await credential_broker.save_pool_config(
+            session, type_id, payload, updated_by=admin.id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
+@router.put("/{type_id}/accounts/order")
+async def reorder_runtime_accounts(
+    type_id: str,
+    payload: KernelAccountOrderUpdate,
+    admin: Annotated[User, Depends(require_admin)],
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """持久化管理员拖拽排序结果，返回最新账号列表（管理员）。"""
+    definition = _pool_definition(type_id)
+    provider = definition.account_provider()
+    live = await asyncio.to_thread(provider.list_accounts) if provider is not None else []
+    try:
+        await credential_broker.reorder_members(session, type_id, payload.account_ids, live)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="排序列表包含不存在的账号") from None
+    return await _auth_payload(session, type_id, include_accounts=True)
+
+
+@router.post("/{type_id}/accounts/{account_id}/unfreeze")
+async def unfreeze_runtime_account(
+    type_id: str,
+    account_id: str,
+    admin: Annotated[User, Depends(require_admin)],
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """解冻回队列：清空冻结状态、保持原排序，不打断其他账号上的运行（管理员）。"""
+    definition = _pool_definition(type_id)
+    await _sync_pool_members(session, type_id, definition)
+    try:
+        await credential_broker.unfreeze_member(session, type_id, account_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="账号不存在") from None
+    return await _auth_payload(session, type_id, include_accounts=True)
+
+
+@router.post("/{type_id}/accounts/{account_id}/freeze")
+async def freeze_runtime_account(
+    type_id: str,
+    account_id: str,
+    payload: KernelAccountFreezeRequest,
+    admin: Annotated[User, Depends(require_admin)],
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """手动冻结一个账号（可选自定义时长与原因，管理员）。"""
+    definition = _pool_definition(type_id)
+    await _sync_pool_members(session, type_id, definition)
+    try:
+        await credential_broker.freeze_member(
+            session,
+            type_id,
+            account_id,
+            duration_seconds=payload.duration_seconds,
+            reason=payload.reason,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="账号不存在") from None
+    return await _auth_payload(session, type_id, include_accounts=True)
+
+
+@router.patch("/{type_id}/accounts/{account_id}")
+async def patch_runtime_account(
+    type_id: str,
+    account_id: str,
+    payload: KernelAccountPatch,
+    admin: Annotated[User, Depends(require_admin)],
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """启用 / 停用单个账号槽位（不删磁盘凭据，管理员）。"""
+    definition = _pool_definition(type_id)
+    await _sync_pool_members(session, type_id, definition)
+    try:
+        await credential_broker.set_member_enabled(
+            session, type_id, account_id, payload.enabled
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="账号不存在") from None
+    return await _auth_payload(session, type_id, include_accounts=True)
 
 
 @router.post("/{type_id}/login", dependencies=[Depends(require_admin)])
@@ -367,7 +536,11 @@ async def login_runtime_input(type_id: str, payload: RuntimeLoginInput) -> dict:
 
 
 @router.post("/{type_id}/accounts/{account_id}/activate", dependencies=[Depends(require_admin)])
-async def activate_runtime_account(type_id: str, account_id: str) -> dict:
+async def activate_runtime_account(
+    type_id: str,
+    account_id: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
     """切换到一个已保存的账号（多账号内核），返回切换后的登录状态。
 
     账号槽位是适配器自己的存储（例如 CodeBuddy 的 session 快照），框架只调用
@@ -381,7 +554,12 @@ async def activate_runtime_account(type_id: str, account_id: str) -> dict:
         raise HTTPException(status_code=409, detail=f"{definition.name} 不支持多账号切换")
     try:
         async with use_account(definition, account_id, manual=True):
-            return await _auth_payload(type_id, include_accounts=True)
+            # 切号成功后，若该槽位在库里处于冻结 / 停用态，顺带恢复为可用。
+            try:
+                await credential_broker.unfreeze_member(session, type_id, account_id)
+            except KeyError:
+                pass
+            return await _auth_payload(session, type_id, include_accounts=True)
     except KeyError:
         raise HTTPException(status_code=404, detail="账号不存在或槽位已损坏") from None
     except RuntimeError as exc:
@@ -389,7 +567,11 @@ async def activate_runtime_account(type_id: str, account_id: str) -> dict:
 
 
 @router.delete("/{type_id}/accounts/{account_id}", dependencies=[Depends(require_admin)])
-async def remove_runtime_account(type_id: str, account_id: str) -> dict:
+async def remove_runtime_account(
+    type_id: str,
+    account_id: str,
+    session: AsyncSession = Depends(get_session),
+) -> dict:
     """删除一个已保存的账号槽位；当前正在用的登录态不受影响。"""
     try:
         definition = get_agent(type_id)
@@ -397,6 +579,11 @@ async def remove_runtime_account(type_id: str, account_id: str) -> dict:
         raise HTTPException(status_code=404, detail=str(exc)) from None
     if not definition.supports_accounts():
         raise HTTPException(status_code=409, detail=f"{definition.name} 不支持多账号切换")
+    # 先只读校验无活跃租约，再删磁盘槽位，最后删 DB 成员行——避免磁盘删失败时误丢排序与冻结态。
+    try:
+        await credential_broker.ensure_slot_not_leased(session, type_id, account_id)
+    except credential_broker.AccountError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     try:
         await asyncio.to_thread(definition.remove_account, account_id)
     except KeyError:
@@ -404,7 +591,11 @@ async def remove_runtime_account(type_id: str, account_id: str) -> dict:
     except RuntimeError as exc:
         # 槽位文件删不掉（权限等）：显式告诉用户，别让界面以为已经删干净了。
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    return await _auth_payload(type_id, include_accounts=True)
+    try:
+        await credential_broker.delete_member_for_slot(session, type_id, account_id)
+    except credential_broker.AccountError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return await _auth_payload(session, type_id, include_accounts=True)
 
 
 @router.post("/{type_id}/check", dependencies=[Depends(require_admin)])

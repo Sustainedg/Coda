@@ -3010,3 +3010,36 @@ code, pre, .mono { font-family: var(--mono); }
   border: 1px solid var(--border); background: var(--bg-input); color: var(--text);
   font-size: 16px; /* iOS 聚焦小字号会强制放大页面：输入框字号必须 >= 16px */
 }
+
+/* 账号与轮询弹层：轮询策略表单 + 上/下移排序的账号队列 */
+.m-account-pool { display: flex; flex-direction: column; gap: 12px; }
+.m-account-pool-card {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 12px; border-radius: 12px;
+  border: 1px solid var(--border); background: var(--bg-panel);
+}
+.m-account-pool-hint { margin: 0; font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+.m-account-pool-check {
+  display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--text);
+}
+.m-account-pool-check input { width: 18px; min-height: 18px; height: 18px; }
+.m-account-pool-field {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  font-size: 14px; color: var(--text);
+}
+.m-account-pool-field input {
+  width: 110px; min-height: 42px; padding: 8px 10px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--bg-input); color: var(--text);
+  font-size: 16px; /* >= 16px：防 iOS 聚焦自动放大 */
+}
+.m-account-pool-quick { display: flex; gap: 8px; }
+.m-account-pool-list { display: flex; flex-direction: column; gap: 10px; }
+.m-account-pool-row {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px; border-radius: 12px;
+  border: 1px solid var(--border); background: var(--bg-panel);
+}
+.m-account-pool-row-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.m-account-pool-order { font-size: 12px; color: var(--text-muted); min-width: 24px; }
+.m-account-pool-name { font-weight: 600; color: var(--text); }
+.m-account-pool-row-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

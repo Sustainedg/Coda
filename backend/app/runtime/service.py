@@ -31,6 +31,7 @@ from ..models import AgentProfile, Conversation, Gateway, Message, new_id
 from ..persona import compose_system_prompt
 from ..settings import get_settings
 from . import context as context_service
+from . import credential_broker
 from . import isolation
 from . import kernel_network
 from . import recording_gateway
@@ -39,6 +40,7 @@ from . import task_card_mcp
 from . import task_cards as task_card_service
 from . import usage_ledger
 from .credentials import decrypt_for_profile
+from .accounts import AccountError
 from .gateway import GatewayBinding, bind_gateway, bind_recording
 from .manager import ActiveRun, registry
 from .mcp import prepare_mcp_home, task_card_route_allowed
@@ -104,6 +106,14 @@ class PreparedRun:
     #: 回复事务真正提交成功后的落库状态与错误文案（供成功终态延后发布与归一化）。
     _persisted_status: str | None = field(default=None, repr=False)
     _persisted_error: str | None = field(default=None, repr=False)
+    #: 账号池：本轮占用的账号租约（非池模式为 None）。
+    credential_lease: "credential_broker.CredentialLease | None" = None
+    #: 账号池：本轮未拼接前置上下文前的原始提示（首响前换号重试时重建提示用）。
+    raw_prompt: str = ""
+    #: 账号池：本轮用于历史回放的基础历史（首响前换号重试时重建提示用）。
+    base_history: list[dict[str, str]] = field(default_factory=list)
+    #: 记录网关的代理目标（读最近一次上游错误状态 / 摘要供失败分类）。
+    recording_target: "recording_gateway.ProxyTarget | None" = None
 
     def owns_conversation_state(self) -> bool:
         """本轮是否拥有对话级内核状态（会话 id / 窗口 / 压缩时间）的写回权限。
@@ -157,6 +167,8 @@ class PrepareResources:
     invalidation_done: bool = False
     invalidation_conversation_id: str | None = None
     invalidation_session_id: str | None = None
+    #: 账号池：准备阶段已登记的租约 run_id（准备失败 / 取消时必须释放）。
+    credential_lease_run_id: str | None = None
 
 
 class ConfigurationError(Exception):
@@ -326,6 +338,7 @@ def _recording_gateway_binding(
     run: ActiveRun,
     model: str | None,
     run_started_at: datetime | None = None,
+    credential_member_id: str | None = None,
 ) -> GatewayBinding | None:
     """按开关 / 能力 / 网关类型判断是否给本轮启用记录网关；不满足返回 ``None``。
 
@@ -372,6 +385,7 @@ def _recording_gateway_binding(
             # 只有 CLI 内核需要网关补轨迹；API 内核自己的采集已经更完整（防双记）。
             capture_trace=definition.runtime is Runtime.CLI,
             usage_protocol=definition.usage_protocol,
+            credential_member_id=credential_member_id,
         )
     except Exception:  # noqa: BLE001 - 代理注册失败必须回退直连，不能把整轮跑挂
         logger.warning("记录网关注册失败，本轮回退直连（原生解析兜底）", exc_info=True)
@@ -853,6 +867,12 @@ async def _settle_prepare_resources(
     原始异常（或取消）由调用方继续传播。
     """
     status = "cancelled" if cancelled else "error"
+    if resources.credential_lease_run_id:
+        try:
+            await credential_broker.release(resources.credential_lease_run_id)
+        except Exception:  # noqa: BLE001 - 租约释放失败不能掩盖原始异常
+            logger.warning("准备失败收尾释放账号租约失败", exc_info=True)
+        resources.credential_lease_run_id = None
     if (
         not resources.invalidation_done
         and resources.invalidation_conversation_id
@@ -952,6 +972,11 @@ async def _settle_prepared(prepared: PreparedRun) -> None:
             recording_gateway.registry.revoke_run(run.id)
         except Exception:  # noqa: BLE001
             logger.warning("运行收尾吊销记录网关失败", exc_info=True)
+        if prepared.credential_lease is not None:
+            try:
+                await credential_broker.release(prepared.credential_lease.run_id)
+            except Exception:  # noqa: BLE001
+                logger.warning("运行收尾释放账号租约失败", exc_info=True)
         try:
             await _cleanup_managed_files(getattr(prepared, "mcp_cleanup", None))
         except Exception:  # noqa: BLE001
@@ -1067,6 +1092,8 @@ async def _prepare_reserved(
 ) -> PreparedRun:
     regenerate = payload is None
     conversation = await _load(session, Conversation, conversation_id)
+    #: 本轮运行的稳定标识：准备期就要用于账号池租约与日志，落库消息与本轮全程共用同一值。
+    run_id = uuid.uuid4().hex
 
     # —— @ 召唤：这一轮换被召唤的智能体作答，对话归属与会话记忆保持主场 ——————————
     # 召唤轮的三条铁规矩（都在下面逐条落实）：
@@ -1156,6 +1183,31 @@ async def _prepare_reserved(
         force_new=bool(regenerate or reset_requested),
         persist_session=persist_session,
     )
+    # —— 内核账号池：选号 + 申请并发租约（自定义网关 / 池关闭 / 不支持池 → 返回 None）——
+    credential_lease = None
+    try:
+        credential_lease = await credential_broker.acquire(
+            session,
+            definition=definition,
+            gateway=gateway,
+            profile=profile,
+            conversation=None if summon_profile_id else conversation,
+            run_id=run_id,
+            timeout_seconds=get_settings().run_timeout_seconds,
+        )
+    except AccountError as exc:
+        raise ConfigurationError(str(exc)) from None
+    if credential_lease is not None:
+        resources.credential_lease_run_id = credential_lease.run_id
+    # 跨账号会话保护：本轮选中的账号不是该对话的粘性账号 → 失效旧会话 id，改走历史回放。
+    if (
+        not summon_profile_id
+        and persist_session
+        and credential_lease is not None
+        and conversation.credential_member_id
+        and credential_lease.member_id != conversation.credential_member_id
+    ):
+        plan.invalidated = True
     if not summon_profile_id and persist_session and persisted_session_id:
         resources.invalidation_conversation_id = conversation.id
         resources.invalidation_session_id = persisted_session_id
@@ -1245,6 +1297,10 @@ async def _prepare_reserved(
                 mcp_notices=provisional_notices,
             )
             ctx.persisted_session_id = persisted_session_id
+        if credential_lease is not None:
+            # 账号池选号结果注入上下文：runner 据此做隔离物化，绝不覆写全局登录态。
+            ctx.credential_member_id = credential_lease.member_id
+            ctx.credential_slot_ref = credential_lease.slot_ref
         # 原生压缩口径：上限 / 阈值在估算与压缩都算完之后再下发，保证与平台压缩同一份。
         apply_context_policy(ctx, context_settings, conversation if plan.persist_session else None)
         # 适配器据此只预允许任务卡工具（见 Claude Code / CodeBuddy 的权限配置）。
@@ -1345,9 +1401,6 @@ async def _prepare_reserved(
             set_committed_value(conversation, "session_id", None)
             flag_modified(conversation, "session_id")
 
-        # 运行 id 在落库助手消息之前生成：同一条消息要带着 run_id 入库，
-        # 外部 MCP 在运行结束后才能凭 run_id 反查到消息与完整过程。
-        run_id = uuid.uuid4().hex
         assistant_message = Message(
             id=new_id(),
             conversation_id=conversation.id,
@@ -1406,12 +1459,16 @@ async def _prepare_reserved(
                 assistant_message.id,
             )
         # 记录网关（P1，默认 off）：满足条件时把 base_url 指向本机代理、密钥换成一次性 token。
-        _apply_recording_gateway(
-            ctx,
-            _recording_gateway_binding(
-                definition, gateway, profile, conversation, run, ctx.model,
-                run_started_at=assistant_message.created_at,
-            ),
+        gateway_binding = _recording_gateway_binding(
+            definition, gateway, profile, conversation, run, ctx.model,
+            run_started_at=assistant_message.created_at,
+            credential_member_id=credential_lease.member_id if credential_lease else None,
+        )
+        _apply_recording_gateway(ctx, gateway_binding)
+        recording_target = (
+            recording_gateway.registry.resolve(gateway_binding.proxy_token)
+            if gateway_binding is not None and gateway_binding.proxy_token
+            else None
         )
         trace = await _start_trace(
             session,
@@ -1443,6 +1500,10 @@ async def _prepare_reserved(
             mcp_scope=scope,
             mcp_selections=selections,
             mcp_cleanup=cleanup_record,
+            credential_lease=credential_lease,
+            raw_prompt=prompt_text,
+            base_history=history,
+            recording_target=recording_target,
         )
     except BaseException:
         # 收尾统一交给 _prepare_turn 持有的 PrepareResources（回滚主事务后再补写）；
@@ -2017,156 +2078,399 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         _append_log_part(text, "info")
         yield log(text, "info")
 
-    #: 显式持有事件流：消费端被取消时，下面的 finally 要主动 aclose，
-    #: 才能立刻执行 API 内核 `stream()` 的 finally（关 MCP 子进程 / HTTP 连接）。
-    if prepared.remote_device is not None:
-        stream = _remote_stream(prepared)
-    else:
-        stream = stream_run(prepared.definition, prepared.ctx, prepared.run)
-    try:
-        async for event in stream:
-            # 采集是旁路：工具事件在这里统一落轨迹（两条 runtime 汇合后唯一的稳定位置）。
-            if prepared.trace is not None:
-                await prepared.trace.on_event(event)
-            if event.type is EventType.MESSAGE_DELTA and event.text:
-                text_parts.append(event.text)
-                _merge_part(parts, "text", event.text)
-            elif event.type is EventType.THINKING_DELTA and event.text:
-                _merge_part(parts, "thinking", event.text)
-            elif event.type is EventType.TOOL_CALL:
-                now_iso = _now_iso()
-                if event.call_id:
-                    tool_started_at[event.call_id] = time.monotonic()
-                parts.append(
-                    {
-                        "kind": "tool_call",
-                        "id": event.call_id,
-                        "name": event.name,
-                        **(event.payload or {}),
-                        "ts": now_iso,
-                    }
-                )
-            elif event.type is EventType.TOOL_RESULT:
-                now_iso = _now_iso()
-                duration_ms: int | None = None
-                if event.call_id:
-                    started = tool_started_at.pop(event.call_id, None)
-                    if started is not None:
-                        duration_ms = int((time.monotonic() - started) * 1000)
-                result_part: dict[str, Any] = {
-                    "kind": "tool_result",
-                    "id": event.call_id,
-                    "output": event.payload.get("output"),
-                    "is_error": event.payload.get("is_error", False),
-                    "ts": now_iso,
-                }
-                if duration_ms is not None:
-                    result_part["duration_ms"] = duration_ms
-                parts.append(
-                    result_part
-                )
-            elif event.type is EventType.LOG:
-                _append_log_part(
-                    event.text or (event.payload or {}).get("message") or "",
-                    (event.payload or {}).get("level") or "info",
-                )
-            elif event.type is EventType.USAGE:
-                usage_totals.update({k: v for k, v in (event.payload or {}).items() if v is not None})
-            elif event.type is EventType.USAGE_RAW:
-                raw_usage_totals.update(
-                    {k: v for k, v in (event.payload or {}).items() if v is not None}
-                )
-            elif event.type is EventType.CONTEXT_USAGE:
-                # 只记最后一次（最接近当前窗口的占用）；非法值不能污染落库。
-                tokens = (event.payload or {}).get("tokens")
-                if (
-                    isinstance(tokens, (int, float))
-                    and not isinstance(tokens, bool)
-                    and tokens > 0
-                ):
-                    context_tokens = int(tokens)
-                    context_snapshot_at = datetime.now(timezone.utc)
-                    if can_record_native and context_tokens != live_context_written:
-                        # 实时入账：独立会话提交，运行中的面板轮询即可看到原生窗口。
-                        live_context_written = context_tokens
-                        await usage_ledger.record_native_snapshot_isolated(
-                            run_id=prepared.run.id,
-                            source=native_source,
-                            context_tokens=context_tokens,
-                            usage_protocol=native_usage_protocol,
-                            started_at_hint=prepared.assistant_message.created_at,
-                            owner_id=prepared.conversation.owner_id,
-                            conversation_id=prepared.conversation.id,
-                            agent_type_id=prepared.definition.id,
-                            agent_profile_id=prepared.profile.id,
-                            model=prepared.ctx.model or "",
-                            provider=_record_provider(prepared),
-                        )
-            elif event.type is EventType.CONTEXT_WINDOW:
-                # 内核上报的真实上下文窗口（Claude Code effective_window / Codex
-                # modelContextWindow）。上限设为「自动」时平台跟着它走，避免在 200k / 1M
-                # 窗口的内核上仍按 128k 默认值提前压缩。非法值不污染落库。
-                window = (event.payload or {}).get("tokens")
-                if (
-                    isinstance(window, (int, float))
-                    and not isinstance(window, bool)
-                    and window >= 1
-                ):
-                    kernel_window = int(window)
-            elif event.type is EventType.CONTEXT_COMPACTED:
-                # 内核原生压缩（如 Claude Code auto-compact）：旧消息已在内核侧折叠成摘要。
-                # 快照口径必须重置——之前上报的 context_tokens 已不代表压缩后的窗口，
-                # 下一轮估算回落到「按内容估算」档，避免面板拿着旧快照说「已用 150k」。
-                #
-                # 时间戳取**事件到达时刻**（而不是本轮收尾时刻）：失效判定要和快照的
-                # 采集时刻比大小，用收尾时刻会把本轮压缩后重新上报的快照一起误杀。
-                kernel_compacted_at = datetime.now(timezone.utc)
-                # 压缩后的窗口占用若内核有报（post_tokens），它就是最新快照。
-                post = (event.payload or {}).get("post_tokens")
-                if (
-                    isinstance(post, (int, float))
-                    and not isinstance(post, bool)
-                    and post > 0
-                ):
-                    context_tokens = int(post)
-                    context_snapshot_at = datetime.now(timezone.utc)
-                compact_notice = _kernel_compact_notice(event)
-                _append_log_part(compact_notice, "info")
-                yield log(compact_notice, "info")
-            elif event.type is EventType.SESSION:
-                # 只有主场运行才把内核回报的会话 id 写回对话；@ 召唤轮回报的
-                # session_id 属于召唤者自己的一次性会话，写回去会让主场内核下一轮
-                # 拿别人的会话 id 去 resume（直接报错或张冠李戴）。
-                if prepared.owns_conversation_state():
-                    prepared.conversation.session_id = event.payload.get("session_id")
-                    session.add(prepared.conversation)
-            elif event.type is EventType.ERROR:
-                status = "error"
-                # 适配器把错误文案放在事件的 ``text`` 上（``events.error()``）；只有个别
-                # 适配器会额外塞进 payload，所以两处都看，别丢掉真正的原因。
-                error_text = event.text or event.payload.get("message") or "智能体返回了错误"
-                _append_error_part(error_text)
-            elif event.type is EventType.RUN_FINISHED:
-                extra = dict(event.payload or {})
-                if extra.get("status") in ("error", "cancelled"):
-                    status = extra["status"]
+    # —— 账号池：首响应前失败自动切号重试（无副作用红线）——
+    active_lease = prepared.credential_lease
+    last_lease_renew = time.monotonic()
+    exclude_member_ids: set[str] = set()
+    retry_attempt = 0
+    has_side_effects = False
+    terminal_buffer: list[AgentEvent] = []
 
-            yield event
-    except (asyncio.CancelledError, GeneratorExit):
-        status = "cancelled"
-        raise
-    except Exception as exc:  # noqa: BLE001 - 绝不让异常静默地中断整条事件流
-        # 抛出的异常不经过 runner 的事件脱敏。SSE 和消息落库共用同一份安全文案。
-        error_text = scrub(str(exc), prepared.run.secrets) or "智能体运行失败"
-        status = "error"
-        _append_error_part(error_text)
-        yield error(error_text)
-        yield run_finished("error", detail=error_text)
+    def _snapshot_attempt() -> dict[str, Any]:
+        return {
+            "text_parts": list(text_parts),
+            "parts": [dict(part) for part in parts],
+            "usage_totals": dict(usage_totals),
+            "raw_usage_totals": dict(raw_usage_totals),
+            "extra": dict(extra),
+            "status": status,
+            "error_text": error_text,
+            "context_tokens": context_tokens,
+            "context_snapshot_at": context_snapshot_at,
+            "kernel_compacted_at": kernel_compacted_at,
+            "kernel_window": kernel_window,
+            "log_parts_count": log_parts_count,
+            "warn_error_logs_count": warn_error_logs_count,
+            "log_truncated_notice_added": log_truncated_notice_added,
+            "has_side_effects": has_side_effects,
+            "conversation_session_id": prepared.conversation.session_id,
+        }
+
+    def _restore_attempt(snap: dict[str, Any]) -> None:
+        nonlocal text_parts, parts, usage_totals, raw_usage_totals, extra, status, error_text
+        nonlocal context_tokens, context_snapshot_at, kernel_compacted_at, kernel_window
+        nonlocal log_parts_count, warn_error_logs_count, log_truncated_notice_added
+        nonlocal has_side_effects
+        text_parts = snap["text_parts"]
+        parts = snap["parts"]
+        usage_totals = snap["usage_totals"]
+        raw_usage_totals = snap["raw_usage_totals"]
+        extra = snap["extra"]
+        status = snap["status"]
+        error_text = snap["error_text"]
+        context_tokens = snap["context_tokens"]
+        context_snapshot_at = snap["context_snapshot_at"]
+        kernel_compacted_at = snap["kernel_compacted_at"]
+        kernel_window = snap["kernel_window"]
+        log_parts_count = snap["log_parts_count"]
+        warn_error_logs_count = snap["warn_error_logs_count"]
+        log_truncated_notice_added = snap["log_truncated_notice_added"]
+        has_side_effects = snap["has_side_effects"]
+        prepared.conversation.session_id = snap["conversation_session_id"]
+
+    def _rebuild_prompt_for_retry() -> None:
+        """换号重试：清空旧会话 id，按准备阶段的规则用历史回放重建提示。"""
+        ctx = prepared.ctx
+        history = prepared.base_history
+        raw = prepared.raw_prompt
+        ctx.session_id = None
+        if not supports_sessions(prepared.definition, ctx):
+            if not prepared.definition.capabilities.native_system_prompt:
+                ctx.prompt = transcript_prompt(ctx.system_prompt, history, raw)
+                ctx.system_prompt = None
+        else:
+            ctx.prompt = prior_context_prompt(history, raw)
+
+    try:
+        while True:
+            attempt_snapshot = _snapshot_attempt()
+            terminal_buffer = []
+            status = "complete"
+            error_text = None
+            extra = {}
+            attempt_errors: list[str] = []
+            finish_detail: str | None = None
+
+            #: 显式持有事件流：消费端被取消时，下面的 finally 要主动 aclose，
+            #: 才能立刻执行 API 内核 `stream()` 的 finally（关 MCP 子进程 / HTTP 连接）。
+            if prepared.remote_device is not None:
+                stream = _remote_stream(prepared)
+            else:
+                stream = stream_run(prepared.definition, prepared.ctx, prepared.run)
+            try:
+                async for event in stream:
+                    if (
+                        active_lease is not None
+                        and time.monotonic() - last_lease_renew
+                        >= credential_broker.LEASE_RENEW_INTERVAL_SECONDS
+                    ):
+                        last_lease_renew = time.monotonic()
+                        try:
+                            await credential_broker.renew_lease(
+                                active_lease.run_id,
+                                ttl_seconds=active_lease.ttl_seconds,
+                            )
+                        except Exception:  # noqa: BLE001 - 续期失败不中断当前回复
+                            logger.warning("续期账号租约失败", exc_info=True)
+                    # 采集是旁路：工具事件在这里统一落轨迹（两条 runtime 汇合后唯一的稳定位置）。
+                    if prepared.trace is not None:
+                        await prepared.trace.on_event(event)
+                    if event.type is EventType.MESSAGE_DELTA and event.text:
+                        has_side_effects = True
+                        text_parts.append(event.text)
+                        _merge_part(parts, "text", event.text)
+                    elif event.type is EventType.THINKING_DELTA and event.text:
+                        has_side_effects = True
+                        _merge_part(parts, "thinking", event.text)
+                    elif event.type is EventType.TOOL_CALL:
+                        has_side_effects = True
+                        now_iso = _now_iso()
+                        if event.call_id:
+                            tool_started_at[event.call_id] = time.monotonic()
+                        parts.append(
+                            {
+                                "kind": "tool_call",
+                                "id": event.call_id,
+                                "name": event.name,
+                                **(event.payload or {}),
+                                "ts": now_iso,
+                            }
+                        )
+                    elif event.type is EventType.TOOL_RESULT:
+                        now_iso = _now_iso()
+                        duration_ms: int | None = None
+                        if event.call_id:
+                            started = tool_started_at.pop(event.call_id, None)
+                            if started is not None:
+                                duration_ms = int((time.monotonic() - started) * 1000)
+                        result_part: dict[str, Any] = {
+                            "kind": "tool_result",
+                            "id": event.call_id,
+                            "output": event.payload.get("output"),
+                            "is_error": event.payload.get("is_error", False),
+                            "ts": now_iso,
+                        }
+                        if duration_ms is not None:
+                            result_part["duration_ms"] = duration_ms
+                        parts.append(result_part)
+                    elif event.type is EventType.LOG:
+                        _append_log_part(
+                            event.text or (event.payload or {}).get("message") or "",
+                            (event.payload or {}).get("level") or "info",
+                        )
+                    elif event.type is EventType.USAGE:
+                        usage_totals.update(
+                            {k: v for k, v in (event.payload or {}).items() if v is not None}
+                        )
+                    elif event.type is EventType.USAGE_RAW:
+                        raw_usage_totals.update(
+                            {k: v for k, v in (event.payload or {}).items() if v is not None}
+                        )
+                    elif event.type is EventType.CONTEXT_USAGE:
+                        # 只记最后一次（最接近当前窗口的占用）；非法值不能污染落库。
+                        tokens = (event.payload or {}).get("tokens")
+                        if (
+                            isinstance(tokens, (int, float))
+                            and not isinstance(tokens, bool)
+                            and tokens > 0
+                        ):
+                            context_tokens = int(tokens)
+                            context_snapshot_at = datetime.now(timezone.utc)
+                            if can_record_native and context_tokens != live_context_written:
+                                # 实时入账：独立会话提交，运行中的面板轮询即可看到原生窗口。
+                                live_context_written = context_tokens
+                                await usage_ledger.record_native_snapshot_isolated(
+                                    run_id=prepared.run.id,
+                                    source=native_source,
+                                    context_tokens=context_tokens,
+                                    usage_protocol=native_usage_protocol,
+                                    started_at_hint=prepared.assistant_message.created_at,
+                                    owner_id=prepared.conversation.owner_id,
+                                    conversation_id=prepared.conversation.id,
+                                    agent_type_id=prepared.definition.id,
+                                    agent_profile_id=prepared.profile.id,
+                                    model=prepared.ctx.model or "",
+                                    provider=_record_provider(prepared),
+                                    credential_member_id=(
+                                        active_lease.member_id if active_lease is not None else None
+                                    ),
+                                )
+                    elif event.type is EventType.CONTEXT_WINDOW:
+                        # 内核上报的真实上下文窗口（Claude Code effective_window / Codex
+                        # modelContextWindow）。上限设为「自动」时平台跟着它走，避免在 200k / 1M
+                        # 窗口的内核上仍按 128k 默认值提前压缩。非法值不污染落库。
+                        window = (event.payload or {}).get("tokens")
+                        if (
+                            isinstance(window, (int, float))
+                            and not isinstance(window, bool)
+                            and window >= 1
+                        ):
+                            kernel_window = int(window)
+                    elif event.type is EventType.CONTEXT_COMPACTED:
+                        # 内核原生压缩（如 Claude Code auto-compact）：旧消息已在内核侧折叠成摘要。
+                        # 快照口径必须重置——之前上报的 context_tokens 已不代表压缩后的窗口，
+                        # 下一轮估算回落到「按内容估算」档，避免面板拿着旧快照说「已用 150k」。
+                        #
+                        # 时间戳取**事件到达时刻**（而不是本轮收尾时刻）：失效判定要和快照的
+                        # 采集时刻比大小，用收尾时刻会把本轮压缩后重新上报的快照一起误杀。
+                        kernel_compacted_at = datetime.now(timezone.utc)
+                        # 压缩后的窗口占用若内核有报（post_tokens），它就是最新快照。
+                        post = (event.payload or {}).get("post_tokens")
+                        if (
+                            isinstance(post, (int, float))
+                            and not isinstance(post, bool)
+                            and post > 0
+                        ):
+                            context_tokens = int(post)
+                            context_snapshot_at = datetime.now(timezone.utc)
+                        compact_notice = _kernel_compact_notice(event)
+                        _append_log_part(compact_notice, "info")
+                        yield log(compact_notice, "info")
+                    elif event.type is EventType.SESSION:
+                        # 只有主场运行才把内核回报的会话 id 写回对话；@ 召唤轮回报的
+                        # session_id 属于召唤者自己的一次性会话，写回去会让主场内核下一轮
+                        # 拿别人的会话 id 去 resume（直接报错或张冠李戴）。
+                        if prepared.owns_conversation_state():
+                            prepared.conversation.session_id = event.payload.get("session_id")
+                            session.add(prepared.conversation)
+                    elif event.type is EventType.ERROR:
+                        status = "error"
+                        # 适配器把错误文案放在事件的 ``text`` 上（``events.error()``）；只有个别
+                        # 适配器会额外塞进 payload，所以两处都看，别丢掉真正的原因。
+                        error_text = event.text or event.payload.get("message") or "智能体返回了错误"
+                        attempt_errors.append(error_text)
+                        _append_error_part(error_text)
+                        terminal_buffer.append(event)
+                        continue
+                    elif event.type is EventType.RUN_FINISHED:
+                        extra = dict(event.payload or {})
+                        if extra.get("status") in ("error", "cancelled"):
+                            status = extra["status"]
+                        if extra.get("detail"):
+                            finish_detail = str(extra.get("detail"))
+                        terminal_buffer.append(event)
+                        continue
+
+                    yield event
+            except (asyncio.CancelledError, GeneratorExit):
+                status = "cancelled"
+                raise
+            except Exception as exc:  # noqa: BLE001 - 绝不让异常静默地中断整条事件流
+                # 抛出的异常不经过 runner 的事件脱敏。SSE 和消息落库共用同一份安全文案。
+                error_text = scrub(str(exc), prepared.run.secrets) or "智能体运行失败"
+                status = "error"
+                attempt_errors.append(error_text)
+                _append_error_part(error_text)
+                terminal_buffer.extend(
+                    [error(error_text), run_finished("error", detail=error_text)]
+                )
+            finally:
+                with contextlib.suppress(Exception):
+                    await stream.aclose()
+
+            # —— 首响应前失败转移判定（额度 / 登录失效）——
+            if status == "error" and active_lease is not None:
+                gw_target = prepared.recording_target
+                gw_status = getattr(gw_target, "last_error_status", None)
+                gw_preview = getattr(gw_target, "last_error_preview", None)
+                combined = "\n".join(
+                    [*attempt_errors, finish_detail or "", gw_preview or ""]
+                ).strip()
+                try:
+                    failure = active_lease.provider.classify_failure(
+                        combined, status_code=gw_status
+                    )
+                except Exception:  # noqa: BLE001 - 分类失败按普通错误透传
+                    failure = None
+                    logger.warning("账号失败分类异常，不自动重试", exc_info=True)
+                if failure is not None:
+                    # 落库冻结 / 停用（独立短会话，不受主事务影响）
+                    try:
+                        async with SessionLocal() as mark_session:
+                            if failure.kind == "quota":
+                                await credential_broker.freeze_member(
+                                    mark_session,
+                                    active_lease.type_id,
+                                    active_lease.member_id,
+                                    duration_seconds=active_lease.freeze_seconds,
+                                    reason=failure.reason,
+                                    secrets=prepared.run.secrets,
+                                )
+                            else:
+                                await credential_broker.disable_member(
+                                    mark_session,
+                                    active_lease.type_id,
+                                    active_lease.member_id,
+                                    reason=failure.reason,
+                                    secrets=prepared.run.secrets,
+                                )
+                    except Exception:  # noqa: BLE001 - 标记失败不改变本轮错误透传
+                        logger.warning("记录账号失败状态失败", exc_info=True)
+
+                    can_retry = bool(
+                        not has_side_effects
+                        and active_lease.auto_retry_on_quota
+                        and retry_attempt < active_lease.max_retries
+                        and not prepared.run.cancel_event.is_set()
+                        and not prepared.profile.account_id
+                    )
+                    if can_retry:
+                        old_lease = active_lease
+                        old_label = old_lease.label
+                        exclude_member_ids.add(old_lease.member_id)
+                        try:
+                            await credential_broker.release(old_lease.run_id)
+                        except Exception:  # noqa: BLE001
+                            logger.warning("释放旧账号租约失败", exc_info=True)
+                        next_lease = None
+                        acquire_error: str | None = None
+                        try:
+                            async with SessionLocal() as next_session:
+                                next_lease = await credential_broker.acquire(
+                                    next_session,
+                                    definition=prepared.definition,
+                                    gateway=prepared.gateway,
+                                    profile=prepared.profile,
+                                    conversation=(
+                                        prepared.conversation
+                                        if prepared.owns_conversation_state()
+                                        else None
+                                    ),
+                                    run_id=f"{prepared.run.id}:r{retry_attempt + 1}",
+                                    exclude_member_ids=exclude_member_ids,
+                                    timeout_seconds=resolve_timeout_limit(prepared.run),
+                                )
+                        except AccountError as exc:
+                            acquire_error = str(exc)
+                        if next_lease is not None:
+                            active_lease = next_lease
+                            last_lease_renew = time.monotonic()
+                            retry_attempt += 1
+                            prepared.credential_lease = next_lease
+                            prepared.ctx.credential_member_id = next_lease.member_id
+                            prepared.ctx.credential_slot_ref = next_lease.slot_ref
+                            prepared.ctx.credential_env = {}
+                            prepared.ctx.credential_base_sha256 = None
+                            _restore_attempt(attempt_snapshot)
+                            status = "complete"
+                            error_text = None
+                            _rebuild_prompt_for_retry()
+                            # 刷新记录网关绑定前先吊销旧令牌，避免旧代理目标残留
+                            old_target = prepared.recording_target
+                            if old_target is not None and getattr(old_target, "token", None):
+                                recording_gateway.registry.revoke(old_target.token)
+                            # 刷新记录网关绑定，使其指向新账号成员
+                            new_binding = _recording_gateway_binding(
+                                prepared.definition,
+                                prepared.gateway,
+                                prepared.profile,
+                                prepared.conversation,
+                                prepared.run,
+                                prepared.ctx.model,
+                                run_started_at=prepared.assistant_message.created_at,
+                                credential_member_id=next_lease.member_id,
+                            )
+                            _apply_recording_gateway(prepared.ctx, new_binding)
+                            prepared.recording_target = (
+                                recording_gateway.registry.resolve(new_binding.proxy_token)
+                                if new_binding is not None and new_binding.proxy_token
+                                else None
+                            )
+                            if failure.kind == "quota":
+                                hours = active_lease.freeze_seconds / 3600
+                                notice = (
+                                    f"账号「{old_label}」{failure.reason}（已冻结 {hours:g} 小时），"
+                                    f"已自动切换至「{next_lease.label}」重试"
+                                )
+                            else:
+                                notice = (
+                                    f"账号「{old_label}」{failure.reason}，"
+                                    f"已自动切换至「{next_lease.label}」重试"
+                                )
+                            notice = _framework_event_text(prepared, notice)
+                            _append_log_part(notice, "warn")
+                            yield log(notice, "warn")
+                            continue
+                        # 无法切到下一个账号：回滚 attempt 残留错误，只保留清晰的汇总错误
+                        if acquire_error:
+                            _restore_attempt(attempt_snapshot)
+                            status = "error"
+                            error_text = acquire_error
+                            _append_error_part(acquire_error)
+                            terminal_buffer = [
+                                error(acquire_error),
+                                run_finished("error", detail=acquire_error),
+                            ]
+            for buffered in terminal_buffer:
+                yield buffered
+            break
     finally:
-        # 先把事件流关掉（正常结束是空操作）：取消 / 客户端断连时也要让内核的
-        # finally 执行，别把 MCP 子进程留成孤儿（铁律 10）。
-        with contextlib.suppress(Exception):
-            await stream.aclose()
+        # 账号池租约：事件流已结束，先释放（幂等，主事务回滚也不影响）。
+        if active_lease is not None:
+            try:
+                await credential_broker.release(active_lease.run_id)
+            except Exception:  # noqa: BLE001
+                logger.warning("释放账号租约失败", exc_info=True)
         # —— 计量收尾：记录网关优先、原生兜底、互斥不双记（计划 §5.2 / §5.5） ——
         # 网关在自己的会话里写账本，可能比内核退出晚几十毫秒：短暂等一下再判权。
         authority = "none"
@@ -2224,6 +2528,9 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                     agent_profile_id=prepared.profile.id,
                     model=(prepared.ctx.model if prepared.ctx else "") or "",
                     provider=_record_provider(prepared),
+                    credential_member_id=(
+                        active_lease.member_id if active_lease is not None else None
+                    ),
                 )
 
         # 本轮结束：吊销代理 token（在途代理请求已持有目标对象，不受影响）。
@@ -2270,6 +2577,9 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
             if kernel_window is not None:
                 # 内核窗口（模型真正的上限）：落库后「自动」模式下限跟随它。
                 prepared.conversation.context_kernel_window_tokens = kernel_window
+            if status == "complete" and active_lease is not None:
+                # 成功提交后确立 / 更新同会话粘性账号。
+                prepared.conversation.credential_member_id = active_lease.member_id
         prepared.conversation.updated_at = datetime.now(timezone.utc)
         # 远端那条对话的 id：记下来，下一轮转发时带回去就能续上远端的历史与内核会话。
         if prepared.remote_state is not None and prepared.remote_state.conversation_id:
@@ -2316,6 +2626,11 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         # 回复事务已提交成功：记录落库结果，供后台入口发布与之匹配的成功终态。
         prepared._persisted_status = status
         prepared._persisted_error = error_text
+        if status == "complete" and active_lease is not None:
+            try:
+                await credential_broker.record_success(active_lease.member_id)
+            except Exception:  # noqa: BLE001 - 计数失败不影响本轮成功落库
+                logger.warning("记录账号成功计数失败", exc_info=True)
         # 任务进度卡片只在「消息已提交 + 本轮成功结束 + 主场运行」时应用。
         # 卡片写入内部吞异常（独立会话），绝不影响上面的消息落库。
         #

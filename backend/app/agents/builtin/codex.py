@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,6 +12,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ..base import (
+    AccountFailure,
+    AccountMount,
     AgentContext,
     AgentDefinition,
     AgentRun,
@@ -58,10 +62,13 @@ from ..skills import (
 from ..metering import PROTOCOL_OPENAI_RESPONSES
 #: 账号槽位（平台侧多账号）：Codex 自己只有一份登录态，槽位负责存档 / 切换。
 from .codex_accounts import (
+    _write_bytes_atomic as _write_private_bytes,
     activate as _activate_saved_account,
     active_account,
+    capture_slot_bytes,
     list_saved,
     read_live_auth,
+    read_slot_bytes,
     remove as _remove_saved_account,
 )
 from .util import (
@@ -75,6 +82,9 @@ from .util import (
     truthy,
     workspace_only,
 )
+
+
+logger = logging.getLogger("coda")
 
 
 #: Codex 的登录态与配置文件名；隔离运行时要一并带过去，否则会丢登录或丢自定义供应商。
@@ -118,6 +128,78 @@ def _live_auth_valid(blos: bytes) -> bool:
     except (UnicodeDecodeError, ValueError):
         return False
     return isinstance(data, dict) and isinstance(data.get("tokens"), dict)
+
+
+class CodexAccountProvider:
+    """Codex 的账号池隔离挂载：写入隔离 ``CODEX_HOME``、CAS 回写与报错分类。"""
+
+    def list_accounts(self) -> list[RuntimeAccount]:
+        try:
+            saved = list_saved()
+        except (RuntimeError, OSError):
+            return []
+        return [
+            RuntimeAccount(
+                id=str(item["id"]),
+                label=str(item.get("label") or item["id"]),
+                detail=item.get("detail"),
+                active=bool(item.get("active")),
+            )
+            for item in saved
+        ]
+
+    def materialize(
+        self, account_id: str, *, run_dir: Path, home_dir: Path | None
+    ) -> AccountMount:
+        blob, base_sha = read_slot_bytes(account_id)
+        target_home = Path(home_dir) if home_dir else (run_dir / "codex-home")
+        target_home.mkdir(parents=True, exist_ok=True)
+        if home_dir is None:
+            # 没有现成隔离目录时，带一份当前配置过去（登录态由下面的 auth.json 决定）。
+            src_config = codex_home() / "config.toml"
+            if src_config.is_file():
+                try:
+                    shutil.copyfile(src_config, target_home / "config.toml")
+                except OSError:
+                    pass
+        # 原子写（0600）覆盖 skill_mount 可能带入的全局旧 auth.json。
+        _write_private_bytes(target_home / "auth.json", blob)
+        return AccountMount(env={"CODEX_HOME": str(target_home)}, base_sha256=base_sha)
+
+    def capture(
+        self,
+        account_id: str,
+        *,
+        run_dir: Path,
+        home_dir: Path | None,
+        base_sha256: str | None,
+    ) -> None:
+        target_home = Path(home_dir) if home_dir else (run_dir / "codex-home")
+        try:
+            capture_slot_bytes(account_id, target_home / "auth.json", base_sha256)
+        except Exception:  # noqa: BLE001 - 回写失败只告警，绝不打断用户响应
+            logger.warning("Codex 账号凭据回写失败（不影响本次运行结果）", exc_info=True)
+
+    def classify_failure(
+        self, text: str, *, status_code: int | None = None
+    ) -> AccountFailure | None:
+        lowered = (text or "").lower()
+        if status_code == 429 or re.search(
+            r"usage_limit_reached|rate_limit_exceeded|insufficient_quota|quota.*exceeded"
+            r"|usage limit|too many requests",
+            lowered,
+        ):
+            return AccountFailure(kind="quota", reason="额度已用尽或触发限流")
+        if status_code in (401, 403) or re.search(
+            r"invalid_token|refresh_token_reused|token.*expired|unauthorized"
+            r"|authentication.*failed|not logged in",
+            lowered,
+        ):
+            return AccountFailure(kind="auth", reason="登录态失效，请重新登录")
+        return None
+
+
+_CODEX_ACCOUNT_PROVIDER = CodexAccountProvider()
 
 
 @register_agent
@@ -381,6 +463,10 @@ class CodexAgent(AgentDefinition):
     def remove_account(self, account_id: str) -> None:
         """删除一个已保存的 Codex 账号槽位（不影响当前正在用的登录态）。"""
         _remove_saved_account(account_id)
+
+    def account_provider(self):
+        """返回 Codex 的账号池隔离挂载实现。"""
+        return _CODEX_ACCOUNT_PROVIDER
 
     # -- 构造启动命令 --------------------------------------------------------
 

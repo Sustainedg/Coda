@@ -266,8 +266,11 @@ async def forward_and_record(
                 secrets=secrets,
                 duration_ms=gateway.elapsed_ms(started),
             )
+        safe_raw = _scrub_secrets(raw, secrets)
+        target.last_error_status = status_code
+        target.last_error_preview = safe_raw[:500].decode("utf-8", "ignore")
         return Response(
-            content=_scrub_secrets(raw, secrets),
+            content=safe_raw,
             status_code=status_code,
             media_type=media_type,
             headers=response_headers,

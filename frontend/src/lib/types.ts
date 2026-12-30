@@ -75,6 +75,31 @@ export interface RuntimeAccount {
   detail?: string | null
   /** 是否是当前正在使用的账号 */
   active: boolean
+  /** 账号池成员 id（非池模式 / 未入池时为空） */
+  member_id?: string | null
+  /** 管理员拖拽排序顺位（越小越靠前） */
+  sort_order?: number
+  /** 是否启用 */
+  enabled?: boolean
+  /** 账号状态：可用 / 冻结中 / 已停用 */
+  status?: 'ready' | 'frozen' | 'disabled'
+  frozen_at?: string | null
+  frozen_until?: string | null
+  freeze_reason?: string | null
+  /** 当前活跃并发租约数 */
+  active_leases?: number
+  last_used_at?: string | null
+}
+
+/** 内核账号轮询策略配置。 */
+export interface KernelAccountPool {
+  enabled: boolean
+  strategy: string
+  sticky: boolean
+  max_concurrent_per_member: number
+  freeze_seconds: number
+  auto_retry_on_quota: boolean
+  max_retries: number
 }
 
 /** 账号型内核的登录状态（二维码登录 / OAuth）。 */
@@ -87,6 +112,8 @@ export interface RuntimeAuth {
   account?: string | null
   /** 已保存的账号；null / 缺省表示该内核不支持多账号切换 */
   accounts?: RuntimeAccount[] | null
+  /** 账号池轮询配置；null / 缺省表示未开启或内核不支持 */
+  pool?: KernelAccountPool | null
 }
 
 export interface RuntimeProvisioning {
@@ -136,6 +163,10 @@ export interface AgentRuntime {
    * （平台代跑不了），但登录状态照样值得展示。
    */
   auth_supported?: boolean
+  /** 是否支持多账号切换 */
+  supports_accounts?: boolean
+  /** 是否支持内核账号池轮询 */
+  supports_account_pool?: boolean
   provisioning: RuntimeProvisioning
   /**
    * 「检查更新」的缓存结果（后端定时补测写进 runtime_status 表）。

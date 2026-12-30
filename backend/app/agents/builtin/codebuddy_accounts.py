@@ -24,6 +24,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -48,6 +49,15 @@ _OTHER_PRODUCT_PREFIXES = ("workbuddy-",)
 _ACCOUNTS_DIRNAME = "platform-accounts"
 _INDEX_FILE = "index.json"
 _INDEX_VERSION = 1
+
+#: 槽位级进程锁：并发运行的多个会话回写同一槽位时串行化，避免旧值覆盖新值。
+_slot_locks_guard = threading.Lock()
+_slot_locks: dict[str, threading.Lock] = {}
+
+
+def _slot_lock(account_id: str) -> threading.Lock:
+    with _slot_locks_guard:
+        return _slot_locks.setdefault(account_id, threading.Lock())
 
 
 # --------------------------------------------------------------------------- 路径
@@ -278,6 +288,8 @@ def snapshot_live(account: dict[str, Any] | None) -> str | None:
     entry = {
         **meta,
         "file": slot_file,
+        # 记录该槽位对应的内核 session 文件名：隔离运行时要把 bytes 写回同名 auth 文件。
+        "auth_file": live.name,
         "sha256": hashlib.sha256(blob).hexdigest(),
     }
     others = [item for item in index["accounts"] if item.get("id") != meta["id"]]
@@ -372,3 +384,59 @@ def remove(account_id: str) -> None:
         raise RuntimeError(f"无法删除账号槽位（{exc}），请检查文件权限") from exc
     index["accounts"] = [item for item in index["accounts"] if item.get("id") != account_id]
     save_index(index)
+
+
+# --------------------------------------------------------------------------- 隔离物化 / CAS 回写（账号池用）
+
+
+def read_slot_bytes(account_id: str) -> tuple[bytes, str, str]:
+    """读槽位 session 原始字节、sha256 与内核 session 文件名。
+
+    缺失 / 损坏抛 ``KeyError``；旧索引缺 ``auth_file`` 时回退到 ``live_file`` 或默认名。
+    """
+    index = load_index()
+    entry = next((item for item in index["accounts"] if item.get("id") == account_id), None)
+    if entry is None:
+        raise KeyError(account_id)
+    slot = accounts_root() / str(entry.get("file") or "")
+    try:
+        blob = slot.read_bytes()
+    except OSError as exc:
+        raise KeyError(account_id) from exc
+    if not blob:
+        raise KeyError(account_id)
+    auth_file = str(entry.get("auth_file") or index.get("live_file") or "default.info")
+    return blob, hashlib.sha256(blob).hexdigest(), auth_file
+
+
+def capture_slot_bytes(account_id: str, candidate_path: Path, base_sha256: str | None) -> bool:
+    """把本次运行刷新过的 session 按 CAS 规则回写槽位；返回是否真的写回。"""
+    try:
+        blob = Path(candidate_path).read_bytes()
+    except OSError:
+        return False
+    if not blob:
+        return False
+    new_sha = hashlib.sha256(blob).hexdigest()
+    if base_sha256 and new_sha == base_sha256:
+        return False
+
+    with _slot_lock(account_id):
+        index = load_index()
+        entry = next((item for item in index["accounts"] if item.get("id") == account_id), None)
+        if entry is None:
+            return False
+        slot = accounts_root() / str(entry.get("file") or "")
+        if not slot.parent.is_dir():
+            return False
+        try:
+            _write_bytes_atomic(slot, blob)
+        except OSError:
+            return False
+        entry["sha256"] = new_sha
+        entry["saved_at"] = time.time()
+        try:
+            save_index(index)
+        except OSError:
+            pass
+        return True

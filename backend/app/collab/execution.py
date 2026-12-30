@@ -12,8 +12,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -21,10 +23,13 @@ from typing import Any, AsyncIterator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..agents import AgentContext, AgentDefinition, get_agent
-from ..agents.events import AgentEvent
+from ..agents.events import AgentEvent, error, log, run_finished
+from ..db import SessionLocal
 from ..models import AgentProfile, Gateway, new_id
 from ..persona import compose_system_prompt
 from ..runtime.credentials import decrypt_for_profile
+from ..runtime import credential_broker
+from ..runtime.accounts import AccountError
 from ..runtime.gateway import bind_gateway
 from ..runtime.kernel_network import resolve as resolve_network
 from ..runtime.manager import ActiveRun
@@ -75,6 +80,10 @@ class PreparedStep:
     audit_root: str | None = None
     #: 本轮含密 MCP 产物的清理记录（协作由 PreparedStep 持有，见实施手册 T07/T14）。
     cleanup: mcp_secrets.CleanupRecord | None = None
+    #: 账号池：本轮租约的基础 run_id（非池模式为 None）。
+    lease_run_id: str | None = None
+    #: 账号池：本轮占用的账号租约（非池模式为 None）。
+    credential_lease: Any = None
 
 
 class StepRegistry:
@@ -264,6 +273,8 @@ class ResolvedProfile:
     #: 本轮 MCP 执行范围（只由后端构造）与已解析的无密选择；步骤 / 聊天共用同一份。
     mcp_scope: McpScope | None = None
     selections: list[McpSelection] | None = None
+    #: 解析出的网关模型行（账号池判定「自定义网关」用；未选为 None）。
+    gateway_model: Gateway | None = None
 
 
 async def _resolve_profile(
@@ -337,6 +348,7 @@ async def _resolve_profile(
         identity_allowed=identity_allowed,
         mcp_scope=mcp_scope,
         selections=selections,
+        gateway_model=gateway_row,
     )
 
 
@@ -520,6 +532,8 @@ async def prepare_step(
     scope = resolved.mcp_scope
     assert scope is not None
     cleanup = mcp_secrets.CleanupRecord(execution_id=scope.execution_id)
+    lease = None
+    lease_run_id = new_id()
     try:
         ctx, warnings = await _build_context(
             session,
@@ -535,8 +549,29 @@ async def prepare_step(
                 else None
             ),
         )
+        # 账号池：协作步骤是无状态独立会话，按「新会话队首 + 并发上限溢出」分配账号。
+        try:
+            lease = await credential_broker.acquire(
+                session,
+                definition=resolved.definition,
+                gateway=resolved.gateway_model,
+                profile=resolved.profile,
+                conversation=None,
+                run_id=lease_run_id,
+                timeout_seconds=_runner_step_timeout(budget.step_timeout_seconds),
+            )
+        except AccountError as exc:
+            raise StepError(str(exc)) from None
+        if lease is not None:
+            ctx.credential_member_id = lease.member_id
+            ctx.credential_slot_ref = lease.slot_ref
     except BaseException:
         await release_prepared_record(cleanup)
+        if lease is not None:
+            try:
+                await credential_broker.release(lease.run_id)
+            except Exception:  # noqa: BLE001
+                logger.warning("准备失败收尾释放协作账号租约失败", exc_info=True)
         raise
 
     prepared = PreparedStep(
@@ -548,6 +583,8 @@ async def prepare_step(
         step_timeout_seconds=_runner_step_timeout(budget.step_timeout_seconds),
         warnings=warnings,
         cleanup=cleanup,
+        lease_run_id=lease_run_id if lease is not None else None,
+        credential_lease=lease,
     )
     if resolved.scope is not WorkspaceScope.WRITE:
         prepared.audit_root = resolved.cwd
@@ -575,6 +612,8 @@ async def prepare_chat(
     scope = resolved.mcp_scope
     assert scope is not None
     cleanup = mcp_secrets.CleanupRecord(execution_id=scope.execution_id)
+    lease = None
+    lease_run_id = new_id()
     try:
         ctx, warnings = await _build_context(
             session,
@@ -590,8 +629,28 @@ async def prepare_chat(
                 else None
             ),
         )
+        try:
+            lease = await credential_broker.acquire(
+                session,
+                definition=resolved.definition,
+                gateway=resolved.gateway_model,
+                profile=resolved.profile,
+                conversation=None,
+                run_id=lease_run_id,
+                timeout_seconds=_runner_step_timeout(budget.step_timeout_seconds),
+            )
+        except AccountError as exc:
+            raise StepError(str(exc)) from None
+        if lease is not None:
+            ctx.credential_member_id = lease.member_id
+            ctx.credential_slot_ref = lease.slot_ref
     except BaseException:
         await release_prepared_record(cleanup)
+        if lease is not None:
+            try:
+                await credential_broker.release(lease.run_id)
+            except Exception:  # noqa: BLE001
+                logger.warning("准备失败收尾释放协作账号租约失败", exc_info=True)
         raise
     return PreparedStep(
         profile=resolved.profile,
@@ -604,6 +663,8 @@ async def prepare_chat(
         ),
         warnings=warnings,
         cleanup=cleanup,
+        lease_run_id=lease_run_id if lease is not None else None,
+        credential_lease=lease,
     )
 
 
@@ -614,10 +675,163 @@ async def stream_step(prepared: PreparedStep, handle: ActiveRun) -> AsyncIterato
     正在跑的这一步按它开跑时的值算。
     """
     handle.timeout_seconds = prepared.step_timeout_seconds
+    active_lease = prepared.credential_lease
+    last_lease_renew = time.monotonic()
+    exclude_member_ids: set[str] = set()
+    retry_attempt = 0
+    has_side_effects = False
+    lease_base = prepared.lease_run_id or (
+        active_lease.run_id if active_lease is not None else ""
+    )
     try:
-        async for event in stream_run(prepared.definition, prepared.ctx, handle):
-            yield event
+        while True:
+            terminal_buffer: list[AgentEvent] = []
+            status = "complete"
+            attempt_errors: list[str] = []
+            finish_detail: str | None = None
+            try:
+                async for event in stream_run(prepared.definition, prepared.ctx, handle):
+                    if (
+                        active_lease is not None
+                        and time.monotonic() - last_lease_renew
+                        >= credential_broker.LEASE_RENEW_INTERVAL_SECONDS
+                    ):
+                        last_lease_renew = time.monotonic()
+                        try:
+                            await credential_broker.renew_lease(
+                                active_lease.run_id,
+                                ttl_seconds=active_lease.ttl_seconds,
+                            )
+                        except Exception:  # noqa: BLE001 - 续期失败不中断当前步骤
+                            logger.warning("续期协作账号租约失败", exc_info=True)
+                    kind = event.type.value
+                    if kind == "message.delta" and event.text:
+                        has_side_effects = True
+                    elif kind == "thinking.delta" and event.text:
+                        has_side_effects = True
+                    elif kind == "tool.call":
+                        has_side_effects = True
+                    elif kind == "error":
+                        status = "error"
+                        attempt_errors.append(
+                            event.text or event.payload.get("message") or "智能体返回了错误"
+                        )
+                        terminal_buffer.append(event)
+                        continue
+                    elif kind == "run.finished":
+                        extra = dict(event.payload or {})
+                        if extra.get("status") in ("error", "cancelled"):
+                            status = extra["status"]
+                        if extra.get("detail"):
+                            finish_detail = str(extra.get("detail"))
+                        terminal_buffer.append(event)
+                        continue
+                    yield event
+            except (asyncio.CancelledError, GeneratorExit):
+                raise
+            except Exception as exc:  # noqa: BLE001 - 显式暴露错误，不静默中断
+                status = "error"
+                message = str(exc)
+                attempt_errors.append(message)
+                terminal_buffer = [error(message), run_finished("error", detail=message)]
+
+            # —— 首响应前失败转移（额度 / 登录失效）——
+            if status == "error" and active_lease is not None:
+                combined = "\n".join([*attempt_errors, finish_detail or ""]).strip()
+                try:
+                    failure = active_lease.provider.classify_failure(combined)
+                except Exception:  # noqa: BLE001
+                    failure = None
+                    logger.warning("协作账号失败分类异常，不自动重试", exc_info=True)
+                if failure is not None:
+                    try:
+                        async with SessionLocal() as mark_session:
+                            if failure.kind == "quota":
+                                await credential_broker.freeze_member(
+                                    mark_session,
+                                    active_lease.type_id,
+                                    active_lease.member_id,
+                                    duration_seconds=active_lease.freeze_seconds,
+                                    reason=failure.reason,
+                                )
+                            else:
+                                await credential_broker.disable_member(
+                                    mark_session,
+                                    active_lease.type_id,
+                                    active_lease.member_id,
+                                    reason=failure.reason,
+                                )
+                    except Exception:  # noqa: BLE001
+                        logger.warning("记录协作账号失败状态失败", exc_info=True)
+                    can_retry = bool(
+                        not has_side_effects
+                        and active_lease.auto_retry_on_quota
+                        and retry_attempt < active_lease.max_retries
+                        and not handle.cancel_event.is_set()
+                        and not prepared.profile.account_id
+                    )
+                    if can_retry:
+                        old_lease = active_lease
+                        old_label = old_lease.label
+                        exclude_member_ids.add(old_lease.member_id)
+                        try:
+                            await credential_broker.release(old_lease.run_id)
+                        except Exception:  # noqa: BLE001
+                            logger.warning("释放旧协作账号租约失败", exc_info=True)
+                        next_lease = None
+                        acquire_error: str | None = None
+                        try:
+                            async with SessionLocal() as next_session:
+                                next_lease = await credential_broker.acquire(
+                                    next_session,
+                                    definition=prepared.definition,
+                                    gateway=None,
+                                    profile=prepared.profile,
+                                    conversation=None,
+                                    run_id=f"{lease_base}:r{retry_attempt + 1}",
+                                    exclude_member_ids=exclude_member_ids,
+                                    timeout_seconds=prepared.step_timeout_seconds,
+                                )
+                        except AccountError as exc:
+                            acquire_error = str(exc)
+                        if next_lease is not None:
+                            active_lease = next_lease
+                            last_lease_renew = time.monotonic()
+                            retry_attempt += 1
+                            prepared.credential_lease = next_lease
+                            prepared.ctx.credential_member_id = next_lease.member_id
+                            prepared.ctx.credential_slot_ref = next_lease.slot_ref
+                            prepared.ctx.credential_env = {}
+                            prepared.ctx.credential_base_sha256 = None
+                            # 协作步骤本就是无状态新会话：清空会话 id 即可，提示词不变。
+                            prepared.ctx.session_id = None
+                            notice = (
+                                f"账号「{old_label}」{failure.reason}，"
+                                f"已自动切换至「{next_lease.label}」重试"
+                            )
+                            yield log(notice, "warn")
+                            continue
+                        if acquire_error:
+                            terminal_buffer = [
+                                error(acquire_error),
+                                run_finished("error", detail=acquire_error),
+                            ]
+            if status == "complete" and active_lease is not None:
+                try:
+                    await credential_broker.record_success(active_lease.member_id)
+                except Exception:  # noqa: BLE001 - 计数失败不影响本轮成功
+                    logger.warning("记录协作账号成功计数失败", exc_info=True)
+            for buffered in terminal_buffer:
+                yield buffered
+            break
     finally:
+        if active_lease is not None:
+            try:
+                await credential_broker.release(active_lease.run_id)
+            except Exception:  # noqa: BLE001
+                logger.warning("释放协作账号租约失败", exc_info=True)
+            if prepared.credential_lease is active_lease:
+                prepared.credential_lease = None
         # 正常结束 / 异常 / 取消都清理本轮的含密 MCP 产物（幂等；只删登记过的文件）。
         await release_prepared(prepared)
 
@@ -644,7 +858,14 @@ async def release_prepared_record(record: mcp_secrets.CleanupRecord | None) -> N
 
 
 async def release_prepared(prepared: PreparedStep) -> None:
-    """释放一次已准备好的步骤（清理含密产物）。"""
+    """释放一次已准备好的步骤（释放未开跑的账号租约 + 清理含密产物）。"""
+    if prepared.credential_lease is not None:
+        lease_run_id = prepared.credential_lease.run_id
+        prepared.credential_lease = None
+        try:
+            await credential_broker.release(lease_run_id)
+        except Exception:  # noqa: BLE001 - 释放失败不覆盖原异常或取消
+            logger.warning("释放协作账号租约失败", exc_info=True)
     await release_prepared_record(prepared.cleanup)
 
 

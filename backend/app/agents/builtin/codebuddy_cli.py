@@ -21,6 +21,7 @@ CodeBuddy Code 是 Claude Code 家族的 headless 内核：``-p --output-format 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -30,6 +31,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ..base import (
+    AccountFailure,
+    AccountMount,
     AgentContext,
     AgentDefinition,
     AgentRun,
@@ -79,11 +82,14 @@ from ..metering import PROTOCOL_ANTHROPIC
 #: 账号槽位（平台侧多账号）：登录态文件是单账号的，槽位负责存档 / 切换。
 #: ``auth_store_dir`` 从这里再导出，测试与文档都按这个入口找。
 from .codebuddy_accounts import (
+    _write_bytes_atomic as _write_private_bytes,
     activate as _activate_saved_account,
     auth_store_dir,
+    capture_slot_bytes,
     is_logged_out,
     list_saved,
     read_live_auth,
+    read_slot_bytes,
     remove as _remove_saved_account,
 )
 from .util import (
@@ -95,6 +101,9 @@ from .util import (
     npm_prepare_argv,
     truthy,
 )
+
+
+logger = logging.getLogger("coda")
 
 
 #: ``compact_boundary`` 事件里 ``compact_metadata`` 的字段白名单（与 Claude Code 同一套
@@ -313,6 +322,119 @@ _TASK_STATUS = {
     "complete": "completed",
     "done": "completed",
 }
+
+
+#: 隔离 fake HOME 时要软链的真实家目录白名单（开发工具配置 / 可执行路径）。
+#: **绝不链**任何 ``CodeBuddyExtension`` 数据子树：那里面是登录态本体。
+_FAKE_HOME_WHITELIST = (
+    ".gitconfig",
+    ".gitignore_global",
+    ".ssh",
+    ".npmrc",
+    ".yarnrc",
+    ".cargo",
+    ".rustup",
+    ".nvm",
+    ".pyenv",
+    ".local/bin",
+    ".config/git",
+)
+
+
+def _populate_fake_home(real_home: Path, fake_home: Path) -> None:
+    """在 fake HOME 下为常见开发工具配置建符号链接；链接失败只跳过该项。"""
+    for relative in _FAKE_HOME_WHITELIST:
+        source = real_home / relative
+        try:
+            if not source.exists():
+                continue
+            target = fake_home / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                continue
+            os.symlink(source, target, target_is_directory=source.is_dir())
+        except OSError:  # noqa: PERF203 - 单个链接失败不影响 auth 隔离
+            continue
+
+
+class CodeBuddyAccountProvider:
+    """CodeBuddy 的账号池隔离挂载：per-run fake HOME + auth 子树隔离 + CAS 回写。"""
+
+    def list_accounts(self) -> list[RuntimeAccount]:
+        saved = list_saved()
+        return [
+            RuntimeAccount(
+                id=str(item["id"]),
+                label=str(item.get("label") or item["id"]),
+                detail=item.get("detail"),
+                active=bool(item.get("active")),
+            )
+            for item in saved
+        ]
+
+    def materialize(
+        self, account_id: str, *, run_dir: Path, home_dir: Path | None
+    ) -> AccountMount:
+        blob, base_sha, auth_file = read_slot_bytes(account_id)
+        fake_home = Path(run_dir) / "fake-home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(fake_home, 0o700)
+        except OSError:
+            pass
+        _populate_fake_home(Path.home(), fake_home)
+        store = auth_store_dir(fake_home)
+        store.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(store, 0o700)
+        except OSError:
+            pass
+        _write_private_bytes(store / auth_file, blob)
+        env = {"HOME": str(fake_home)}
+        if sys.platform == "win32":
+            env["USERPROFILE"] = str(fake_home)
+            env["LOCALAPPDATA"] = str(fake_home / "AppData" / "Local")
+        return AccountMount(env=env, base_sha256=base_sha)
+
+    def capture(
+        self,
+        account_id: str,
+        *,
+        run_dir: Path,
+        home_dir: Path | None,
+        base_sha256: str | None,
+    ) -> None:
+        try:
+            _, _, auth_file = read_slot_bytes(account_id)
+        except KeyError:
+            return
+        target = auth_store_dir(Path(run_dir) / "fake-home") / auth_file
+        try:
+            capture_slot_bytes(account_id, target, base_sha256)
+        except Exception:  # noqa: BLE001 - 回写失败只告警，绝不打断用户响应
+            logger.warning("CodeBuddy 账号凭据回写失败（不影响本次运行结果）", exc_info=True)
+
+    def classify_failure(
+        self, text: str, *, status_code: int | None = None
+    ) -> AccountFailure | None:
+        detail = text if isinstance(text, str) else str(text or "")
+        if status_code in (402, 429) or re.search(
+            r"quota|insufficient|credit|balance|rate.?limit|too many requests"
+            r"|额度|积分不足|配额|超出上限|次数已用完",
+            detail,
+            re.IGNORECASE,
+        ):
+            return AccountFailure(kind="quota", reason="额度已用尽或触发限流")
+        if status_code in (401, 403) or _AUTH_REQUIRED_TEXT in detail or re.search(
+            r"unauthorized|invalid.*token|not logged in|未登录|登录已过期",
+            detail,
+            re.IGNORECASE,
+        ):
+            return AccountFailure(kind="auth", reason="登录态失效，请重新登录")
+        return None
+
+
+_CODEBUDDY_ACCOUNT_PROVIDER = CodeBuddyAccountProvider()
 
 
 @register_agent
@@ -603,6 +725,10 @@ class CodeBuddyCliAgent(AgentDefinition):
     def remove_account(self, account_id: str) -> None:
         """删除一个已保存的账号槽位（不影响当前正在用的登录态）。"""
         _remove_saved_account(account_id)
+
+    def account_provider(self):
+        """返回 CodeBuddy 的账号池隔离挂载实现。"""
+        return _CODEBUDDY_ACCOUNT_PROVIDER
 
     # -- 技能 ----------------------------------------------------------------
 

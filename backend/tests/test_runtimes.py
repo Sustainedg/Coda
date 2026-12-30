@@ -700,6 +700,7 @@ async def test_runtime_account_switch_api(client: httpx.AsyncClient, monkeypatch
     from app.agents.builtin import codebuddy_accounts as accounts
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     for key in ("CODEBUDDY_CONFIG_DIR", "CODEBUDDY_API_KEY", "CODEBUDDY_AUTH_TOKEN"):
         monkeypatch.delenv(key, raising=False)
 
@@ -747,6 +748,7 @@ async def test_runtime_auth_hides_saved_accounts_from_members(
     from app.settings import get_settings
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     for key in ("CODEBUDDY_CONFIG_DIR", "CODEBUDDY_API_KEY", "CODEBUDDY_AUTH_TOKEN"):
         monkeypatch.delenv(key, raising=False)
     root = accounts.auth_store_dir()

@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -35,6 +36,15 @@ _INDEX_VERSION = 1
 
 #: 槽位 id 只允许 16 位小写十六进（防路径穿越）。
 _ACCOUNT_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+
+#: 槽位级进程锁：并发运行的多个会话回写同一槽位时串行化，避免旧值覆盖新值。
+_slot_locks_guard = threading.Lock()
+_slot_locks: dict[str, threading.Lock] = {}
+
+
+def _slot_lock(account_id: str) -> threading.Lock:
+    with _slot_locks_guard:
+        return _slot_locks.setdefault(account_id, threading.Lock())
 
 
 # --------------------------------------------------------------------------- 路径
@@ -359,3 +369,65 @@ def remove(account_id: str) -> None:
         item for item in index["accounts"] if item.get("id") != account_id
     ]
     save_index(index)
+
+
+# --------------------------------------------------------------------------- 隔离物化 / CAS 回写（账号池用）
+
+
+def read_slot_bytes(account_id: str) -> tuple[bytes, str]:
+    """读槽位 ``auth.json`` 原始字节与 sha256；缺失 / 损坏 / 不合规抛 ``KeyError``。"""
+    if not _valid_account_id(account_id):
+        raise KeyError("账号槽位标识不合规")
+    slot = accounts_root() / f"{account_id}.json"
+    try:
+        blob = slot.read_bytes()
+    except OSError as exc:
+        raise KeyError("账号槽位文件不存在或无法读取") from exc
+    if not blob:
+        raise KeyError("账号槽位文件为空")
+    data = _parse_auth(blob)
+    if data is None or not isinstance(data.get("tokens"), dict):
+        raise KeyError("账号槽位内容不合规")
+    return blob, _sha_bytes(blob)
+
+
+def capture_slot_bytes(account_id: str, candidate_path: Path, base_sha256: str | None) -> bool:
+    """把本次运行目录里刷新过的凭据按 CAS 规则回写槽位；返回是否真的写回。
+
+    CAS 语义：候选文件不存在 / 为空 / 不合规、或与 ``base_sha256`` 相同（本次没刷新过）
+    时一律跳过回写，避免未刷新的旧会话把别的新 token 覆盖回旧值。
+    """
+    if not _valid_account_id(account_id):
+        return False
+    try:
+        blob = Path(candidate_path).read_bytes()
+    except OSError:
+        return False
+    if not blob:
+        return False
+    data = _parse_auth(blob)
+    if data is None or not isinstance(data.get("tokens"), dict):
+        return False
+    new_sha = _sha_bytes(blob)
+    if base_sha256 and new_sha == base_sha256:
+        return False
+
+    with _slot_lock(account_id):
+        slot = accounts_root() / f"{account_id}.json"
+        if not slot.is_file():
+            return False
+        try:
+            _write_bytes_atomic(slot, blob)
+        except OSError:
+            return False
+        try:
+            index = load_index()
+            for entry in index["accounts"]:
+                if entry.get("id") == account_id:
+                    entry["sha256"] = new_sha
+                    entry["saved_at"] = int(time.time())
+            save_index(index)
+        except (RuntimeError, OSError):
+            # 索引更新失败不影响凭据本体已写回；下次登录会重建元数据。
+            pass
+        return True

@@ -11,9 +11,11 @@ import { HIDDEN_RUNTIME_IDS } from '../../lib/runtimeUi'
 import { parseVersion, updateTargetOf } from '../../lib/runtimeVersion'
 import type {
   AgentRuntime,
+  KernelAccountPool,
   ProvisionEvent,
   ProvisionJobInfo,
   RuntimeAction,
+  RuntimeAccount,
   RuntimeAuth,
 } from '../../lib/types'
 import { MobileSheet } from '../components/MobileSheet'
@@ -73,6 +75,8 @@ export function MobileRuntimesPage() {
   const [adding, setAdding] = useState(false)
   /** 正在看网络设置的内核 id（每个内核一张弹层，与桌面详情页同一份面板）。 */
   const [networkId, setNetworkId] = useState<string | null>(null)
+  /** 正在看「账号与轮询」的内核 id。 */
+  const [poolRuntimeId, setPoolRuntimeId] = useState<string | null>(null)
 
   const logRef = useRef<HTMLPreElement>(null)
 
@@ -537,6 +541,15 @@ export function MobileRuntimesPage() {
                     <button className="btn sm" onClick={() => setNetworkId(runtime.id)} disabled={busy}>
                       网络
                     </button>
+                    {isAdmin && runtime.supports_account_pool && provisioning.installed && authInfo?.pool && (
+                      <button
+                        className="btn sm"
+                        onClick={() => setPoolRuntimeId(runtime.id)}
+                        disabled={busy}
+                      >
+                        账号与轮询
+                      </button>
+                    )}
                     {isAdmin && runtime.custom && (
                       <button className="btn sm danger" onClick={() => void removeKernel(runtime)} disabled={busy}>
                         删除内核
@@ -576,6 +589,23 @@ export function MobileRuntimesPage() {
           <KernelNetworkPanel typeId={networkId} />
         </MobileSheet>
       )}
+
+      {poolRuntimeId && (() => {
+        const runtime = runtimes.find((item) => item.id === poolRuntimeId)
+        const authInfo = auth[poolRuntimeId]
+        if (!runtime || !authInfo) return null
+        return (
+          <MobileSheet title="账号与轮询" onClose={() => setPoolRuntimeId(null)} full>
+            <MobileAccountPoolSheet
+              runtime={runtime}
+              auth={authInfo}
+              onAuthChange={(next) =>
+                setAuth((prev) => ({ ...prev, [runtime.id]: next }))
+              }
+            />
+          </MobileSheet>
+        )
+      })()}
 
       {job && showLog && (
         <MobileSheet
@@ -676,4 +706,328 @@ function kernelSummary(runtime: AgentRuntime, current: string | null): string {
 function detectedLabel(checkedAt: string | null | undefined): string {
   const text = relativeTime(checkedAt)
   return text ? `检测于 ${text}` : '尚未检测'
+}
+
+/** 冻结剩余时间（移动端）：已过期返回空串。 */
+function frozenRemainingMobile(until: string | null | undefined): string {
+  if (!until) return ''
+  const ms = new Date(until).getTime() - Date.now()
+  if (!Number.isFinite(ms) || ms <= 0) return ''
+  const totalMinutes = Math.ceil(ms / 60000)
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  return hours > 0 ? `${hours}小时${minutes}分` : `${minutes}分`
+}
+
+/** 移动端「账号与轮询」弹层内容：策略表单 + 上/下移排序 + 冻结 / 解冻。 */
+function MobileAccountPoolSheet({
+  runtime,
+  auth,
+  onAuthChange,
+}: {
+  runtime: AgentRuntime
+  auth: RuntimeAuth
+  onAuthChange: (next: RuntimeAuth) => void
+}) {
+  const pool = auth.pool ?? null
+  const [enabled, setEnabled] = useState(pool?.enabled ?? false)
+  const [maxConcurrent, setMaxConcurrent] = useState(pool?.max_concurrent_per_member ?? 3)
+  const [freezeHours, setFreezeHours] = useState((pool?.freeze_seconds ?? 86400) / 3600)
+  const [autoRetry, setAutoRetry] = useState(pool?.auto_retry_on_quota ?? true)
+  const [maxRetries, setMaxRetries] = useState(pool?.max_retries ?? 2)
+  const [localAccounts, setLocalAccounts] = useState<RuntimeAccount[]>(
+    Array.isArray(auth.accounts) ? auth.accounts : [],
+  )
+  const [saving, setSaving] = useState(false)
+  const [actionBusy, setActionBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [, setTick] = useState(0)
+  const poolKey = pool
+    ? `${pool.enabled}|${pool.max_concurrent_per_member}|${pool.freeze_seconds}|${pool.auto_retry_on_quota}|${pool.max_retries}`
+    : ''
+
+  useEffect(() => {
+    if (!pool) return
+    setEnabled(pool.enabled)
+    setMaxConcurrent(pool.max_concurrent_per_member)
+    setFreezeHours(pool.freeze_seconds / 3600)
+    setAutoRetry(pool.auto_retry_on_quota)
+    setMaxRetries(pool.max_retries)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [poolKey])
+
+  useEffect(() => {
+    setLocalAccounts(Array.isArray(auth.accounts) ? auth.accounts : [])
+  }, [auth.accounts])
+
+  // 冻结倒计时每分钟刷新一次；若有冻结项到期，自动向后端拉一次最新状态。
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setTick((n) => n + 1)
+      const now = Date.now()
+      const hasExpired = localAccounts.some(
+        (a) => a.status === 'frozen' && a.frozen_until && Date.parse(a.frozen_until) <= now,
+      )
+      if (hasExpired) {
+        void api
+          .getRuntimeAuth(runtime.id)
+          .then((next) => onAuthChange(next))
+          .catch(() => undefined)
+      }
+    }, 60000)
+    return () => window.clearInterval(timer)
+  }, [localAccounts, onAuthChange, runtime.id])
+
+  const savePool = async () => {
+    setSaving(true)
+    setError(null)
+    try {
+      const body: KernelAccountPool = {
+        enabled,
+        strategy: pool?.strategy ?? 'sequential_sticky',
+        sticky: pool?.sticky ?? true,
+        max_concurrent_per_member: Math.max(1, Math.floor(Number(maxConcurrent) || 1)),
+        freeze_seconds: Math.max(60, Math.round((Number(freezeHours) || 1) * 3600)),
+        auto_retry_on_quota: autoRetry,
+        max_retries: Math.max(0, Math.floor(Number(maxRetries) || 0)),
+      }
+      await api.updateKernelAccountPool(runtime.id, body)
+      onAuthChange(await api.getRuntimeAuth(runtime.id))
+    } catch (e) {
+      setError(describeError(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const applyAuth = async (action: () => Promise<RuntimeAuth>) => {
+    setActionBusy(true)
+    setError(null)
+    try {
+      onAuthChange(await action())
+    } catch (e) {
+      setError(describeError(e))
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  const move = async (index: number, delta: number) => {
+    const target = index + delta
+    if (target < 0 || target >= localAccounts.length) return
+    const previous = localAccounts
+    const next = [...localAccounts]
+    const [item] = next.splice(index, 1)
+    next.splice(target, 0, item)
+    setLocalAccounts(next)
+    setError(null)
+    try {
+      onAuthChange(await api.reorderRuntimeAccounts(runtime.id, next.map((a) => a.id)))
+    } catch (e) {
+      setLocalAccounts(previous)
+      setError(describeError(e))
+    }
+  }
+
+  const disabled = actionBusy
+
+  return (
+    <div className="m-account-pool">
+      {error && <div className="banner err">{error}</div>}
+      <div className="m-account-pool-card">
+        <label className="m-account-pool-check">
+          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+          <span>启用多账号自动轮询</span>
+        </label>
+        <p className="m-account-pool-hint">
+          按下方顺序优先使用；同会话保持原账号以最大化缓存，新会话从 #1 开始，单账号达到并发上限后自动进入下一个账号。
+        </p>
+        <label className="m-account-pool-field">
+          <span>单账号并发上限</span>
+          <input
+            type="number"
+            min={1}
+            max={64}
+            value={maxConcurrent}
+            onChange={(e) => setMaxConcurrent(Number(e.target.value))}
+          />
+        </label>
+        <label className="m-account-pool-field">
+          <span>额度用尽冻结时长（小时）</span>
+          <input
+            type="number"
+            min={1}
+            max={720}
+            value={freezeHours}
+            onChange={(e) => setFreezeHours(Number(e.target.value))}
+          />
+        </label>
+        <div className="m-account-pool-quick">
+          {[1, 6, 24].map((h) => (
+            <button key={h} className="btn sm ghost" type="button" onClick={() => setFreezeHours(h)}>
+              {h}h
+            </button>
+          ))}
+        </div>
+        <label className="m-account-pool-check">
+          <input
+            type="checkbox"
+            checked={autoRetry}
+            onChange={(e) => setAutoRetry(e.target.checked)}
+          />
+          <span>首响应前遇额度不足自动切换下一账号重试</span>
+        </label>
+        <label className="m-account-pool-field">
+          <span>最多重试次数</span>
+          <input
+            type="number"
+            min={0}
+            max={16}
+            value={maxRetries}
+            onChange={(e) => setMaxRetries(Number(e.target.value))}
+          />
+        </label>
+        <button
+          className="btn primary block"
+          type="button"
+          onClick={() => void savePool()}
+          disabled={saving}
+        >
+          {saving ? '保存中…' : '保存策略'}
+        </button>
+      </div>
+
+      <div className="m-account-pool-list">
+        {localAccounts.length === 0 ? (
+          <div className="dim small">还没有保存的账号 —— 先在上方「登录」完成授权后会自动加入账号队列。</div>
+        ) : (
+          localAccounts.map((account, index) => {
+            const status = account.status ?? 'ready'
+            const leases = account.active_leases ?? 0
+            const remaining = status === 'frozen' ? frozenRemainingMobile(account.frozen_until) : ''
+            return (
+              <div className="m-account-pool-row" key={account.id}>
+                <div className="m-account-pool-row-head">
+                  <span className="m-account-pool-order">#{index + 1}</span>
+                  <span className="m-account-pool-name">{account.label}</span>
+                  {pool?.enabled && leases > 0 && (
+                    <span className="pill brand">
+                      运行中 {leases}/{pool.max_concurrent_per_member}
+                    </span>
+                  )}
+                  {status === 'frozen' && (
+                    <span className="pill warn" title={account.freeze_reason ?? undefined}>
+                      冻结中{remaining ? ` · 剩余 ${remaining}` : ''}
+                    </span>
+                  )}
+                  {status === 'disabled' && <span className="pill">已停用 / 需重登</span>}
+                  {status === 'ready' && (
+                    <span className={`pill ${account.active && !pool?.enabled ? 'ok' : ''}`}>
+                      {pool?.enabled ? '可用' : account.active ? '当前' : '已保存'}
+                    </span>
+                  )}
+                </div>
+                {status === 'frozen' && account.freeze_reason && (
+                  <div className="dim small" style={{ marginTop: 4 }}>
+                    {account.freeze_reason}
+                  </div>
+                )}
+                <div className="m-account-pool-row-actions">
+                  <button
+                    className="btn sm"
+                    type="button"
+                    onClick={() => void move(index, -1)}
+                    disabled={disabled || index === 0}
+                  >
+                    ↑ 上移
+                  </button>
+                  <button
+                    className="btn sm"
+                    type="button"
+                    onClick={() => void move(index, 1)}
+                    disabled={disabled || index === localAccounts.length - 1}
+                  >
+                    ↓ 下移
+                  </button>
+                  {status === 'frozen' && (
+                    <button
+                      className="btn sm primary"
+                      type="button"
+                      onClick={() =>
+                        void applyAuth(() => api.unfreezeRuntimeAccount(runtime.id, account.id))
+                      }
+                      disabled={disabled}
+                    >
+                      恢复活跃
+                    </button>
+                  )}
+                  {status === 'disabled' && (
+                    <button
+                      className="btn sm"
+                      type="button"
+                      onClick={() =>
+                        void applyAuth(() => api.unfreezeRuntimeAccount(runtime.id, account.id))
+                      }
+                      disabled={disabled}
+                    >
+                      恢复可用
+                    </button>
+                  )}
+                  {status === 'ready' && (
+                    <button
+                      className="btn sm ghost"
+                      type="button"
+                      onClick={() =>
+                        void applyAuth(() => api.freezeRuntimeAccount(runtime.id, account.id))
+                      }
+                      disabled={disabled}
+                    >
+                      手动冻结
+                    </button>
+                  )}
+                  {status === 'ready' && (
+                    <button
+                      className="btn sm ghost"
+                      type="button"
+                      onClick={() =>
+                        void applyAuth(() => api.activateRuntimeAccount(runtime.id, account.id))
+                      }
+                      disabled={disabled}
+                    >
+                      切换
+                    </button>
+                  )}
+                  <button
+                    className="btn sm ghost"
+                    type="button"
+                    onClick={() =>
+                      void applyAuth(() =>
+                        api.patchRuntimeAccount(runtime.id, account.id, {
+                          enabled: !(account.enabled ?? true),
+                        }),
+                      )
+                    }
+                    disabled={disabled}
+                  >
+                    {(account.enabled ?? true) ? '停用' : '启用'}
+                  </button>
+                  <button
+                    className="btn sm danger"
+                    type="button"
+                    onClick={() => {
+                      if (!confirm('确认删除这份已保存的账号？当前正在使用的登录态不受影响。')) return
+                      void applyAuth(() => api.removeRuntimeAccount(runtime.id, account.id))
+                    }}
+                    disabled={disabled}
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+            )
+          })
+        )}
+      </div>
+    </div>
+  )
 }

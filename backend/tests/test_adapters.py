@@ -1248,6 +1248,7 @@ def test_antigravity_sandbox_flag_follows_option():
 
 def _isolate_codebuddy_env(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     for key in (
         "CODEBUDDY_CONFIG_DIR",
         "CODEBUDDY_MODEL",

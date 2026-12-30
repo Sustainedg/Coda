@@ -103,6 +103,11 @@ class ProxyTarget:
     #: 内核原始 usage 的协议（与请求协议可能不同：CodeBuddy 请求走 OpenAI Chat，
     #: 但响应 usage 是 Anthropic 形状）。账本归一化优先用它，而不是 ``protocol``。
     usage_protocol: str | None = None
+    #: 本次运行使用的内核账号池成员 id（池模式）；为空 = 未归属。
+    credential_member_id: str | None = None
+    #: 最近一次上游错误的状态码与脱敏摘要（供失败转移分类判断）。
+    last_error_status: int | None = None
+    last_error_preview: str | None = None
 
     @property
     def base_url(self) -> str:
@@ -136,6 +141,7 @@ class TokenRegistry:
         ttl_seconds: int | None = None,
         capture_trace: bool = False,
         usage_protocol: str | None = None,
+        credential_member_id: str | None = None,
     ) -> ProxyTarget:
         token = secrets.token_urlsafe(32)
         target = ProxyTarget(
@@ -155,6 +161,7 @@ class TokenRegistry:
             run_started_at=run_started_at,
             capture_trace=capture_trace,
             usage_protocol=usage_protocol,
+            credential_member_id=credential_member_id,
             # 注意 0 是合法 TTL（立即过期，用于测试 / 强制失效），不能被 ``or`` 吞掉。
             expires_at=utcnow()
             + timedelta(seconds=self._ttl if ttl_seconds is None else ttl_seconds),
@@ -565,6 +572,7 @@ async def persist_usage(
             request_started_at=started_at,
             origin=origin,
             api_key_id=api_key_id,
+            credential_member_id=target.credential_member_id,
         )
         async with SessionLocal() as session:
             # 用「本 run 的消息创建时刻」作为账本启用边界：边界轮的消息不会被旧消息段

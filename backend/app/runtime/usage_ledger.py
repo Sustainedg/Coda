@@ -200,6 +200,7 @@ def build_record(
     created_at: datetime | None = None,
     origin: str = ORIGIN_INTERNAL,
     api_key_id: str | None = None,
+    credential_member_id: str | None = None,
     cost_usd: float | None = None,
     cost_source: str = COST_UNKNOWN,
     is_estimated: bool = False,
@@ -241,6 +242,7 @@ def build_record(
         upstream_request_id=_sanitize_upstream_request_id(upstream_request_id),
         origin=origin,
         api_key_id=api_key_id,
+        credential_member_id=credential_member_id,
         agent_type_id=agent_type_id,
         agent_profile_id=agent_profile_id,
         model=model,
@@ -813,6 +815,7 @@ async def record_native_snapshot_isolated(
     raw_usage: Any = None,
     usage_protocol: str | None = None,
     upstream_request_id: str | None = None,
+    credential_member_id: str | None = None,
     **meta: Any,
 ) -> bool:
     """运行中创建 / 更新本 run 的**唯一** native / harness 账本行。
@@ -851,6 +854,7 @@ async def record_native_snapshot_isolated(
                     raw_usage=raw_usage,
                     usage_protocol=usage_protocol,
                     upstream_request_id=upstream_request_id,
+                    credential_member_id=credential_member_id,
                     **meta,
                 )
                 if context_tokens is not None:
@@ -876,6 +880,8 @@ async def record_native_snapshot_isolated(
                 )
             if raw_usage is not None:
                 row.raw_usage = truncate_raw_usage(raw_usage) or None
+            if credential_member_id is not None:
+                row.credential_member_id = credential_member_id
             row.telemetry_source = telemetry_source_for(source)
             if _has_billing_counts(counts):
                 row.input_tokens = counts.get("input_tokens")

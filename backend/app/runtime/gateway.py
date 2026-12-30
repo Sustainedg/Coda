@@ -61,6 +61,7 @@ def bind_recording(
     inject_key: bool = True,
     capture_trace: bool = False,
     usage_protocol: str | None = None,
+    credential_member_id: str | None = None,
 ) -> GatewayBinding:
     """注册一次代理目标，返回 ``record`` 模式绑定。
 
@@ -86,6 +87,7 @@ def bind_recording(
         run_started_at=run_started_at,
         capture_trace=capture_trace,
         usage_protocol=usage_protocol,
+        credential_member_id=credential_member_id,
     )
     return GatewayBinding(
         url=recording_gateway.proxy_url_for(target.token),

@@ -432,6 +432,37 @@ class KernelNetworkSettings(BaseModel):
     proxy_url: str | None = Field(default=None, max_length=500)
 
 
+class KernelAccountPoolUpdate(BaseModel):
+    """内核账号轮询配置保存请求。"""
+
+    enabled: bool = False
+    strategy: str = Field(default="sequential_sticky", max_length=32)
+    sticky: bool = True
+    max_concurrent_per_member: int = Field(default=3, ge=1, le=64)
+    freeze_seconds: int = Field(default=86400, ge=60, le=30 * 86400)
+    auto_retry_on_quota: bool = True
+    max_retries: int = Field(default=2, ge=0, le=16)
+
+
+class KernelAccountOrderUpdate(BaseModel):
+    """账号拖拽排序请求（按优先级从高到低排列的 slot_ref / account_id 列表）。"""
+
+    account_ids: list[str] = Field(default_factory=list, max_length=256)
+
+
+class KernelAccountFreezeRequest(BaseModel):
+    """手动冻结账号请求。"""
+
+    duration_seconds: int | None = Field(default=None, ge=60, le=30 * 86400)
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class KernelAccountPatch(BaseModel):
+    """单个账号槽位的启停设置。"""
+
+    enabled: bool
+
+
 class RuntimeLoginInput(BaseModel):
     """双向登录（OAuth 授权码这类）时，界面提交给登录进程的一段输入。
 

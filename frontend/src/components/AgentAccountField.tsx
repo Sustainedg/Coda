@@ -30,6 +30,7 @@ export function AgentAccountField({
 }: Props) {
   const { isAdmin } = useAuth()
   const [accounts, setAccounts] = useState<RuntimeAccount[] | null | undefined>(undefined)
+  const [poolEnabled, setPoolEnabled] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -37,6 +38,7 @@ export function AgentAccountField({
     // 普通成员拿不到账号清单，也不必为打不开的下拉框去探测内核登录态。
     if (!supportsAccounts || !isAdmin) {
       setAccounts(undefined)
+      setPoolEnabled(false)
       return
     }
     let cancelled = false
@@ -45,7 +47,10 @@ export function AgentAccountField({
     void api
       .getRuntimeAuth(typeId)
       .then((auth) => {
-        if (!cancelled) setAccounts(auth.accounts ?? null)
+        if (!cancelled) {
+          setAccounts(auth.accounts ?? null)
+          setPoolEnabled(Boolean(auth.pool?.enabled))
+        }
       })
       .catch((e) => {
         if (!cancelled) {
@@ -90,6 +95,9 @@ export function AgentAccountField({
     if (accounts.length === 0) {
       return '还没有保存的账号：到「设置 → 内核管理」登录一次后会自动保存，再回到这里指定。'
     }
+    if (poolEnabled) {
+      return '已开启内核自动轮询：留空由系统按账号排序自动选号（同会话保持原账号）；固定指定账号则不参与轮询。'
+    }
     return '只对之后的对话生效；正在运行的任务不会中途换号。留空则跟随内核当前登录的账号。'
   })()
 
@@ -102,11 +110,14 @@ export function AgentAccountField({
         onChange={(e) => onChange(e.target.value)}
         disabled={disabled || loading}
       >
-        <option value="">跟随当前登录账号（内核默认）</option>
+        <option value="">
+          {poolEnabled ? '跟随内核自动轮询（推荐）' : '跟随当前登录账号（内核默认）'}
+        </option>
         {accounts?.map((account) => (
           <option key={account.id} value={account.id}>
             {account.label}
             {account.active ? '（当前登录）' : ''}
+            {account.status === 'frozen' ? '（冻结中）' : ''}
           </option>
         ))}
         {value && !known && <option value={value}>{value}（账号已失效）</option>}

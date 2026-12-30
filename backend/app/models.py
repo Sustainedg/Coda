@@ -107,6 +107,9 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         # 「这条对话在**远端**用哪个智能体」：远端智能体的 id 属于**对面**的库，
         # 本地不存在，所以单独存一列（老行为留空 = 按内核类型让对端自己挑）。
         "device_agent_profile_id": "VARCHAR(64)",
+        # 「同会话粘性绑定的内核账号成员 id」是后加的：老行留空 = 新会话从队首选号；
+        # 同时用于检测跨账号切换，自动失效旧账号的服务端 session_id。
+        "credential_member_id": "VARCHAR(64)",
     },
     # 会话令牌版本：改口令 / 管理员重置口令时 +1，让旧令牌立即失效（无状态 JWT 的吊销机制）。
     # 头像文件名是后加的：老行留空，界面回退到「显示名首字母」的渐变圆。
@@ -185,6 +188,8 @@ ADDITIVE_COLUMNS: dict[str, dict[str, str]] = {
         "telemetry_source": "VARCHAR(24)",
         "response_shape": "VARCHAR(24)",
         "upstream_request_id": "VARCHAR(120)",
+        # 「本次请求使用的内核账号成员 id」是后加的：老行留空 = 未归属到池成员。
+        "credential_member_id": "VARCHAR(64)",
     },
     # 「检查更新」的远端版本缓存是后加的：老行留空 = 还没查过，由后台补测填上。
     # 请求路径只读缓存，绝不跑 ``npm view``（那会把内核管理页拖慢好几秒）。
@@ -785,6 +790,11 @@ class Conversation(SQLModel, table=True):
     #: 这条对话在**远端**用哪个智能体（远端智能体的 id，属于对面的库，本地没有这行）。
     #: 为空 = 老行为：按内核类型让对端自己挑一个。
     device_agent_profile_id: str | None = Field(default=None, sa_column=Column(String(64)))
+    #: 同会话粘性绑定的内核账号成员 id（池模式）；为空 = 新会话从队首选号。
+    #: 同时用于检测跨账号切换，自动失效旧账号的服务端 session_id。
+    credential_member_id: str | None = Field(
+        default=None, sa_column=Column(String(64), index=True)
+    )
 
 
 class Message(SQLModel, table=True):
@@ -920,6 +930,10 @@ class UsageRecord(SQLModel, table=True):
     request_started_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
     #: 请求完成（统计分桶用它，而不是请求开始）。
     created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime, index=True))
+    #: 本次请求使用的内核账号成员 id（池模式）；为空 = 未归属到池成员。
+    credential_member_id: str | None = Field(
+        default=None, sa_column=Column(String(64), index=True)
+    )
 
 
 class SkillUsageRecord(SQLModel, table=True):
@@ -1084,6 +1098,88 @@ class KernelNetworkSetting(SQLModel, table=True):
     #: 仅 proxy 模式使用；空 = 回落到全局代理地址
     proxy_url: str | None = Field(default=None, sa_column=Column(String(500)))
     updated_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+
+
+class KernelCredentialPool(SQLModel, table=True):
+    """内核级账号轮询策略（按 type_id 唯一，一台机器每个内核一份）。"""
+
+    __tablename__ = "kernel_credential_pools"
+
+    type_id: str = Field(sa_column=Column(String(64), primary_key=True))
+    enabled: bool = Field(default=False, sa_column=Column(Boolean, nullable=False, default=False))
+    #: 选号策略：sequential_sticky（队首顺序填充 + 同会话粘性环形顺延）；预留扩展
+    strategy: str = Field(
+        default="sequential_sticky",
+        sa_column=Column(String(32), nullable=False, default="sequential_sticky"),
+    )
+    #: 同会话是否粘性保持当前账号（不因前序账号解冻而回跳，最大化缓存）
+    sticky: bool = Field(default=True, sa_column=Column(Boolean, nullable=False, default=True))
+    #: 单账号最大并发会话数（>= 1）；超出自动溢出至下一可用账号
+    max_concurrent_per_member: int = Field(
+        default=3, sa_column=Column(Integer, nullable=False, default=3)
+    )
+    #: 额度用尽后的冻结时长（秒，默认 24 小时 = 86400）
+    freeze_seconds: int = Field(
+        default=86400, sa_column=Column(Integer, nullable=False, default=86400)
+    )
+    #: 首响应前遇额度不足是否自动切换下一账号重试
+    auto_retry_on_quota: bool = Field(
+        default=True, sa_column=Column(Boolean, nullable=False, default=True)
+    )
+    #: 单轮最多自动切换次数（受可用成员数封顶）
+    max_retries: int = Field(default=2, sa_column=Column(Integer, nullable=False, default=2))
+    updated_by: str | None = Field(default=None, sa_column=Column(String(64)))
+    created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+    updated_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+
+
+class KernelCredentialMember(SQLModel, table=True):
+    """内核账号池成员的排序与冻结元数据（绝不存凭据明文或 blob）。"""
+
+    __tablename__ = "kernel_credential_members"
+    __table_args__ = (
+        UniqueConstraint("type_id", "slot_ref", name="uq_kernel_credential_member_slot"),
+        Index("ix_kernel_credential_members_order", "type_id", "sort_order"),
+        Index("ix_kernel_credential_members_health", "type_id", "enabled", "state", "frozen_until"),
+    )
+
+    id: str = Field(default_factory=new_id, primary_key=True)
+    type_id: str = Field(sa_column=Column(String(64), nullable=False, index=True))
+    #: 对应适配器槽位 id（RuntimeAccount.id）
+    slot_ref: str = Field(sa_column=Column(String(64), nullable=False))
+    label: str = Field(default="", sa_column=Column(String(120), nullable=False, default=""))
+    #: 管理员拖拽排序结果（0, 1, 2, ...；越小越靠前）
+    sort_order: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
+    weight: int = Field(default=1, sa_column=Column(Integer, nullable=False, default=1))
+    enabled: bool = Field(default=True, sa_column=Column(Boolean, nullable=False, default=True))
+    #: ready | frozen | disabled（frozen 配合 frozen_until 惰性判定到期）
+    state: str = Field(default="ready", sa_column=Column(String(16), nullable=False, default="ready"))
+    frozen_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
+    frozen_until: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
+    freeze_reason: str | None = Field(default=None, sa_column=Column(Text))
+    last_used_at: datetime | None = Field(default=None, sa_column=Column(UTCDateTime))
+    success_count: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
+    failure_count: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
+    last_error: str | None = Field(default=None, sa_column=Column(Text))
+    created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+    updated_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+
+
+class KernelCredentialLease(SQLModel, table=True):
+    """单次运行对账号成员的并发租约（支持单账号 max_concurrent_per_member >= 1）。"""
+
+    __tablename__ = "kernel_credential_leases"
+    __table_args__ = (
+        Index("ix_kernel_credential_leases_member_exp", "member_id", "expires_at"),
+        Index("ix_kernel_credential_leases_type_exp", "type_id", "expires_at"),
+    )
+
+    run_id: str = Field(sa_column=Column(String(96), primary_key=True))
+    type_id: str = Field(sa_column=Column(String(64), nullable=False, index=True))
+    member_id: str = Field(sa_column=Column(String(64), nullable=False, index=True))
+    conversation_id: str | None = Field(default=None, sa_column=Column(String(64)))
+    leased_at: datetime = Field(default_factory=utcnow, sa_column=Column(UTCDateTime))
+    expires_at: datetime = Field(sa_column=Column(UTCDateTime, nullable=False))
 
 
 class RuntimeStatus(SQLModel, table=True):

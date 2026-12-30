@@ -41,6 +41,7 @@ from .db import SessionLocal, init_db
 from .devices import service as device_service
 from .lan_guard import LanGuardMiddleware
 from .runtime import availability as availability_service
+from .runtime import credential_broker
 from .runtime import custom_kernels
 from .runtime import mcp as mcp_service
 from .runtime import skill_usage as skill_usage_service
@@ -242,6 +243,11 @@ async def lifespan(app: FastAPI):
         logger.warning("应用恢复暂存失败，暂存包保留（可在重启重试）", exc_info=True)
     await init_db()
     mark("init_db")
+    # 账号池：清扫上次进程崩溃残留的运行租约（幂等，失败不拦启动）。
+    try:
+        await credential_broker.purge_all_leases_on_startup()
+    except Exception:  # noqa: BLE001 - 清扫失败不影响启动
+        logger.warning("启动清理账号租约失败", exc_info=True)
     async with SessionLocal() as session:
         # 桌面本机模式：先定好数据归属用户，再播种 / 回填。默认取最早创建的管理员，
         # 这样老桌面库里原本属于第一个注册用户的对话、智能体、网关仍对他可见。

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, AsyncIterator, ClassVar, Iterable, Protocol, Sequence
+from typing import Any, AsyncIterator, ClassVar, Iterable, Literal, Protocol, Sequence
 
 from .events import AgentEvent, EventType
 from .mcp import McpMount, McpServerSpec
@@ -324,6 +324,49 @@ class AuthStatus:
 
 
 @dataclass(slots=True)
+class AccountFailure:
+    """适配器识别出的账号级失败分类（quota = 额度/限流，auth = 登录态失效）。"""
+
+    kind: Literal["quota", "auth"]
+    reason: str
+    retry_after_seconds: int | None = None
+
+
+@dataclass(slots=True)
+class AccountMount:
+    """一次运行所需的账号隔离环境描述。"""
+
+    env: dict[str, str] = field(default_factory=dict)
+    #: 物化时源槽位凭据的 SHA-256 摘要，供 capture() 做 CAS 防覆盖校验
+    base_sha256: str | None = None
+    #: 面向用户的非敏感提示（绝不得包含凭据明文）
+    notes: list[str] = field(default_factory=list)
+
+
+class AccountProvider(Protocol):
+    """内核级账号槽位隔离物化、CAS 回写与报错分类契约（无状态叶子接口）。"""
+
+    def list_accounts(self) -> list[RuntimeAccount]: ...
+
+    def materialize(
+        self, account_id: str, *, run_dir: Path, home_dir: Path | None
+    ) -> AccountMount: ...
+
+    def capture(
+        self,
+        account_id: str,
+        *,
+        run_dir: Path,
+        home_dir: Path | None,
+        base_sha256: str | None,
+    ) -> None: ...
+
+    def classify_failure(
+        self, text: str, *, status_code: int | None = None
+    ) -> AccountFailure | None: ...
+
+
+@dataclass(slots=True)
 class RuntimeProvisioner:
     """声明「平台如何安装 / 更新 / 卸载这个内核的运行时」。
 
@@ -480,6 +523,14 @@ class AgentContext:
     #: 使用共享登录态的官方链路由执行层统一保护，空槽位表示沿用当前账号。
     use_kernel_login: bool = False
     account_id: str | None = None
+    #: 账号池物化出的环境变量覆盖（runner 最后合并，覆盖宿主机 HOME / 配置目录等）
+    credential_env: dict[str, str] = field(default_factory=dict)
+    #: 本轮从内核账号池选中的成员 id（非池模式为 None）
+    credential_member_id: str | None = None
+    #: 本轮选中的适配器槽位 id（对应 RuntimeAccount.id，供 runner 调 materialize/capture）
+    credential_slot_ref: str | None = None
+    #: 本轮物化时的源槽位摘要（仅摘要非凭据）
+    credential_base_sha256: str | None = None
 
     def option(self, key: str, default: Any = None) -> Any:
         value = self.options.get(key, default)
@@ -651,6 +702,13 @@ class AgentDefinition(ABC):
     def supports_accounts(self) -> bool:
         """是否支持多账号切换（覆盖了 :meth:`activate_account` 即为支持）。"""
         return type(self).activate_account is not AgentDefinition.activate_account
+
+    def account_provider(self) -> AccountProvider | None:
+        """返回本内核的账号池隔离挂载实现；None 表示不支持账号池轮询。"""
+        return None
+
+    def supports_account_pool(self) -> bool:
+        return self.account_provider() is not None
 
     def availability(self) -> Availability:
         if not self.executable:

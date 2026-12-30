@@ -16,7 +16,7 @@ import type {
   McpRoutePair, McpRoutePreviewRead,
   ReusableConversation,
   KernelNetwork,
-  McpServerDetail, McpServerPayload, Overview, ProvisionEvent, RuntimeAuth, RuntimeLatest, Skill, UpdateConfig,
+  KernelAccountPool, McpServerDetail, McpServerPayload, Overview, ProvisionEvent, RuntimeAuth, RuntimeLatest, Skill, UpdateConfig,
   UpdateConfigSavePayload, UpdateEvent, UpdateStatus,
   ProvisionJobInfo,
   MarketInstallInput,
@@ -462,6 +462,42 @@ export const api = {
     request<RuntimeAuth>(
       `/api/runtimes/${typeId}/accounts/${encodeURIComponent(accountId)}`,
       { method: 'DELETE' },
+    ),
+  /** 内核账号池轮询配置（管理员）。 */
+  getKernelAccountPool: (typeId: string) =>
+    request<KernelAccountPool>(`/api/runtimes/${encodeURIComponent(typeId)}/account-pool`),
+  updateKernelAccountPool: (typeId: string, body: KernelAccountPool) =>
+    request<KernelAccountPool>(`/api/runtimes/${encodeURIComponent(typeId)}/account-pool`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  /** 持久化管理员拖拽排序结果，返回最新账号列表。 */
+  reorderRuntimeAccounts: (typeId: string, accountIds: string[]) =>
+    request<RuntimeAuth>(
+      `/api/runtimes/${encodeURIComponent(typeId)}/accounts/order`,
+      { method: 'PUT', body: JSON.stringify({ account_ids: accountIds }) },
+    ),
+  /** 解冻回队列。 */
+  unfreezeRuntimeAccount: (typeId: string, accountId: string) =>
+    request<RuntimeAuth>(
+      `/api/runtimes/${encodeURIComponent(typeId)}/accounts/${encodeURIComponent(accountId)}/unfreeze`,
+      { method: 'POST' },
+    ),
+  /** 手动冻结一个账号（可选自定义时长与原因）。 */
+  freezeRuntimeAccount: (
+    typeId: string,
+    accountId: string,
+    body?: { duration_seconds?: number; reason?: string },
+  ) =>
+    request<RuntimeAuth>(
+      `/api/runtimes/${encodeURIComponent(typeId)}/accounts/${encodeURIComponent(accountId)}/freeze`,
+      { method: 'POST', body: JSON.stringify(body ?? {}) },
+    ),
+  /** 启用 / 停用单个账号槽位（不删磁盘凭据）。 */
+  patchRuntimeAccount: (typeId: string, accountId: string, body: { enabled: boolean }) =>
+    request<RuntimeAuth>(
+      `/api/runtimes/${encodeURIComponent(typeId)}/accounts/${encodeURIComponent(accountId)}`,
+      { method: 'PATCH', body: JSON.stringify(body) },
     ),
   /** 列出所有进行中 / 刚完成的安装任务（刷新页面后恢复状态用）。 */
   listProvisionJobs: () =>

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import shutil
 import subprocess
@@ -21,6 +22,8 @@ from .manager import ActiveRun
 from .processes import kill_tree_async
 from .trace import RawCollector
 
+
+logger = logging.getLogger("coda")
 
 #: 读取子进程输出时每次取回的字节数。
 _STREAM_CHUNK_SIZE = 1 << 16
@@ -245,7 +248,7 @@ async def stream_run(
     yield run_started(run.id)
     login = (
         use_account(definition, ctx.account_id)
-        if ctx.use_kernel_login and definition.supports_accounts()
+        if ctx.use_kernel_login and definition.supports_accounts() and not ctx.credential_member_id
         else contextlib.nullcontext()
     )
     try:
@@ -322,6 +325,25 @@ async def stream_cli_run(
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
 
+    # 账号池模式：把选中账号的凭据隔离物化进本次运行目录 / 隔离家目录。
+    provider = definition.account_provider() if ctx.credential_member_id else None
+    account_mount = None
+    if provider is not None and ctx.credential_slot_ref:
+        try:
+            account_mount = await asyncio.to_thread(
+                provider.materialize,
+                ctx.credential_slot_ref,
+                run_dir=run_dir,
+                home_dir=Path(ctx.home_dir) if ctx.home_dir else None,
+            )
+        except (KeyError, RuntimeError, OSError) as exc:
+            yield scrub_event(error(f"无法准备账号运行环境：{exc}"), _run_secrets(ctx))
+            yield run_finished("error")
+            shutil.rmtree(run_dir, ignore_errors=True)
+            return
+        ctx.credential_env = dict(account_mount.env)
+        ctx.credential_base_sha256 = account_mount.base_sha256
+
     cwd = invocation.cwd or ctx.workspace_dir or os.getcwd()
     Path(cwd).mkdir(parents=True, exist_ok=True)
 
@@ -336,7 +358,9 @@ async def stream_cli_run(
     apply_to_run_env(env, ctx.network_mode, ctx.network_proxy)
     #: 用户安装脚本常把可执行文件放到 ~/.local/bin，服务进程的 PATH 可能不含该目录，
     #: 这里补上，让 hermes 等用户安装的 CLI 内核能被找到。
-    home = env.get("HOME", "")
+    #: 注意用**真实**家目录（合并账号隔离环境变量之前），否则 fake HOME 会让
+    #: 子进程找不到 ~/.local/bin 里的内核可执行文件。
+    home = os.environ.get("HOME") or os.environ.get("USERPROFILE", "")
     if home:
         local_bin = os.path.join(home, ".local", "bin")
         path = env.get("PATH", "")
@@ -344,6 +368,9 @@ async def stream_cli_run(
             # 分隔符必须走 os.pathsep：Windows 上是分号，写死冒号会把整条 PATH
             # 粘成一条，内核连同 node 都找不到（路径里出现「C:\x:C:\y」这种）。
             env["PATH"] = f"{local_bin}{os.pathsep}{path}" if path else local_bin
+    #: 账号池物化出的环境变量放最后合并，覆盖宿主机 HOME / 内核配置目录等。
+    if ctx.credential_env:
+        env.update(ctx.credential_env)
     env = {k: v.replace("{{RUN_DIR}}", str(run_dir)) for k, v in env.items()}
 
     executable = shutil.which(argv[0]) if argv else None
@@ -378,7 +405,9 @@ async def stream_cli_run(
                 "invocation": {
                     "argv": _redact(argv, env, *_run_secrets(ctx)),
                     "stdin": invocation.stdin,
-                    "env_keys": sorted({*invocation.env, *(ctx.credentials or {})}),
+                    "env_keys": sorted(
+                        {*invocation.env, *(ctx.credentials or {}), *ctx.credential_env}
+                    ),
                     "files": sorted((invocation.files or {}).keys()),
                     "cwd": str(cwd),
                 },
@@ -549,6 +578,18 @@ async def stream_cli_run(
         _close_pipes(process)
         # 先擦除完整凭据，再截取轨迹、日志和错误尾部，避免截断后残留半枚令牌。
         stderr_text = scrub("".join(stderr_chunks).strip(), _run_secrets(ctx)) or ""
+        # 账号池：在清理本次运行目录**之前**回写刷新过的凭据（fake HOME 就在 run_dir 下）。
+        if provider is not None and ctx.credential_slot_ref and account_mount is not None:
+            try:
+                await asyncio.to_thread(
+                    provider.capture,
+                    ctx.credential_slot_ref,
+                    run_dir=run_dir,
+                    home_dir=Path(ctx.home_dir) if ctx.home_dir else None,
+                    base_sha256=account_mount.base_sha256,
+                )
+            except Exception:  # noqa: BLE001 - 回写失败记告警，不阻断清理与收尾
+                logger.warning("回写账号凭据失败（不影响本次运行结果）", exc_info=True)
         shutil.rmtree(run_dir, ignore_errors=True)
 
     # 运行结束 / 取消：把原始 stdout 行与退出码落成一条 response（子进程内部的 HTTP 不可见）。

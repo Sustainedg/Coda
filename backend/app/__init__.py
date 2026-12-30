@@ -1,11 +1,54 @@
 from __future__ import annotations
 
-__version__ = "V0.1.21"
+__version__ = "V0.1.22"
 
 #: 版本记录（最新在前）。版本号只在公开发版时递增，日常提交不动版本号。
 #: 版本号采用「V主.次.修订」三段式：V0.1 是首个公开版本，后续修订顺延。
 #: 此前的 V0.01–V0.43 为内部迭代编号，不再逐条单列。
 VERSION_HISTORY: tuple[dict[str, object], ...] = (
+    {
+        "version": "V0.1.22",
+        "date": "2026-12-30",
+        "title": "Windows 桌面端初始化与启动深度优化（W1–W5）· 直跑只读后端与运行时 Zip 打包",
+        "highlights": (
+            "【性能】Windows 内嵌运行时瘦身修复：fetch-python / fetch-node 同时兼容 Windows "
+            "（Lib/、DLLs/、node_modules/）与 POSIX 目录布局，清理 tcl/tk 与 Tk DLL、include、"
+            "stdlib 自带单测、idlelib/turtledemo/distutils 等开发模块及 37 个 *.pdb（释放约 68 MB），"
+            "并清理 greenlet 单测与编译头；运行时文件数从 6,400+ 降至约 2,300",
+            "【性能】消除后端 yield 后阻塞首包 /api/health：预热、可用性检测、模型目录、IM、备份、"
+            "设备探活统一延迟 0.5s 后再拉起；模型目录的 SSL 上下文改用 httpx.create_ssl_context "
+            "在工作线程创建；availability 调度器启动先让行 1s，不再与端口监听争抢事件循环",
+            "【性能】桌面端直跑只读 resources/app-backend：打包态不再把 55MB 后端代码复制到 "
+            "userData/releases/<版本>，安装收尾不再执行 21.6s 的安装期预热；构建期用 afterPack "
+            "以 checked-hash 预编译后端与 MCP 脚本（本次 win-unpacked 为 173 个 .pyc），"
+            "打包态注入 PYTHONDONTWRITEBYTECODE=1；历史 releases/ 于启动 5s 后先摘指针再安全清理，"
+            "保留 CODA_LEGACY_RELEASES_BOOTSTRAP=1 回滚旧布局",
+            "【性能】Windows Python 运行时 Zip 打包：纯 Python 标准库 → python311.zip，纯 Python "
+            "第三方依赖 → Lib/site-packages/_coda_deps.zip + _coda_deps.pth（ZIP_STORED、checked-hash、"
+            "固定时间戳，含二进制或数据文件的包留在磁盘）；check-runtimes 改为真实 import 校验并"
+            "兼容 Zip 布局；重复构建按顶层包去重合并，不产生重复条目或残留旧子模块",
+            "【功能】启动可观测性与桌面瘦身：桌面壳注入 CODA_SPAWN_TS_MS，backend.log 输出「后端模块"
+            "加载完成（距 spawn Xs）」；桌面本机模式默认关闭 /docs、/redoc、/openapi.json（SPA 兜底也"
+            "返回 404），可用 CODA_ENABLE_OPENAPI 显式覆盖",
+            "【功能】桌面端体感优化：上次连接的远程设备 2.5s 内探活通过即先加载远端 UI，本机后端在"
+            "后台异步启动；切回本机 / 打开连接管理器会等待就绪并在失败时明确提示与恢复远端界面，"
+            "连接管理器的等待页放在独立窗口、绝不覆盖远端主界面；新增开机自动启动（Windows Run 项 / "
+            "macOS 登录项）带 --hidden 静默驻留托盘，设置页「开机自动启动」开关仅安装版可用；再次"
+            "启动实例可瞬间唤出已就绪窗口",
+            "【修复】未配置 WebDAV 地址时定时备份不再每 60 秒触发必然失败并刷屏；Windows 后端日志"
+            "补齐 PYTHONUTF8 / PYTHONIOENCODING，中文不再乱码；Windows 上 0.0.0.0 已占用的端口不再"
+            "被误判为空闲（绑定后再连接确认）；远程加载与本机启动同时失败时走致命失败收尾而不是"
+            "卡在启动页",
+            "【验证】后端定向回归 121 passed（含备份、配置、启动预热、模型目录、架构与文档一致性"
+            "守卫）；前端 tsc --noEmit 与 npm run build 通过；桌面端 typecheck / compile 与 "
+            "check-runtimes 真实 import 通过；win-unpacked 隔离 user-data 目录冒烟 exit 0（mode=bundled、"
+            "无 releases / venv / install.log，日志中文正常），--hidden 启动窗口句柄为 0、再次启动"
+            "实例可正常唤出；Scheme C 用打包后 python.exe -m venv 与 venv pip --version 均通过",
+            "【其他】桌面端与网页 / 后端同版本 0.1.22（desktop/package.json 与 package-lock 同步）；"
+            "安装包由桌面 CI 追加到同一个 v0.1.22 Release（Win x64 与 macOS arm64 / x64），并刷新"
+            "滚动 Release desktop-latest；NSIS 安装包真机安装/冷启指标对比随后执行",
+        ),
+    },
     {
         "version": "V0.1.21",
         "date": "2026-12-29",

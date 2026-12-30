@@ -8,7 +8,6 @@
  * → IM 在线、工单协作、生成中的回复都不中断。
  */
 import { app, BrowserWindow, Tray, Menu, dialog, ipcMain, shell, nativeTheme } from 'electron';
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -16,7 +15,7 @@ import { findFreePort, isPortInUse } from './ports';
 import { waitForHealth } from './health';
 import { spawnBackend, watchBackendRestart, type BackendHandle } from './backend';
 import { ensurePythonRuntime } from './pythonRuntime';
-import { bootstrapBundledBackend } from './bootstrap';
+import { bootstrapBundledBackend, cleanupLegacyReleases } from './bootstrap';
 import {
   ensureLayout,
   dataDir,
@@ -32,6 +31,7 @@ import {
   startupLastLogPath,
   prewarmLogPath,
   pythonRuntimeDir,
+  legacyReleasesBootstrapEnabled,
 } from './paths';
 import {
   createLocalSessionToken,
@@ -66,13 +66,28 @@ import {
 const smokeMode = process.env.CODA_DESKTOP_SMOKE === '1';
 
 /**
- * 安装期预热模式（P2/M3）：NSIS 的 customInstall 在文件解压完成后以
- * `Coda.exe --prewarm` 调起（ExecWait），把「首启才做的静态准备」前移到安装期：
- * 物化后端到 releases/<版本>、校验方案 A、用内嵌解释器 compileall 预编译字节码。
- * 不建窗口 / 托盘、不起后端、不初始化数据库、绝不 pip——安装器环境不可假设能联网。
- * 失败只写 prewarm.log 并退出 1：首启会原样补做，安装结果不受影响。
+ * 安装期自检模式（保留给外部脚本调用）：NSIS 不再调用它（物化与预编译都已消失或前移到构建期），
+ * 这里只做轻量检查：目录布局 + 方案 A，不再拷贝后端、也不 compileall。
+ * 不建窗口 / 托盘、不起后端、不初始化数据库、绝不 pip。失败只写 prewarm.log 并退出 1。
  */
 const prewarmMode = process.argv.includes('--prewarm');
+
+/**
+ * 是否以「后台静默启动」进入（开机自启带 `--hidden`，或 macOS 登录项以隐藏模式打开）。
+ * 冒烟模式永远按常规启动，不受登录项设置影响。
+ */
+function resolveStartHidden(): boolean {
+  if (smokeMode) return false;
+  if (process.argv.includes('--hidden')) return true;
+  if (process.platform === 'darwin') {
+    try {
+      return Boolean(app.getLoginItemSettings().wasOpenedAsHidden);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 
 // ---- P0：启动阶段跟踪 + 耗时埋点（startup.log） ----
 
@@ -338,6 +353,45 @@ function registerLanIpc(): void {
   });
 }
 
+/** 开机自启只对安装版开放（开发模式把 electron.exe 注册进系统自启毫无意义）。 */
+function autoStartSupported(): boolean {
+  return app.isPackaged && (process.platform === 'win32' || process.platform === 'darwin');
+}
+
+/**
+ * 「设置 → 桌面 → 开机自动启动」的 IPC：仅本机页面可访问。
+ * 安装版通过系统登录项（Windows Run 项 / macOS Login Item）以 `--hidden` 启动到托盘。
+ */
+function registerAutoStartIpc(): void {
+  ipcMain.handle('desktop-autostart:get', (event) => {
+    if (!isTrustedLocalSender(event, backendPort)) return { error: '不允许的页面' };
+    if (!autoStartSupported()) return { supported: false, enabled: false };
+    try {
+      return {
+        supported: true,
+        enabled: Boolean(app.getLoginItemSettings({ args: ['--hidden'] }).openAtLogin),
+      };
+    } catch (err) {
+      return { error: `读取开机自动启动设置失败：${(err as Error).message}` };
+    }
+  });
+
+  ipcMain.handle('desktop-autostart:set', (event, enabled: unknown) => {
+    if (!isTrustedLocalSender(event, backendPort)) return { error: '不允许的页面' };
+    if (!autoStartSupported()) return { error: '仅安装版支持开机自动启动' };
+    const on = Boolean(enabled);
+    try {
+      app.setLoginItemSettings({
+        openAtLogin: on,
+        ...(process.platform === 'win32' ? { args: ['--hidden'] } : { openAsHidden: true }),
+      });
+      return { ok: true, enabled: on };
+    } catch (err) {
+      return { error: `设置开机自动启动失败：${(err as Error).message}` };
+    }
+  });
+}
+
 /**
  * 「设置 → 桌面 → 数据目录」的 IPC。
  *
@@ -479,6 +533,17 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let backend: BackendHandle | null = null;
 let backendPort: number | null = null;
+/** 是否后台静默启动（不显示主窗口，只驻留托盘）。 */
+let startHidden = false;
+/** 本机会话令牌：main() 启动时生成一次，startLocalBackend 与 preload 共用。 */
+let localSessionToken = '';
+/** 后台启动本机后端的 Promise（远程优先模式）；失败信息留在 localBackendError。 */
+let localBackendReady: Promise<string> | null = null;
+let localBackendError: string | null = null;
+let localBackendVersion: string | null = null;
+let localReady = false;
+/** 壳自更新只初始化一次（远程优先与本机路径都会走到 ensureAutoUpdate）。 */
+let autoUpdateStarted = false;
 /** 连接管理器窗口（本机 `/connect` 页面；远程模式下主窗口是远端 UI，管理入口不能占它）。 */
 let connectWindow: BrowserWindow | null = null;
 /** 当前激活的远程连接；null = 本机模式。 */
@@ -547,13 +612,13 @@ async function runPrewarm(): Promise<void> {
   };
 
   try {
-    // ① 目录布局（5s）：建 data / releases / python / node 目录
+    // ① 目录布局（5s）：建 data / python / node 目录（打包态默认不再建 releases/）
     await withTimeout('layout', 5_000, () => ensureLayout());
-    // ② 物化后端（30s）：57MB 拷贝，机械盘 / 杀软扫描下会慢，
-    //    这是「安装多花几十秒换首启秒开」的显式交换
-    await withTimeout('bootstrap', 30_000, () => {
+    // ② 定位后端目录（10s）：打包态直接使用安装目录内的只读 app-backend；
+    //    回滚开关打开时才物化到 releases/。字节码已在构建期（afterPack）预编译。
+    await withTimeout('bootstrap', 10_000, () => {
       const boot = bootstrapBundledBackend();
-      log(`物化完成 releases/${path.basename(boot.ranDir)} firstBoot=${boot.firstBoot}`);
+      log(`后端目录就绪 ${boot.ranDir} firstBoot=${boot.firstBoot}`);
       ranDir = boot.ranDir;
     });
   } catch (err) {
@@ -566,8 +631,6 @@ async function runPrewarm(): Promise<void> {
     // ③ 方案 A 校验（5s）：内置解释器 + 关键依赖 + 指纹。
     //    失败不 pip，只写日志给首启兜底提示。
     await withTimeout('scheme-a-check', 5_000, () => checkSchemeA(materialized, log));
-    // ④ 字节码预编译（30s）：用内嵌解释器 compileall，失败忽略（首次 import 会自己编译）
-    await withTimeout('compileall', 30_000, () => runCompileAll(materialized, log));
   }
 
   log(`prewarm 结束 exit=${exitCode}（总耗时 ${Date.now() - totalAnchor}ms）`);
@@ -593,7 +656,16 @@ function checkSchemeA(ranDir: string, log: (message: string) => void): void {
   const sitePackages = process.platform === 'win32'
     ? path.join(bundledRoot, 'Lib', 'site-packages')
     : path.join(bundledRoot, 'lib', 'python3.11', 'site-packages');
-  const required = ['fastapi', 'uvicorn', 'sqlalchemy', 'aiosqlite', 'pydantic', 'httpx'];
+  const depsZip = path.join(sitePackages, '_coda_deps.zip');
+  const zipped = fs.existsSync(depsZip);
+  if (zipped && !fs.existsSync(path.join(sitePackages, '_coda_deps.pth'))) {
+    log('方案 A 校验：存在 _coda_deps.zip 但缺少 _coda_deps.pth（首启将走 venv 兜底）');
+    return;
+  }
+  // 纯 Python 依赖打进 _coda_deps.zip 后磁盘上不再有散目录；原生扩展（pydantic_core）仍留在磁盘。
+  const required = zipped
+    ? ['pydantic_core']
+    : ['fastapi', 'uvicorn', 'sqlalchemy', 'aiosqlite', 'pydantic', 'httpx'];
   const missing = required.filter((name) => !fs.existsSync(path.join(sitePackages, name)));
   if (missing.length > 0) {
     log(`方案 A 校验：site-packages 缺 ${missing.join(' / ')}（首启将走 venv 兜底）`);
@@ -635,49 +707,20 @@ function requirementsSha256(file: string): string {
   }
 }
 
-/**
- * 用内嵌解释器 compileall 预编译后端与 MCP 脚本（§7.3）：
- * 只用内嵌 3.11，保证 .pyc magic 与运行时一致；失败忽略（首次 import 会自己编译）。
- */
-function runCompileAll(ranDir: string, log: (message: string) => void): void {
-  const python = pythonRuntimeExe(path.join(process.resourcesPath, 'python-runtime', 'python'));
-  if (!fs.existsSync(python)) {
-    log('compileall 跳过：内嵌解释器不可用');
-    return;
-  }
-  const targets = [
-    path.join(ranDir, 'backend'),
-    path.join(ranDir, 'scripts', 'mcp'),
-  ].filter((dir) => fs.existsSync(dir));
-  if (targets.length === 0) return;
-  try {
-    // 同步跑：prewarm 本来就是短命进程，异步化只会拖长 ExecWait 等待。
-    const result = spawnSync(python, ['-m', 'compileall', '-q', ...targets], {
-      timeout: 30_000,
-      windowsHide: true,
-      encoding: 'utf8',
-    });
-    if (result.status === 0) {
-      log('compileall 完成（backend + scripts/mcp）');
-    } else {
-      log(`compileall 非零退出 status=${result.status}（忽略，首次 import 会自己编译）`);
-    }
-  } catch (err) {
-    log(`compileall 失败（忽略）：${(err as Error).message}`);
-  }
-}
-
 async function main(): Promise<void> {
   await app.whenReady();
+  startHidden = resolveStartHidden();
   registerWindowControls();
   // 本机免登录：令牌每次启动重新生成；preload 用同步 IPC 取它并写进 localStorage。
   // 远程模式下，远端 origin 取的是配对换来的设备令牌（按 origin 严格比对）。
-  const localSessionToken = createLocalSessionToken();
+  localSessionToken = createLocalSessionToken();
   registerSessionIpc(() => backendPort, (origin) => tokenForOrigin(origin));
   // 「设置 → 桌面 → 数据目录」的 IPC：读取 / 打开 / 迁移并重启。
   registerDataDirIpc();
   // 「允许局域网连接」：让远端 Coda 把对话派发到本机执行。
   registerLanIpc();
+  // 「设置 → 桌面 → 开机自动启动」的 IPC（仅安装版）。
+  registerAutoStartIpc();
   registerConnectionIpc({
     isLocalSender: (event) => isTrustedLocalSender(event, backendPort),
     isAppSender: (event) =>
@@ -722,55 +765,29 @@ async function main(): Promise<void> {
       `[desktop] 内置 Node：${bundledNodeBinDir() ?? '未找到（回退到系统 PATH）'}` +
         `${nodeVersion ? ` / ${nodeVersion}` : ''}\n`,
     );
-    // ⓪ 首启 / 整包升级后物化：安装包内置代码 → releases/<版本>/（托管模式布局，自更新的地基）
-    const bootstrapAnchor = Date.now();
-    enterStage('bootstrap');
-    const { ranDir, firstBoot } = bootstrapBundledBackend();
-    logStartupElapsed(`bootstrap done version=${path.basename(ranDir)} firstBoot=${firstBoot}`, bootstrapAnchor);
-    // ① 端口：首选 8010（和其他宿主一致），被占则退到随机空闲端口
-    backendPort = await pickPort();
-    // ② Python 运行时：打包版优先用内置解释器（依赖已预装，零网络、零拷贝）；
-    // 只有指纹对不上 / 开发模式才回退到 venv + 离线 wheelhouse / 在线 pip。
-    // 依赖清单从实际运行目录取：packaged 下就是 releases/<版本>，不依赖 current 指针。
-    const runtimeAnchor = Date.now();
-    enterStage('runtime');
-    const runtime = await ensurePythonRuntime(ranDir, (p) => progress(p.message));
-    logStartupElapsed(`runtime done mode=${runtime.mode}`, runtimeAnchor);
-    process.stdout.write(`[desktop] Python 运行时：${runtime.mode}\n`);
-    // ③ 起后端（cwd 留在 ranDir，保持与 entrypoint.sh 的 exec 行为一致）
-    progress('启动后端服务…');
-    enterStage('spawn');
-    backend = spawnBackend({
-      port: backendPort,
-      backendRoot: path.join(ranDir, 'backend'),
-      python: runtime.python,
-      localSessionToken,
-      // 「允许局域网连接」：远端 Coda 要把对话派发到本机执行时，本机必须对外可达。
-      lanAccess: lanAccessEnabled(),
-      shellVersion: app.getVersion(),
-    });
-    logStartupLine(`backend spawned pid=${backend.child.pid ?? 'unknown'} port=${backendPort}`);
-    // ④ 健康检查门控（进程感知：进程活着就等，退出立即失败；默认 180s / 环境变量可调）
-    progress('等待服务就绪…');
-    enterStage('health');
-    const healthAnchor = Date.now();
-    let lastWaitedReport = 0;
-    const { version } = await waitForHealth(backendPort, {
-      isAlive: () => backend?.isAlive() ?? false,
-      exitCode: () => backend?.child.exitCode ?? null,
-      onProgress: (waited) => {
-        // 每秒把等待时长回显到启动页（「等待服务就绪… 12s」），日志 5 秒一行
-        if (waited !== lastWaitedReport) {
-          lastWaitedReport = waited;
-          progress(`等待服务就绪… ${waited}s`);
-          if (waited % 5 === 0) {
-            logStartupLine(`health waiting (${waited}s)`);
-          }
-        }
-      },
-    });
-    logStartupElapsed(`health ok version=${version}`, healthAnchor);
-    progress('就绪');
+    // ① 端口探测：放在远程优先判断之前，远端模式也要给后台启动的本机后端留好端口。
+    const port = await pickPort();
+    backendPort = port;
+
+    // 远程优先：非冒烟模式且存在已激活的远程设备且 2.5 秒内可达 → 立即进入远端 UI；
+    // 本机后端在后台异步启动，不阻塞远端页面交互（远程模式秒开）。
+    if (!smokeMode) {
+      const restored = await restoreActiveProfile(2_500);
+      if (restored) {
+        activeProfile = restored;
+        createTray();
+        startLocalBackendInBackground(port);
+        await loadRemoteApp(restored);
+        logStartupLine(`startup complete (${Date.now() - bootAnchor}ms)`);
+        ensureAutoUpdate();
+        // 延迟清理历史上堆积的 userData/releases/ 副本（不占启动关键路径）
+        setTimeout(() => cleanupLegacyReleases(), 5_000).unref?.();
+        return;
+      }
+    }
+
+    // 本机启动路径：启动页显示进度，后端就绪后加载本机 UI。
+    const version = await startLocalBackend(port, true);
     logStartupLine(`startup complete (${Date.now() - bootAnchor}ms)`);
     if (smokeMode) {
       // 本机免登录链路也纳入冒烟：桌面本机模式下，回环地址（127.0.0.1）带不带
@@ -799,28 +816,13 @@ async function main(): Promise<void> {
     }
     // ⑤ 托盘（关窗=隐藏到托盘的前提；图标缺失时降级跳过）
     createTray();
-    // ⑥ 加载主界面：上次是远程且可达就继续远程，否则本机（R5：断网时不卡在错误页）
-    const restored = await restoreActiveProfile();
-    if (restored) {
-      activeProfile = restored;
-      await loadRemoteApp(restored);
-    } else {
-      await switchToLocal();
-    }
-    // ⑦ execv 看门狗：界面里点「安装更新」后，后端同 PID 换血，这里负责刷新页面。
-    // 远程模式下**不**刷新窗口：远端 UI 与本地后端自更新无关，刷新会把用户踢回远端首页。
-    restartWatcher = watchBackendRestart(backendPort, version, () => {
-      if (activeProfile) {
-        process.stdout.write('[desktop] 后端已自更新（远程模式，不刷新窗口）\n');
-        return;
-      }
-      process.stdout.write(`[desktop] 后端已自更新 → 刷新窗口\n`);
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        void mainWindow.loadURL(localAppUrl());
-      }
-    });
-    // ⑧ 壳自身更新（electron-updater）：启动 20 秒后自动检查一次，之后每 6 小时一次
-    setupAutoUpdate();
+    // ⑥ 加载本机主界面（远程配置已在上方确认不可达 / 未配置）
+    await loadLocalApp();
+    onLocalBackendReady(version);
+    // ⑦ 壳自身更新（electron-updater）：启动 20 秒后自动检查一次，之后每 6 小时一次
+    ensureAutoUpdate();
+    // ⑧ 延迟清理历史上堆积的 userData/releases/ 副本（主界面已加载，不占启动关键路径）
+    setTimeout(() => cleanupLegacyReleases(), 5_000).unref?.();
   } catch (err) {
     startupError = `${(err as Error).message ?? err}`;
     logStartupLine(`startup failed at stage=${startupStage}: ${startupError}`);
@@ -838,6 +840,162 @@ async function main(): Promise<void> {
   }
 }
 
+/**
+ * 后台启动本机后端（远程优先路径）：不阻塞远端界面加载。
+ * 失败只记录，不自动弹致命弹窗；切回本机 / 打开连接管理器时再明确提示。
+ */
+function startLocalBackendInBackground(port: number): void {
+  const ready = startLocalBackend(port, false).then((version) => {
+    onLocalBackendReady(version);
+    return version;
+  });
+  // 挂一个拒绝处理，避免后台失败变成未处理的 Promise 拒绝；await 方仍能拿到原始错误
+  ready.catch((err) => {
+    void (async () => {
+      // 后台启动失败也要收掉子进程，绝不留僵尸 uvicorn（铁律 10）
+      await backend?.stop(2_000);
+      backend = null;
+    })();
+    localBackendError = (err as Error).message ?? String(err);
+    logStartupLine(`local backend startup failed at stage=${startupStage}: ${localBackendError}`);
+    process.stdout.write(`[desktop] 本机后端后台启动失败：${localBackendError}\n`);
+  });
+  localBackendReady = ready;
+}
+
+/**
+ * 启动本机后端：bootstrap → Python 运行时 → spawn → 健康检查。
+ * 供「本机优先」前台路径与「远程优先」后台路径复用。
+ */
+async function startLocalBackend(port: number, showProgress: boolean): Promise<string> {
+  const progress = showProgress ? sendProgressStage : (_message: string): void => undefined;
+  // ⓪ 定位 / 物化后端代码（默认直跑安装目录只读 app-backend；回滚开关才走 releases/）
+  const bootstrapAnchor = Date.now();
+  enterStage('bootstrap');
+  const { ranDir, firstBoot } = bootstrapBundledBackend();
+  logStartupElapsed(`bootstrap done version=${path.basename(ranDir)} firstBoot=${firstBoot}`, bootstrapAnchor);
+  // ① Python 运行时：打包版优先用内置解释器（依赖已预装，零网络、零拷贝）；
+  // 只有指纹对不上 / 开发模式才回退到 venv + 离线 wheelhouse / 在线 pip。
+  const runtimeAnchor = Date.now();
+  enterStage('runtime');
+  const runtime = await ensurePythonRuntime(ranDir, (p) => progress(p.message));
+  logStartupElapsed(`runtime done mode=${runtime.mode}`, runtimeAnchor);
+  process.stdout.write(`[desktop] Python 运行时：${runtime.mode}\n`);
+  // ② 起后端（cwd 留在 ranDir，保持与 entrypoint.sh 的 exec 行为一致）
+  progress('启动后端服务…');
+  enterStage('spawn');
+  backend = spawnBackend({
+    port,
+    backendRoot: path.join(ranDir, 'backend'),
+    python: runtime.python,
+    localSessionToken,
+    // 「允许局域网连接」：远端 Coda 要把对话派发到本机执行时，本机必须对外可达。
+    lanAccess: lanAccessEnabled(),
+    shellVersion: app.getVersion(),
+    packaged: app.isPackaged,
+  });
+  logStartupLine(`backend spawned pid=${backend.child.pid ?? 'unknown'} port=${port}`);
+  // ③ 健康检查门控（进程感知：进程活着就等，退出立即失败；默认 180s / 环境变量可调）
+  progress('等待服务就绪…');
+  enterStage('health');
+  const healthAnchor = Date.now();
+  let lastWaitedReport = 0;
+  const { version } = await waitForHealth(port, {
+    isAlive: () => backend?.isAlive() ?? false,
+    exitCode: () => backend?.child.exitCode ?? null,
+    onProgress: (waited) => {
+      // 每秒把等待时长回显到启动页（「等待服务就绪… 12s」），日志 5 秒一行
+      if (waited !== lastWaitedReport) {
+        lastWaitedReport = waited;
+        progress(`等待服务就绪… ${waited}s`);
+        if (waited % 5 === 0) {
+          logStartupLine(`health waiting (${waited}s)`);
+        }
+      }
+    },
+  });
+  logStartupElapsed(`health ok version=${version}`, healthAnchor);
+  localBackendVersion = version;
+  localReady = true;
+  if (showProgress) progress('就绪');
+  return version;
+}
+
+/** 本机后端就绪后的收尾（幂等）：托盘 + 旧 releases 布局的 execv 看门狗 + 刷新托盘菜单。 */
+function onLocalBackendReady(version: string): void {
+  localBackendVersion = version;
+  localReady = true;
+  createTray();
+  if (legacyReleasesBootstrapEnabled() && !restartWatcher && backendPort) {
+    restartWatcher = watchBackendRestart(backendPort, version, () => {
+      if (activeProfile) {
+        process.stdout.write('[desktop] 后端已自更新（远程模式，不刷新窗口）\n');
+        return;
+      }
+      process.stdout.write(`[desktop] 后端已自更新 → 刷新窗口\n`);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        void mainWindow.loadURL(localAppUrl());
+      }
+    });
+  }
+  rebuildTrayMenu();
+}
+
+/** 壳自更新只初始化一次。 */
+function ensureAutoUpdate(): void {
+  if (autoUpdateStarted) return;
+  autoUpdateStarted = true;
+  setupAutoUpdate();
+}
+
+/**
+ * 等待本机后端就绪；showWaiting 为真时先把主窗口切到启动页并提示等待文案。
+ * 失败返回明确错误，由调用方决定弹窗与恢复远程界面。
+ */
+async function waitForLocalBackendReady(
+  showWaiting = true,
+): Promise<{ ok: true; version: string } | { ok: false; error: string }> {
+  if (localReady) return { ok: true, version: localBackendVersion ?? '' };
+  if (localBackendError) return { ok: false, error: localBackendError };
+  if (!localBackendReady) {
+    return { ok: false, error: '本机服务尚未就绪，请重启应用后重试' };
+  }
+  if (showWaiting && mainWindow && !mainWindow.isDestroyed()) {
+    await loadSplash();
+    sendProgress('正在等待本机服务就绪…');
+  }
+  try {
+    const version = await localBackendReady;
+    return { ok: true, version };
+  } catch (err) {
+    return {
+      ok: false,
+      error: localBackendError ?? ((err as Error).message ?? String(err)),
+    };
+  }
+}
+
+/** 切回本机失败：明确弹窗提示，并恢复远程界面（不影响用户继续使用远程模式）。 */
+async function notifyLocalSwitchFailure(error: string): Promise<{ ok: false; error: string }> {
+  const hasRemote = Boolean(activeProfile);
+  await dialog.showMessageBox({
+    type: 'error',
+    title: '本机服务启动失败',
+    message: '无法切回本机模式',
+    detail: hasRemote
+      ? `${error}\n\n当前仍可使用远程模式；如需本机模式，请查看日志后重启应用。`
+      : `${error}\n\n请查看日志后重启应用。`,
+  });
+  if (activeProfile && mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      await mainWindow.loadURL(`${activeProfile.endpoint}/`);
+    } catch (err) {
+      process.stdout.write(`[desktop] 恢复远程界面失败：${(err as Error).message}\n`);
+    }
+  }
+  return { ok: false, error };
+}
+
 /** 本机后端的根地址（端口为空时返回 127.0.0.1:8010 仅为兜底）。 */
 function localAppUrl(): string {
   return `http://127.0.0.1:${backendPort ?? 8010}/`;
@@ -845,18 +1003,17 @@ function localAppUrl(): string {
 
 /** 当前允许在壳内导航的 origin：本机后端 + 当前激活的远程设备。 */
 function isAllowedNavigation(url: string): boolean {
-  if (!backendPort) return false;
   try {
     const parsed = new URL(url);
-    if (
+    // 先判断当前激活的远程 origin：远程优先加载时本机后端可能还没就绪（backendPort 尚未有进程）。
+    const remote = activeProfile ? originOf(activeProfile.endpoint) : null;
+    if (remote && parsed.origin === remote) return true;
+    if (!backendPort) return false;
+    return (
       parsed.protocol === 'http:' &&
       (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') &&
       parsed.port === String(backendPort)
-    ) {
-      return true;
-    }
-    const remote = activeProfile ? originOf(activeProfile.endpoint) : null;
-    return Boolean(remote && parsed.origin === remote);
+    );
   } catch {
     return false;
   }
@@ -898,14 +1055,20 @@ async function loadRemoteApp(profile: ConnectionProfile): Promise<void> {
     process.stdout.write(`[desktop] 加载远程设备失败：${(err as Error).message}\n`);
     deactivateProfile();
     activeProfile = null;
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    // 远程优先加载时本机后端可能还在后台启动：等它就绪再切回本机，避免加载到空端口。
+    const local = await waitForLocalBackendReady(true);
+    if (local.ok && mainWindow && !mainWindow.isDestroyed()) {
       await mainWindow.loadURL(localAppUrl());
     }
     await dialog.showMessageBox({
       type: 'warning',
       title: '连接远程设备失败',
-      message: `连不上「${profile.name}」，已切回本机。`,
-      detail: (err as Error).message,
+      message: local.ok
+        ? `连不上「${profile.name}」，已切回本机。`
+        : `连不上「${profile.name}」，本机服务也未就绪。`,
+      detail: local.ok
+        ? (err as Error).message
+        : `${(err as Error).message}\n本机服务：${local.error}`,
     });
   }
   rebuildTrayMenu();
@@ -925,6 +1088,10 @@ async function connectToProfile(id: string): Promise<{ ok: boolean; error?: stri
 
 /** 切回本机。 */
 async function switchToLocal(): Promise<{ ok: boolean; error?: string }> {
+  // 远程优先模式下本机后端可能仍在后台启动：先把启动页提示出来并等它就绪；
+  // 失败时明确弹窗，并恢复远程界面，不把用户留在失败页。
+  const ready = await waitForLocalBackendReady(true);
+  if (!ready.ok) return notifyLocalSwitchFailure(ready.error);
   deactivateProfile();
   if (connectWindow && !connectWindow.isDestroyed()) connectWindow.close();
   await loadLocalApp();
@@ -937,7 +1104,13 @@ async function switchToLocal(): Promise<{ ok: boolean; error?: string }> {
  * 独立窗口而不是复用主窗口：远程模式下主窗口正在显示远端 UI，把它导航到本机的
  * `/connect` 会把远端页面整个踢掉。连接管理器始终由**本机后端**提供。
  */
-function openConnectionManager(): void {
+async function openConnectionManager(): Promise<void> {
+  // 连接管理器由本机后端提供：本机后端还在后台启动时先等待；失败则明确提示并恢复远程界面。
+  const ready = await waitForLocalBackendReady(true);
+  if (!ready.ok) {
+    await notifyLocalSwitchFailure(ready.error);
+    return;
+  }
   if (!backendPort) return;
   if (connectWindow && !connectWindow.isDestroyed()) {
     connectWindow.show();
@@ -1030,7 +1203,8 @@ function createWindow(): void {
   // 就绪前先显示启动页（内联 HTML，无网络依赖）
   void loadSplash();
   mainWindow.once('ready-to-show', () => {
-    mainWindow?.show();
+    // 后台静默启动（开机自启）：不显示窗口，后端照常启动并等用户点托盘 / 再次启动时唤出
+    if (!startHidden) mainWindow?.show();
   });
   // 关窗 = 隐藏到托盘（后端继续跑）
   mainWindow.on('close', (event) => {
@@ -1234,6 +1408,7 @@ function rebuildTrayMenu(): void {
 }
 
 function createTray(): void {
+  if (tray) return;
   // 与网页同源的品牌图：macOS 模板图 / Windows 全彩 / Linux 品牌色剪影（见 trayIconPath）
   const iconPath = trayIconPath();
   if (!fs.existsSync(iconPath)) {

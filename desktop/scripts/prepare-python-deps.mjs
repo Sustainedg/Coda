@@ -124,7 +124,12 @@ const crossArgs = native
 
 function run(cmd, args) {
   console.log(`→ ${cmd} ${args.join(' ')}`);
-  execFileSync(cmd, args, { stdio: 'inherit', cwd: buildDir });
+  execFileSync(cmd, args, {
+    stdio: 'inherit',
+    cwd: buildDir,
+    // Windows 下的 Python 输出统一 UTF-8，避免中文提示乱码或特殊符号编码失败
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+  });
 }
 
 // ---- 1. wheelhouse：离线兜底的一份 wheel ----
@@ -169,6 +174,14 @@ const greenletInclude = path.join(runtimeRoot, 'Include', 'greenlet');
 if (fs.existsSync(greenletInclude)) {
   fs.rmSync(greenletInclude, { recursive: true, force: true });
   console.log('→ 已清理 Include/greenlet（仅编译期头文件）');
+}
+
+// ---- 2.6 Windows 运行时 Zip 打包（W3）：纯 Python 标准库 / 依赖收进两个 ZIP ----
+const zipScript = path.join(desktopRoot, 'scripts', 'zip-python-runtime.py');
+if (isWin && native && process.env.CODA_SKIP_PY_ZIP !== '1') {
+  run(targetPython, [zipScript, runtimeRoot]);
+} else if (isWin) {
+  console.log('→ 跳过运行时 Zip 打包（CODA_SKIP_PY_ZIP=1 或非本机目标）');
 }
 
 // ---- 3. 指纹：运行时与 wheelhouse 各写一份，启动时只认与 requirements 完全一致的那份 ----

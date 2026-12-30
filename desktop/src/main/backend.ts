@@ -15,6 +15,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { dataDir, backendLogPath } from './paths';
 import { desktopRuntimeEnv } from './runtimeEnv';
 
@@ -39,6 +40,8 @@ export interface SpawnOptions {
   lanAccess?: boolean;
   /** 桌面壳版本（写进日志分隔头，方便对着 startup.log 找同一轮启动）。 */
   shellVersion?: string;
+  /** 是否打包态（打包态直跑只读 app-backend 时据预编译字节码禁止运行期回写）。 */
+  packaged?: boolean;
 }
 
 export interface BackendHandle {
@@ -55,6 +58,18 @@ export interface BackendHandle {
 
 /** 后端日志的单文件大小上限；超过就轮转（backend.log → backend.log.1，只保两份）。 */
 const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
+
+/**
+ * 检查后端目录是否已带构建期预编译的字节码（app/__pycache__）。
+ * 打包态据此注入 PYTHONDONTWRITEBYTECODE，避免运行期往安装目录写 .pyc。
+ */
+function precompiledBytecodeReady(backendRoot: string): boolean {
+  try {
+    return fs.statSync(path.join(backendRoot, 'app', '__pycache__')).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 /**
  * 按大小轮转：`backend.log` 超过 5MB 时把旧的挪成 `backend.log.1`（原 .1 丢弃）。
@@ -172,6 +187,8 @@ export function spawnBackend(opts: SpawnOptions): BackendHandle {
         ...desktopRuntimeEnv(),
         CODA_PORT: String(opts.port),
         CODA_DATA_DIR: dataDir(),
+        // 启动分段计时：后端模块加载完成时据此打印「距 spawn 耗时」，便于定位慢启动。
+        CODA_SPAWN_TS_MS: String(Date.now()),
         // 平台本机回连地址（内置「系统管理 MCP」子进程用它访问管理接口）。
         // 严禁改成局域网 IP：否则本机子进程会以非回环来源访问管理接口，被 lan_guard 403 拦截。
         CODA_PUBLIC_BASE_URL: `http://127.0.0.1:${opts.port}`,
@@ -188,6 +205,11 @@ export function spawnBackend(opts: SpawnOptions): BackendHandle {
         // 不设置会让 backend.log 里的中文全部乱码。
         PYTHONUTF8: '1',
         PYTHONIOENCODING: 'utf-8',
+        // 打包态直跑只读 app-backend：安装目录里已有构建期预编译的 .pyc，
+        // 禁止运行期回写 __pycache__（安装目录可能只读或被安全软件拦截）。
+        ...(opts.packaged && precompiledBytecodeReady(opts.backendRoot)
+          ? { PYTHONDONTWRITEBYTECODE: '1' }
+          : {}),
         // 内置解释器的依赖版本必须自成一体：用户目录的 site-packages
         // （%APPDATA%\Python\Python311\site-packages）默认排在内置 site-packages
         // **之前**，客户机上残留的旧 typing_extensions 曾把打包的 4.16 遮蔽掉

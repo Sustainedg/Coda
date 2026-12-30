@@ -8,7 +8,7 @@
  *   │                     （对话数据全在这，卸载应用不清空，升级原样保留）
  *   ├── python/        ← embedded 解释器 + venv（首启联网装依赖，可随时删掉重建）
  *   ├── node/          ← npm 全局安装前缀 + 缓存（内核 CLI 装在这里，不碰系统 Node）
- *   └── releases/      ← 后端版本目录 + current 指针（复用主项目自更新机制）
+ *   └── releases/      ← 仅回滚开关打开时的旧布局（打包态默认直跑只读 app-backend）
  */
 import { app } from 'electron';
 import * as os from 'node:os';
@@ -199,9 +199,19 @@ export function venvPython(): string {
     : path.join(dir, 'bin', 'python');
 }
 
-/** 后端 releases 目录（自更新机制用，M1 阶段先放源码形态）。 */
+/** 后端 releases 目录（旧物化布局；默认打包态不再使用，仅回滚开关与清理旧副本时读写）。 */
 export function releasesDir(): string {
   return path.join(userDataRoot(), 'releases');
+}
+
+/**
+ * 是否回滚到旧的「把 app-backend 物化到 userData/releases/」布局。
+ *
+ * 桌面端统一走 electron-updater 整包更新，打包态默认直接从安装目录的
+ * resources/app-backend 只读运行；设 CODA_LEGACY_RELEASES_BOOTSTRAP=1 可回退。
+ */
+export function legacyReleasesBootstrapEnabled(): boolean {
+  return process.env.CODA_LEGACY_RELEASES_BOOTSTRAP === '1';
 }
 
 /**
@@ -317,7 +327,10 @@ export function ensureLayout(): void {
   // 「删掉 data 目录再启动」时布局完整，且不用等后端起得来）。
   ensureWritableDir(path.join(dataDir(), 'workspaces'), '工作目录根');
   ensureDir(pythonRuntimeDir(), 'Python 运行时目录');
-  ensureDir(releasesDir(), '后端版本目录');
+  // 默认打包态直跑只读 app-backend，不再需要 userData/releases；仅回滚开关打开时创建。
+  if (legacyReleasesBootstrapEnabled()) {
+    ensureDir(releasesDir(), '后端版本目录');
+  }
   ensureDir(nodeGlobalBinDir(), '内核安装目录');
   ensureDir(nodeCacheDir(), 'npm 缓存目录');
 }

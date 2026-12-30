@@ -15,6 +15,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 const BUILD = path.resolve(import.meta.dirname, '..', 'build');
 
@@ -46,8 +47,16 @@ function defaultTargets() {
   return process.arch === 'x64' ? ['linux-x64'] : [];
 }
 
+/** 当前构建机对应的目标名：仅它与目标一致时才能直接执行目标解释器做真实 import 校验。 */
+function nativeTarget() {
+  if (process.platform === 'win32') return 'win-x64';
+  if (process.platform === 'darwin') return process.arch === 'arm64' ? 'mac-arm64' : 'mac-x64';
+  return process.arch === 'x64' ? 'linux-x64' : null;
+}
+
 const targets = process.argv.slice(2);
 const requested = targets.length ? targets : defaultTargets();
+const hostTarget = nativeTarget();
 let failed = false;
 
 if (requested.length === 0) {
@@ -98,19 +107,57 @@ for (const target of requested) {
     const sitePackages = target.startsWith('win-')
       ? path.join(pyRoot, 'Lib', 'site-packages')
       : path.join(pyRoot, 'lib', 'python3.11', 'site-packages');
-    const REQUIRED_PKGS = [
-      'fastapi', 'uvicorn', 'starlette', 'sqlalchemy',
-      'aiosqlite', 'pydantic', 'pydantic_core', 'httpx',
-    ];
-    const missingPkgs = REQUIRED_PKGS.filter((name) => !fs.existsSync(path.join(sitePackages, name)));
-    if (missingPkgs.length > 0) {
-      console.error(
-        `✗ ${target} / site-packages 缺关键包：${missingPkgs.join('、')}\n` +
-          `  重跑：node scripts/prepare-python-deps.mjs ${target}`,
-      );
-      failed = true;
+    const pythonExe = path.join(BUILD, 'python-runtime', arch, ...layout.python);
+    if (target === hostTarget && fs.existsSync(pythonExe)) {
+      // 原生平台直接真实 import：同时验证 python311.zip、_coda_deps.zip 的 zipimport 链路
+      try {
+        execFileSync(
+          pythonExe,
+          [
+            '-c',
+            'import fastapi, uvicorn, starlette, sqlalchemy, aiosqlite, pydantic, ' +
+              'pydantic_core, httpx, cryptography, yaml, websockets, segno',
+          ],
+          {
+            stdio: 'pipe',
+            env: {
+              ...process.env,
+              PYTHONNOUSERSITE: '1',
+              PYTHONHOME: '',
+              PYTHONPATH: '',
+            },
+          },
+        );
+        console.log(`✓ ${target} / 真实 import 校验通过（散文件或 Zip 布局均覆盖）`);
+      } catch (err) {
+        const stderr = err && err.stderr ? String(err.stderr) : String(err);
+        console.error(
+          `✗ ${target} / 真实 import 校验失败：${stderr.trim()}\n` +
+            `  重跑：node scripts/prepare-python-deps.mjs ${target}`,
+        );
+        failed = true;
+      }
     } else {
-      console.log(`✓ ${target} / site-packages 关键包齐全（${REQUIRED_PKGS.length} 个）`);
+      // 跨架构（如 arm64 runner 检查 mac-x64）不执行目标解释器：按磁盘目录 / Zip 存在性检查
+      const REQUIRED_PKGS = [
+        'fastapi', 'uvicorn', 'starlette', 'sqlalchemy',
+        'aiosqlite', 'pydantic', 'pydantic_core', 'httpx',
+      ];
+      const hasDepsZip = fs.existsSync(path.join(sitePackages, '_coda_deps.zip'));
+      const missingPkgs = REQUIRED_PKGS.filter((name) => {
+        if (fs.existsSync(path.join(sitePackages, name))) return false;
+        // 原生扩展包（pydantic_core）必须留在磁盘；纯 Python 包可被打进 _coda_deps.zip
+        return !(hasDepsZip && name !== 'pydantic_core');
+      });
+      if (missingPkgs.length > 0) {
+        console.error(
+          `✗ ${target} / site-packages 缺关键包：${missingPkgs.join('、')}\n` +
+            `  重跑：node scripts/prepare-python-deps.mjs ${target}`,
+        );
+        failed = true;
+      } else {
+        console.log(`✓ ${target} / site-packages 关键包齐全（${REQUIRED_PKGS.length} 个）`);
+      }
     }
 
     // 指纹：.requirements-stamp 必须等于 backend/requirements.txt 的 sha256

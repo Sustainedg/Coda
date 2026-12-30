@@ -225,7 +225,10 @@ function detectPlatform(): string {
 }
 
 /** 探活：`GET /api/devices/info`，确认对面是 Coda 并拿到版本 / 鉴权形态。 */
-export async function probeDevice(endpoint: string): Promise<TestResult> {
+export async function probeDevice(
+  endpoint: string,
+  timeoutMs: number = PROBE_TIMEOUT_MS,
+): Promise<TestResult> {
   let base: string;
   try {
     base = normalizeEndpoint(endpoint);
@@ -241,7 +244,7 @@ export async function probeDevice(endpoint: string): Promise<TestResult> {
       };
     }
     const response = await fetch(`${base}/api/devices/info`, {
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
       return { ok: false, error: `设备返回 HTTP ${response.status}` };
@@ -460,7 +463,9 @@ export function deactivateProfile(): void {
  * 启动恢复：上次是远程且可达就继续远程；不可达回本机（R5，避免断网卡启动页）。
  * 返回要加载的配置；null 表示加载本机。
  */
-export async function restoreActiveProfile(): Promise<ConnectionProfile | null> {
+export async function restoreActiveProfile(
+  timeoutMs: number = PROBE_TIMEOUT_MS,
+): Promise<ConnectionProfile | null> {
   const store = readFile();
   if (!store.active_id) return null;
   const profile = store.profiles.find((item) => item.id === store.active_id);
@@ -468,7 +473,7 @@ export async function restoreActiveProfile(): Promise<ConnectionProfile | null> 
     writeFile({ ...store, active_id: null });
     return null;
   }
-  const probe = await probeDevice(profile.endpoint);
+  const probe = await probeDevice(profile.endpoint, timeoutMs);
   if (!probe.ok) {
     writeFile({ ...store, active_id: null });
     return null;

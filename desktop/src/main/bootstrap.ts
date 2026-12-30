@@ -1,25 +1,21 @@
 /**
- * 首启引导：把安装包内置的后端物化成「托管模式」布局（selfupdate.py 的契约）。
+ * 首启引导：确定本次要运行的后端目录。
  *
- * Docker 的 entrypoint.sh 做的同款事情，桌面版翻译成 TS：
+ * 桌面端统一走 electron-updater 整包更新（下载完整安装包），后端代码随安装包更新，
+ * 因此打包态默认**直接从安装目录的 `resources/app-backend` 只读运行**，不再把
+ * 55MB 代码复制到 `userData/releases/<版本>`（既省掉安装收尾的拷贝卡顿，也不再
+ * 堆积历史副本）。后端的一键自更新（selfupdate.py 的 os.execv）只服务 Docker / 网页版，
+ * 桌面端本来就不走它。
+ *
+ * 回滚开关 `CODA_LEGACY_RELEASES_BOOTSTRAP=1` 时保留旧的「托管模式」布局：
  *
  *   userData/releases/<V0.43>/   各版本目录（backend/ + frontend/dist）
  *   userData/releases/current   软链 → 正在运行的版本
- *
- * 为什么必须这样（而不是直接从 resources/app-backend 跑）：
- *   1. 安装目录（Program Files / Applications）不可写 → selfupdate.py 下载的
- *      新版本无处可放，`managed_root()` 判 None → 一键更新永久禁用；
- *   2. execv 重启后 cwd 停在旧版本目录 → 必须由「current 指针 + 重新进 backend」解决；
- *   3. releases/ 布局给了回滚能力：保留旧版本目录，切指针即回滚。
- *
- * **整包升级也要更新后端代码**：桌面端的更新通道是「下载完整安装包」（electron-updater），
- * 新安装包里自带的后端代码比 `releases/` 里现有的新时，必须物化成新版本目录并切
- * `current`，否则壳升级了、后端还跑着旧代码（两条版本线会错位）。
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { app } from 'electron';
-import { releasesDir } from './paths';
+import { legacyReleasesBootstrapEnabled, releasesDir, startupLogPath } from './paths';
 
 /** selfupdate.py 的 _PAYLOAD_MARKERS：一个版本目录「完整」的标志文件。 */
 const PAYLOAD_MARKERS = [
@@ -203,15 +199,22 @@ export function resolveRunDir(): string {
  * - 重装旧安装包：releases/ 里已有更新版本时不动，避免把用户降级。
  */
 export function bootstrapBundledBackend(): { ranDir: string; firstBoot: boolean } {
-  const releases = releasesDir();
-  fs.mkdirSync(releases, { recursive: true });
-
   if (!app.isPackaged) {
     // 开发模式不物化：直接用仓库源码跑（源码模式），一键更新按设计禁用
     const devBackend = path.join(app.getAppPath(), '..', 'backend');
     return { ranDir: path.dirname(devBackend), firstBoot: true };
   }
 
+  if (!legacyReleasesBootstrapEnabled()) {
+    // 默认路径：直跑安装目录里的只读 app-backend；先校验代码完整，避免半截安装包被拉起。
+    if (!payloadComplete(bundledBackendDir())) {
+      throw new Error('安装包内自带代码不完整（缺少标志文件），请重新下载安装包');
+    }
+    return { ranDir: bundledBackendDir(), firstBoot: false };
+  }
+
+  const releases = releasesDir();
+  fs.mkdirSync(releases, { recursive: true });
   const existing = installedVersions();
   const firstBoot = existing.length === 0;
   const version = bundledVersion();
@@ -249,6 +252,66 @@ export function bootstrapBundledBackend(): { ranDir: string; firstBoot: boolean 
   copyDir(bundledBackendDir(), target);
   if (!switchCurrent(target)) return { ranDir: target, firstBoot };
   return { ranDir: resolveRunDir(), firstBoot };
+}
+
+/** 写一行启动埋点（失败不影响清理：埋点只是观测）。 */
+function appendStartupLine(message: string): void {
+  try {
+    fs.appendFileSync(startupLogPath(), `[${new Date().toISOString()}] ${message}\n`);
+  } catch {
+    /* userData 不可写等极端情况：埋点失败不影响清理 */
+  }
+}
+
+/**
+ * 清理历史遗留的 `userData/releases/`（旧版本物化副本 + 指针）。
+ *
+ * 必须先摘除 current / .current.tmp 指针（Windows junction / 软链），再删除符合
+ * 版本命名的子目录；绝不能直接对可能含 junction 的目录做递归删除。
+ * 失败只记日志不抛错，不阻塞启动；回滚开关开启时不清理。
+ */
+export function cleanupLegacyReleases(): void {
+  if (legacyReleasesBootstrapEnabled()) return;
+  const releases = releasesDir();
+  try {
+    if (!fs.existsSync(releases)) return;
+  } catch {
+    return;
+  }
+  // 1. 先摘指针，避免后续删除时穿透到指针目标
+  try {
+    removePointer(path.join(releases, 'current'));
+    removePointer(path.join(releases, '.current.tmp'));
+  } catch (err) {
+    appendStartupLine(`清理历史 releases/ 时摘除指针失败：${(err as Error).message}`);
+    return;
+  }
+  // 2. 只删符合版本命名规则的子目录，用户手动放进来的其它文件一律不动
+  let removed = 0;
+  try {
+    for (const entry of fs.readdirSync(releases, { withFileTypes: true })) {
+      if (!/^V[\d.]+$/.test(entry.name)) continue;
+      const full = path.join(releases, entry.name);
+      try {
+        const stat = fs.lstatSync(full);
+        if (!stat.isDirectory() && !stat.isSymbolicLink()) continue;
+        removePointer(full);
+        removed += 1;
+      } catch (err) {
+        appendStartupLine(`删除历史版本目录失败（${entry.name}）：${(err as Error).message}`);
+      }
+    }
+  } catch (err) {
+    appendStartupLine(`读取历史 releases/ 目录失败：${(err as Error).message}`);
+    return;
+  }
+  // 3. 目录已空则一并删除
+  try {
+    if (fs.readdirSync(releases).length === 0) fs.rmdirSync(releases);
+  } catch {
+    /* 目录非空或无法删除：保留即可 */
+  }
+  appendStartupLine(`历史 releases 清理完成：删除 ${removed} 个版本目录`);
 }
 
 /** 递归拷贝目录。 */

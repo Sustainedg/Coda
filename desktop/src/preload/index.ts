@@ -7,7 +7,8 @@
  *   3. 桌面版标记；
  *   4. 「设置 → 桌面」的数据目录读写（读取 / 打开 / 选择并迁移后重启）；
  *   5. 「连接远程设备」的连接管理器（配置列表 / 配对 / 切换 / 切回本机）；
- *   6. 「允许局域网访问」开关（让远端 Coda 把对话派发到本机执行）。
+ *   6. 「允许局域网访问」开关（让远端 Coda 把对话派发到本机执行）；
+ *   7. 「开机自动启动（后台静默驻留托盘）」开关。
  *
  * 另外按 origin 把令牌写进 localStorage：本机页面拿一次性会话令牌，当前激活的
  * 远程页面拿配对换来的设备令牌，供 AuthGate 免登录 / 免配对直接进入主界面。
@@ -217,6 +218,20 @@ contextBridge.exposeInMainWorld('codaDesktop', {
           /** 开关；改动要重启应用才生效（监听地址在 spawn 时定死）。 */
           set: (enabled: boolean): Promise<{ ok?: boolean; error?: string }> =>
             ipcRenderer.invoke('desktop-lan:set', enabled),
+        },
+        /**
+         * 开机自动启动（后台静默驻留托盘）。
+         * 只在本机页面暴露：远端页面不该改本机系统自启项。
+         */
+        autoStart: {
+          /** 读取支持状态与当前开关；不支持时 supported=false。 */
+          get: (): Promise<{ supported: boolean; enabled: boolean } | { error: string }> =>
+            ipcRenderer.invoke('desktop-autostart:get'),
+          /** 开启 / 关闭开机自启；仅安装版支持。 */
+          set: (
+            enabled: boolean,
+          ): Promise<{ ok?: boolean; enabled?: boolean; error?: string }> =>
+            ipcRenderer.invoke('desktop-autostart:set', Boolean(enabled)),
         },
       }
     : {}),

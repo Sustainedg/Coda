@@ -33,7 +33,27 @@ export function isPortInUse(port: number): Promise<boolean> {
     const server = net.createServer();
     server.unref();
     server.once('error', () => resolve(true));
-    server.once('listening', () => server.close(() => resolve(false)));
+    server.once('listening', () => {
+      server.close(() => {
+        // Windows 上 SO_REUSEADDR 允许绑定到已被通配地址（0.0.0.0）占用的端口，
+        // 单靠 bind 会误判「空闲」。关掉探测 listener 后再连接一次确认：
+        // 能连上说明真有人在监听（例如旧版 Coda 占着 8010），必须换随机端口。
+        const probe = net.connect({ host: '127.0.0.1', port });
+        const timer = setTimeout(() => {
+          probe.destroy();
+          resolve(false);
+        }, 300);
+        probe.once('connect', () => {
+          clearTimeout(timer);
+          probe.destroy();
+          resolve(true);
+        });
+        probe.once('error', () => {
+          clearTimeout(timer);
+          resolve(false);
+        });
+      });
+    });
     server.listen(port, '127.0.0.1');
   });
 }

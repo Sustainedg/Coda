@@ -1623,6 +1623,18 @@ export interface DesktopLanBridge {
   set: (enabled: boolean) => Promise<{ ok?: boolean; error?: string }>
 }
 
+/** 「开机自动启动（后台静默驻留托盘）」的状态。 */
+export interface DesktopAutoStartInfo {
+  supported: boolean
+  enabled: boolean
+}
+
+/** preload 暴露的开机自启桥（`window.codaDesktop.autoStart`）；仅本机页面有。 */
+export interface DesktopAutoStartBridge {
+  get: () => Promise<DesktopAutoStartInfo | { error: string }>
+  set: (enabled: boolean) => Promise<{ ok?: boolean; enabled?: boolean; error?: string }>
+}
+
 /** preload 暴露的连接管理桥（`window.codaDesktop.connection`）。 */
 export interface DesktopConnectionBridge {
   /** 当前页面是不是远端 UI（决定 401 时显示登录页还是「连接已失效」）。 */

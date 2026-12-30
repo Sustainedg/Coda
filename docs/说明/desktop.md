@@ -10,20 +10,32 @@
 
 ```
 Electron 主进程（薄壳）
- ├─ 首启 / 整包升级物化：安装包内代码 → userData/releases/<版本>/ + current 软链（bootstrap.ts）
+ ├─ 后端目录：打包态**直接只读运行**安装目录内的 resources/app-backend（bootstrap.ts）；
+ │   不再拷贝到 userData/releases/<版本>/。历史遗留副本在启动 5s 后自动清理
+ │   （先摘 current/.current.tmp 指针，再删版本目录）。回滚开关
+ │   CODA_LEGACY_RELEASES_BOOTSTRAP=1 可恢复旧「物化 + current 指针」布局
  ├─ 选端口：8010 优先，被占退随机（ports.ts）
  ├─ Python 运行时：**依赖在构建期就装进内嵌解释器**（prepare-python-deps.mjs），
  │   运行时按 requirements 的 sha256 指纹直接选用 —— 首启不建 venv、不跑 pip、不联网；
+ │   Windows 构建期会把纯 Python 标准库 / 依赖压进 python311.zip 与
+ │   Lib/site-packages/_coda_deps.zip（_coda_deps.pth 引入），减少零散小文件 I/O；
  │   指纹对不上（开发模式 / 目录损坏）才回退：离线 wheelhouse → venv → 在线 pip
  │   （pythonRuntime.ts，方案 A + C）
  ├─ Node 运行时：内嵌 Node + npm，全局前缀钉在 userData（runtimeEnv.ts，M4）
- ├─ spawn 后端：uvicorn --host 127.0.0.1 --app-dir releases/current/backend
- ├─ 健康检查门控 → 加载目标：本机 UI 或**上次连接的远程 Coda**（connections.ts）
+ ├─ 构建期预编译后端字节码（afterPack 的 precompile-backend.cjs，checked-hash），
+ │   打包态起后端时注入 PYTHONDONTWRITEBYTECODE=1，运行期不回写安装目录
+ ├─ spawn 后端：uvicorn --host 127.0.0.1 --app-dir <运行目录>/backend
+ │   （默认 resources/app-backend/backend；旧布局回滚时才走 releases/current/backend）
+ ├─ 远程优先：上次连接的远程 Coda 在 2.5s 内探活通过 → 立即加载远端 UI，
+ │   本机后端在后台异步启动（不阻塞远端界面）；无远程 / 不可达才走启动页等本机就绪
  ├─ 连接远程设备：地址 + 配对码 → 设备令牌加密落盘 → 主窗口直接 loadURL(远端)
  │   导航守卫只放行本机 origin 与当前远端 origin；令牌按 origin 由 preload 注入
- ├─ execv 看门狗：后端同 PID 换血后刷新窗口（**远程模式不刷新**，避免踢掉远端 UI）
+ ├─ execv 看门狗：仅旧 releases 布局启用（默认只读直跑没有后端 execv 自更新）
  ├─ 壳自更新：electron-updater + 滚动 Release（updater.ts；托盘与「设置 → 关于」共用）
- └─ 托盘常驻：关窗 = 隐藏，后端继续跑（IM / 协作 / 生成不中断）；托盘 / 标题栏「设备」入口可切换本机与远程
+ ├─ 托盘常驻：关窗 = 隐藏，后端继续跑（IM / 协作 / 生成不中断）；托盘 / 标题栏「设备」入口可切换本机与远程
+ ├─ 后台静默启动：开机自启（Windows Run 项 / macOS 登录项）带 `--hidden` 启动到托盘，
+ │   不弹窗口；点托盘或再次启动实例时瞬间唤出已就绪主窗口；启动失败仍会弹错误提示
+ └─ 「设置 → 桌面」：数据目录、开机自动启动（仅安装版支持）、局域网等相关开关在设置页管理
 ```
 
 ### 目录布局（userData，与 Docker 卷设计对齐）
@@ -31,11 +43,11 @@ Electron 主进程（薄壳）
 | 目录 | 内容 | 删了会怎样 |
 | --- | --- | --- |
 | `data/` | `CODA_DATA_DIR`：SQLite、工作区、`secret.key`、内核隔离配置。可在「设置 → 桌面 → 数据目录」改到其他磁盘 | ⚠️ 数据全丢 |
-| `desktop-settings.json` | 壳自己的本机设置（目前只有自定义数据目录路径） | 回到默认数据目录，不丢对话 |
+| `desktop-settings.json` | 壳自己的本机设置（数据目录 / 局域网访问 / 备用更新源） | 回到默认数据目录，不丢对话 |
 | `desktop-connections.json` | 远程连接配置（地址 / 名称 / 远端设备 id）；设备令牌用 `safeStorage` 加密，无密钥环时降级明文并保持 0600 | 需要重新配对远程设备，不影响本机数据 |
 | `python/` | **仅兜底路径**：内嵌解释器副本 + venv（正常安装走内置运行时，这里可能不存在） | 下次启动自动重建（离线 wheelhouse 装着；实在没有才联网） |
 | `node/global/` | npm 全局安装前缀（内核 CLI 装在这里）+ `node/cache/` | 内核需要重装，不影响对话数据 |
-| `releases/` | 后端版本目录 + `current` 指针（复用主项目自更新机制）；版本目录内包含 `backend/`、`frontend/dist/` 与 **`scripts/mcp/`**（内置 MCP 脚本） | 回滚历史丢失，不影响运行 |
+| `releases/` | 旧版物化布局（版本目录 + `current` 指针）；默认直跑只读 `resources/app-backend` 时不再创建，历史遗留会在启动后自动清理；仅回滚开关 `CODA_LEGACY_RELEASES_BOOTSTRAP=1` 时继续使用 | 历史回滚副本丢失，不影响运行 |
 
 **诊断日志（userData 根目录，排障第一现场）**：
 
@@ -44,7 +56,7 @@ Electron 主进程（薄壳）
 | `startup.log` | 启动埋点：各阶段时间戳与耗时（layout / bootstrap / runtime / spawn / health）、失败阶段 | 每次启动覆盖写；上一轮内容轮转进 `startup.last.log`（只保留最近一次） |
 | `backend.log` | 后端 stdout / stderr 全量（uvicorn + FastAPI 启动日志、异常堆栈） | 追加写，每次启动带分隔头（时间 / 壳版本 / 端口 / python 路径）；5MB × 2 轮转（`.log.1`） |
 | `install.log` | pip / venv 子进程完整输出 + 方案 A 未命中原因（`scheme A miss: reason=…` + expected/actual 指纹） | 依赖安装失败或 A 未命中时追加写 |
-| `prewarm.log` | 安装期预热日志：各步耗时、方案 A 校验结果、compileall 结果 | 每次安装（含静默 / 更新）覆盖写；失败可忽略——首启自动补做 |
+| `prewarm.log` | `--prewarm` 轻量自检日志（只校验布局与方案 A；安装器已不再调用它，物化与预编译均已前移到构建期） | 覆盖写；失败不影响安装 |
 
 **环境变量开关**（部署侧按需设置）：
 
@@ -52,17 +64,18 @@ Electron 主进程（薄壳）
 | --- | --- |
 | `CODA_OFFLINE=1` | 禁止在线 pip 兜底：依赖不就绪直接报错（离线部署防「静默联网超时挂住」） |
 | `CODA_ALLOW_NO_WHEELHOUSE=1` | 构建期显式接受「wheelhouse 为空」（日志声明离线兜底不可用） |
-| `CODA_DESKTOP_PREWARM=0` | 安装器跳过预热（回滚开关），首启自动补做 |
+| `CODA_LEGACY_RELEASES_BOOTSTRAP=1` | 回滚到旧的 `userData/releases/` 物化布局，并禁止自动清理历史 releases（排障用） |
+| `CODA_SKIP_PY_ZIP=1` | 构建期跳过 Windows Python 运行时 Zip 打包（恢复散文件布局；排查打包问题时用） |
 | `CODA_HEALTH_TIMEOUT_MS` | 健康检查总超时（默认 180000） |
 
 **诊断信息**：`build/python-runtime/<arch>/runtime-manifest.json` 随包分发（Python 版本 / requirements sha256 / wheel 数 / 平台），客服核对安装包与现场环境用。
 
-> **路径归属**：安装路径只决定安装包模板在哪（`resources/app-backend`）；首启 / 升级时
-> 由 `bootstrap.ts` 原样物化到 userData 的 `releases/<版本>/`，之后后端与内置 MCP 都从
-> 版本目录运行，**与安装路径脱钩**。数据目录设置只改 `CODA_DATA_DIR`（`data/`），
-> `releases/`、`python/`、`node/` 不跟着搬家。内置 MCP 的脚本按
-> `<版本目录>/scripts/mcp` 推导，因此打包清单必须包含 `scripts/mcp`；
-> 同版本重发不会重新物化，修复这类打包遗漏必须递增版本号。
+> **路径归属**：打包态默认直接只读运行安装目录内的 `resources/app-backend`（升级安装包
+> 即同时更新壳与后端，不再拷贝 55MB 到 userData）；内置 MCP 脚本按
+> `<运行目录>/scripts/mcp` 推导，打包清单必须包含 `scripts/mcp`。
+> 数据目录设置只改 `CODA_DATA_DIR`（`data/`），`python/`、`node/` 不跟着搬家；
+> 旧版遗留的 `releases/` 会在启动 5s 后安全清理（仅删 `V<版本>` 目录，先摘指针，
+> 不误删用户文件）。需要回滚旧物化布局时设 `CODA_LEGACY_RELEASES_BOOTSTRAP=1`。
 
 > **数据目录可迁移**：桌面本机模式隐藏登录 / 注册，数据归属固定为「最早创建的启用中管理员」。
 > 「设置 → 桌面 → 数据目录」可选其他磁盘上的空目录；选择「迁移并重启」会先停后端、
@@ -188,7 +201,7 @@ cd desktop && npm run gen:installer   # 与 npm run gen:icons 一起跑
 | 产物 | `coda.tar.gz` + `.sha256` | NSIS / DMG / zip + `latest*.yml` |
 | 发布 tag | `v0.1.3`（普通 Release，含网页/后端源码） | 安装包**追加到同一个 `v0.1.3` Release**；另有 `desktop-latest`（**滚动**，prerelease，壳自更新读它） |
 | 更新器 | `backend/app/selfupdate.py`，读 `/releases/latest` | `electron-updater`，Generic Provider 直读滚动 tag 下的 `latest*.yml` |
-| 生效方式 | 下载 → `releases/<版本>/` → 切 current → `os.execv` 同 PID 重启 | 下载**完整安装包** → 重启 App（NSIS / Squirrel.Mac）；启动时把新安装包里的后端物化并切 current |
+| 生效方式 | 下载 → `releases/<版本>/` → 切 current → `os.execv` 同 PID 重启 | 下载**完整安装包** → 重启 App（NSIS / Squirrel.Mac）；默认直接运行新安装包内的 `resources/app-backend`（回滚开关才物化到 releases） |
 | 界面入口 | Docker / 网页部署：「设置 → 关于」 | 桌面端：「设置 → 关于」**与托盘菜单共用** electron-updater（不再走后端 tar.gz 通道） |
 
 **为什么必须隔离**：两条通道都跑在 `Sustainedg/Coda`，而 GitHub 的 `/releases/latest`
@@ -208,8 +221,8 @@ cd desktop && npm run gen:installer   # 与 npm run gen:icons 一起跑
 
 **桌面端只有一条更新通道**：托盘「检查桌面端更新…」与「设置 → 关于 → 检测更新」共用
 `updater.ts` 的同一套状态机，下载的都是**完整安装包**（Windows 走 `.blockmap` 差分，
-只传变化的数据块，但拼出来的仍是完整安装包）。新安装包自带的后端代码由 `bootstrap.ts`
-在下次启动时物化成 `releases/<新版本>` 并切 `current`；若 `requirements.txt` 内容变了
+只传变化的数据块，但拼出来的仍是完整安装包）。新安装包自带的后端代码默认由 `bootstrap.ts`
+直接只读运行（旧版会物化成 `releases/<新版本>`，仅回滚开关保留）；若 `requirements.txt` 内容变了
 （sha256 指纹不同），`pythonRuntime.ts` 会重装 venv 依赖。后端的「一键更新」
 （`coda.tar.gz` + `os.execv`）只服务 Docker / 网页部署，桌面端界面不再暴露。
 
@@ -355,7 +368,9 @@ xcrun stapler validate "Coda.app"                    # 确认已装订
 
 | 层 | 时机 | 内容 | 收益（解压态） |
 | --- | --- | --- | --- |
-| 目录剔除 | fetch 脚本（`fetch-node.mjs` / `fetch-python.mjs`） | Node 的 `include/`（C/C++ 头文件，桌面端不编译原生扩展）、npm 文档；Python 的 tcl/tk、terminfo、idlelib/turtledemo/lib2to3/distutils 等开发工具模块 | ~80 MB |
+| 目录剔除 | fetch 脚本（`fetch-node.mjs` / `fetch-python.mjs`） | Node 的 `include/`（C/C++ 头文件，桌面端不编译原生扩展）、npm 文档（兼容 Windows `node_modules/npm` 与 POSIX `lib/node_modules/npm`）；Python 的 tcl/tk（含 Tk DLL）、terminfo、idlelib/turtledemo/lib2to3/distutils/各标准库自测、`*.pdb` 调试符号等（Windows / POSIX 两套路径布局） | ~80 MB + Windows `.pdb` 数十 MB |
+| Zip 打包 | `zip-python-runtime.py`（Windows 构建期，prepare-python-deps 调用） | 纯 Python 标准库 → `python311.zip`，纯 Python 第三方依赖 → `Lib/site-packages/_coda_deps.zip` + `_coda_deps.pth`（`ZIP_STORED`、checked-hash、固定时间戳；含二进制或非 `.py` 数据的包留在磁盘）；清理打包工具（pip/setuptools 等）的 `__pycache__` | Windows 解压态文件数 6,414 → ~2,300 |
+| 字节码预编译 | `precompile-backend.cjs`（afterPack 钩子） | 对产物 `resources/app-backend/backend` 与 `scripts/mcp` 执行 `compileall --invalidation-mode checked-hash`，取代安装期 `compileall`；打包态起后端注入 `PYTHONDONTWRITEBYTECODE=1` | 首启不再现场编译 `.pyc` |
 | 符号剥离 | `trim-runtimes.cjs`（afterPack 钩子，仅 Linux） | 官方 Node 二进制与 libpython 携带的 `.symtab` / DWARF 调试段（运行时不加载；崩溃符号化用构建机上的原始发行包） | ~35 MB |
 | 语言包裁剪 | `electron-builder.yml` 顶层 `electronLanguages` | Chromium 界面语言包 55 种 → 中英两种。注意 mac 目录名是下划线（`zh_CN.lproj`）而 Linux/Windows 是连字符（`zh-CN.pak`），两种写法都要配 | ~38 MB |
 
@@ -369,7 +384,8 @@ xcrun stapler validate "Coda.app"                    # 确认已装订
 
 **接线顺序**（`electron-builder.yml` 的 `afterPack` 只接受单个函数，多钩子由
 `pack-after-hooks.cjs` 串联）：先 `trim-runtimes`（改文件内容）→ 再
-`sign-runtimes`（macOS 逐个签 Mach-O）。先签后改会让签名失效，顺序是硬约束。
+`precompile-backend`（生成 `.pyc`）→ 最后 `sign-runtimes`（macOS 逐个签 Mach-O）。
+先签后改会让签名失效，顺序是硬约束。
 
 ---
 
@@ -453,11 +469,12 @@ xcrun stapler validate "Coda.app"                    # 确认已装订
 | --- | --- |
 | 启动弹「启动失败」弹窗 | 弹窗里已带**失败阶段**与全部日志路径；按阶段对号入座：`runtime` 阶段才考虑删 `python/venv` 重建，`health` / `spawn` 阶段看 `backend.log` 堆栈（与 Python 依赖无关，删运行时没用）。详细埋点看 `startup.log`，上一轮看 `startup.last.log` |
 | 启动卡「等待服务就绪」超过 1 分钟后成功 | 慢机器 / 内核技能播种慢属**正常等待**（健康检查默认 180 秒，期间启动页显示已等待秒数）；要放宽设 `CODA_HEALTH_TIMEOUT_MS`。若最终失败，`backend.log` 里有具体原因 |
-| 安装后**首次**启动 20–30 秒、第二次起 7 秒左右 | 杀软实时扫描对数千 `.pyc`/`.pyd` 首次读取的逐个检查（2026-12-03 实测定案，代码无责）：给杀软加排除目录 `%APPDATA%\Coda` 与安装目录即可让首启也快；属一次性成本，二启自然恢复 |
+| 安装后**首次**启动仍偏慢 | 杀软实时扫描对 `.pyd`/`.dll`/`.py` 首次读取的逐个检查（2026-12-03 实测定案）；Windows 版已把纯 Python 模块打进 `python311.zip` / `_coda_deps.zip`、并在构建期预编译 `.pyc`，若仍慢可给杀软加排除目录 `%APPDATA%\Coda` 与安装目录；属一次性成本，二启自然恢复 |
 | `backend.log` 报 `cannot import name ... from 'typing_extensions'`（路径是 `AppData\Roaming\Python\Python311\...`） | **用户级 Python 包污染**：客户机 `pip install --user` 装过的旧包会排在内置 site-packages 之前遮蔽打包依赖（2026-12-03 实战案例）。0.1.12 修复版已给后端子进程加 `PYTHONNOUSERSITE=1` 并清空 `PYTHONHOME/PYTHONPATH`，升级即愈；老版本应急可删 `%APPDATA%\Python\Python311\site-packages` 里冲突的包（对话数据不受影响） |
 | 启动报 `EPERM: operation not permitted, symlink 'V…' -> …\current` | **旧壳的 bug**（v0.1.3 及以前用 `fs.symlinkSync(..., 'dir')`，Windows 普通用户没权限）：升级到改用 junction 的修复版即可。旧包自救：开启「开发者模式」或以管理员启动一次，也可手动<br>`mklink /J "%APPDATA%\Coda\releases\current" "%APPDATA%\Coda\releases\V0.1.3"` |
 | 首启仍停在「安装后端依赖」（正常应秒开）/ 报 `ProxyError ... Cannot connect to proxy`（10053/10060） | 先看启动日志里的 `Python 运行时：bundled` 还是 `venv`：`venv` 说明内置依赖指纹没对上（开发模式 / resources 被改），走了兜底。若在在线安装阶段失败：Windows 系统代理残留（代理软件退出后注册表设置还在），关闭「设置 → 网络和 Internet → 代理」或启动代理软件；应用会自动绕过连不上的系统代理重试一次。仍失败看 `%APPDATA%\Coda\install.log`，按上面两个环境变量配镜像 / 代理。`userData/python/venv` 可整目录删掉重建（对话数据不受影响） |
 | 启动日志出现 `无法创建 current 目录链接` | 文件系统不支持重解析点（FAT/exFAT、部分网络盘）或被安全软件拦截：应用会降级为直接从版本目录运行（后端一键更新不可用，桌面端本来走整包更新），不影响使用 |
+| 升级后 `%APPDATA%\Coda\releases\` 历史副本被清理 / 或希望保留旧布局 | 默认直跑只读 `resources/app-backend`，启动 5s 后自动清理历史 `releases/`（只删 `V<版本>` 目录并先摘指针）；需要回滚布局时设 `CODA_LEGACY_RELEASES_BOOTSTRAP=1`（此时不清理） |
 | 内核装了但启动报「未安装或不在 PATH」 | 是否用的是打包版（`resources/node-runtime` 是否存在）；`userData/node/global/bin` 是否在 PATH |
 | 装内核报「未找到命令 `node`」 | 壳没有把内置 Node 接进 PATH。启动日志里的 `[desktop] 内置 Node：…` 会直接写出实际目录：<br>· 显示「未找到（回退到系统 PATH）」→ 安装包里没有运行时（本地打包漏跑 `fetch:node`；`npm run build` 会先自检拦下）；<br>· 显示 `…/Resources/node-runtime` 而不是 `…/node-runtime/bin` → 是旧版壳的 PATH 布局 bug，升级壳即可。临时应急：`brew install node` |
 | 壳更新提示 404 / 找不到 latest.yml | 滚动 Release `desktop-latest` 是否还在、是否被误设成非 prerelease；`CODA_DESKTOP_UPDATE_URL` 是否被覆盖 |

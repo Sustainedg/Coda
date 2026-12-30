@@ -7,6 +7,7 @@
  * 而是与托盘「检查桌面端更新…」共用同一个 electron-updater 状态机。
  */
 import type {
+  DesktopAutoStartBridge,
   DesktopConnectionBridge,
   DesktopDataDirBridge,
   DesktopLanBridge,
@@ -21,6 +22,7 @@ declare global {
       dataDir?: DesktopDataDirBridge
       connection?: DesktopConnectionBridge
       lan?: DesktopLanBridge
+      autoStart?: DesktopAutoStartBridge
       window?: {
         run?: (action: string) => void
         onMaximized?: (callback: (maximized: boolean) => void) => void
@@ -47,4 +49,9 @@ export function desktopConnections(): DesktopConnectionBridge | undefined {
 /** 桌面壳「允许局域网访问」桥；只有桌面本机页面才有（远端页面不暴露）。 */
 export function desktopLan(): DesktopLanBridge | undefined {
   return window.codaDesktop?.lan
+}
+
+/** 桌面壳「开机自动启动」桥；只有桌面本机页面才有（远端页面不暴露）。 */
+export function desktopAutoStart(): DesktopAutoStartBridge | undefined {
+  return window.codaDesktop?.autoStart
 }

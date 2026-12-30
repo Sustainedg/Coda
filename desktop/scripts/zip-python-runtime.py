@@ -198,34 +198,35 @@ def _pack_deps(site_packages: Path, tmp_dir: Path) -> int:
         print("→ 未发现可打包的纯 Python 第三方依赖（跳过）")
         return 0
 
-    # 若已有旧 zip（重复构建），先读回旧条目再合并，避免把之前入包的模块丢掉
-    existing: dict[str, bytes] = {}
+    # 若已有旧 zip（重复构建 / 升级依赖），按「本次重新打包的顶层包 / 顶层单文件模块」
+    # 剔除旧条目后再合并：既不产生同名重复条目，也不残留新版本已删除的旧子模块。
+    replaced_prefixes = tuple(f"{package.name}/" for package in packable_dirs)
+    replaced_modules = {f"{source.stem}.pyc" for source in packable_files}
+    merged: dict[str, bytes] = {}
     if zip_path.exists():
         with zipfile.ZipFile(zip_path, "r") as old:
             for name in old.namelist():
-                existing[name] = old.read(name)
+                if name in replaced_modules or name.startswith(replaced_prefixes):
+                    continue
+                merged[name] = old.read(name)
 
     tmp_zip = zip_path.with_name(zip_path.name + ".tmp")
     entries = 0
     try:
         with zipfile.ZipFile(tmp_zip, "w") as zf:
-            for name, data in sorted(existing.items()):
-                _write_entry(zf, name, data)
             for package in packable_dirs:
                 for index, source in enumerate(_collect_sources(package)):
-                    _write_entry(
-                        zf,
-                        _arcname_for(site_packages, source),
-                        _compile_to_bytes(source, tmp_dir, index),
+                    merged[_arcname_for(site_packages, source)] = _compile_to_bytes(
+                        source, tmp_dir, index
                     )
                     entries += 1
             for index, source in enumerate(packable_files):
-                _write_entry(
-                    zf,
-                    _arcname_for(site_packages, source),
-                    _compile_to_bytes(source, tmp_dir, index),
+                merged[_arcname_for(site_packages, source)] = _compile_to_bytes(
+                    source, tmp_dir, index
                 )
                 entries += 1
+            for name, data in sorted(merged.items()):
+                _write_entry(zf, name, data)
         tmp_zip.replace(zip_path)
     except Exception:
         tmp_zip.unlink(missing_ok=True)

@@ -43,6 +43,8 @@ export function isPortInUse(port: number): Promise<boolean> {
           probe.destroy();
           resolve(false);
         }, 300);
+        probe.unref();
+        timer.unref();
         probe.once('connect', () => {
           clearTimeout(timer);
           probe.destroy();

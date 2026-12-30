@@ -778,6 +778,13 @@ async function main(): Promise<void> {
         createTray();
         startLocalBackendInBackground(port);
         await loadRemoteApp(restored);
+        // 远端加载失败且本机后端也没起来：不能留在启动页死等，走致命失败收尾（含日志路径）后退出。
+        if (!activeProfile && !localReady) {
+          await backend?.stop(2_000);
+          backend = null;
+          showFatal(`无法连接远程设备，且本机服务启动失败：${localBackendError ?? '未知错误'}`);
+          return;
+        }
         logStartupLine(`startup complete (${Date.now() - bootAnchor}ms)`);
         ensureAutoUpdate();
         // 延迟清理历史上堆积的 userData/releases/ 副本（不占启动关键路径）
@@ -873,7 +880,11 @@ async function startLocalBackend(port: number, showProgress: boolean): Promise<s
   const bootstrapAnchor = Date.now();
   enterStage('bootstrap');
   const { ranDir, firstBoot } = bootstrapBundledBackend();
-  logStartupElapsed(`bootstrap done version=${path.basename(ranDir)} firstBoot=${firstBoot}`, bootstrapAnchor);
+  // 直跑只读 resources/app-backend 时 basename 是 app-backend，日志改用壳版本便于核对；
+  // 旧 releases 布局仍记录实际版本目录名（可能回滚到比壳更旧的版本）。
+  const ranVersion =
+    path.basename(ranDir) === 'app-backend' ? app.getVersion() : path.basename(ranDir);
+  logStartupElapsed(`bootstrap done version=${ranVersion} firstBoot=${firstBoot}`, bootstrapAnchor);
   // ① Python 运行时：打包版优先用内置解释器（依赖已预装，零网络、零拷贝）；
   // 只有指纹对不上 / 开发模式才回退到 venv + 离线 wheelhouse / 在线 pip。
   const runtimeAnchor = Date.now();
@@ -1060,16 +1071,17 @@ async function loadRemoteApp(profile: ConnectionProfile): Promise<void> {
     if (local.ok && mainWindow && !mainWindow.isDestroyed()) {
       await mainWindow.loadURL(localAppUrl());
     }
-    await dialog.showMessageBox({
-      type: 'warning',
-      title: '连接远程设备失败',
-      message: local.ok
-        ? `连不上「${profile.name}」，已切回本机。`
-        : `连不上「${profile.name}」，本机服务也未就绪。`,
-      detail: local.ok
-        ? (err as Error).message
-        : `${(err as Error).message}\n本机服务：${local.error}`,
-    });
+    if (local.ok) {
+      await dialog.showMessageBox({
+        type: 'warning',
+        title: '连接远程设备失败',
+        message: `连不上「${profile.name}」，已切回本机。`,
+        detail: (err as Error).message,
+      });
+    } else {
+      // 本机也不可用：交由 main() 的致命失败收尾统一提示并退出，避免连续弹两个对话框。
+      process.stdout.write(`[desktop] 远程与本机均不可用：${local.error}\n`);
+    }
   }
   rebuildTrayMenu();
   broadcastConnectionState();
@@ -1105,17 +1117,47 @@ async function switchToLocal(): Promise<{ ok: boolean; error?: string }> {
  * `/connect` 会把远端页面整个踢掉。连接管理器始终由**本机后端**提供。
  */
 async function openConnectionManager(): Promise<void> {
-  // 连接管理器由本机后端提供：本机后端还在后台启动时先等待；失败则明确提示并恢复远程界面。
-  const ready = await waitForLocalBackendReady(true);
-  if (!ready.ok) {
-    await notifyLocalSwitchFailure(ready.error);
-    return;
+  try {
+    if (localReady) {
+      if (!backendPort) return;
+      const win = ensureConnectWindow();
+      win.show();
+      win.focus();
+      const target = `${localAppUrl()}connect`;
+      if (win.webContents.getURL() !== target) await win.loadURL(target);
+      return;
+    }
+    // 本机后端还在后台启动：等待提示放独立窗口，**绝不覆盖正在使用的远端主界面**。
+    const win = ensureConnectWindow();
+    await win.loadURL(connectWaitingPage('正在等待本机服务就绪…'));
+    const ready = await waitForLocalBackendReady(false);
+    if (!ready.ok) {
+      if (!win.isDestroyed()) win.close();
+      await dialog.showMessageBox({
+        type: 'error',
+        title: '本机服务启动失败',
+        message: '暂时无法打开连接管理器',
+        detail: `${ready.error}\n\n当前仍可使用远程模式；如需本机模式，请查看日志后重启应用。`,
+      });
+      return;
+    }
+    if (!backendPort) {
+      if (!win.isDestroyed()) win.close();
+      return;
+    }
+    if (!win.isDestroyed()) await win.loadURL(`${localAppUrl()}connect`);
+  } catch (err) {
+    // 调用方（IPC / 托盘）不 await 这个 Promise，必须在这里收口，避免未处理的拒绝
+    process.stdout.write(`[desktop] 打开连接管理器失败：${(err as Error).message}\n`);
   }
-  if (!backendPort) return;
+}
+
+/** 创建 / 复用独立的连接管理器窗口（本机 `/connect` 页面）。 */
+function ensureConnectWindow(): BrowserWindow {
   if (connectWindow && !connectWindow.isDestroyed()) {
     connectWindow.show();
     connectWindow.focus();
-    return;
+    return connectWindow;
   }
   connectWindow = new BrowserWindow({
     width: 820,
@@ -1137,7 +1179,19 @@ async function openConnectionManager(): Promise<void> {
   connectWindow.on('closed', () => {
     connectWindow = null;
   });
-  void connectWindow.loadURL(`${localAppUrl()}connect`);
+  return connectWindow;
+}
+
+/** 连接管理器窗口的等待页（data URL）：不覆盖主窗口，远程界面仍保持原样。 */
+function connectWaitingPage(message: string): string {
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+    html, body { height: 100%; margin: 0; }
+    body { display: grid; place-items: center; background: ${windowBackgroundColor()};
+      color: ${nativeTheme.shouldUseDarkColors ? '#e8eaf0' : '#1f1b33'};
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
+    div { font-size: 13px; letter-spacing: 0.02em; }
+  </style></head><body><div>${message}</div></body></html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
 /** 选端口：8010 被占（很可能是残留进程）则随机；两者都失败则报错。 */

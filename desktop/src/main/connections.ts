@@ -487,7 +487,7 @@ export interface ConnectionIpcOptions {
   isLocalSender: (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) => boolean;
   /** 本机页面或当前远程页面（打开管理器 / 切回本机 / 读状态）。 */
   isAppSender: (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) => boolean;
-  openManager: () => void;
+  openManager: () => void | Promise<void>;
   onConnect: (id: string) => Promise<{ ok: boolean; error?: string }>;
   onSwitchLocal: () => Promise<{ ok: boolean; error?: string }>;
 }
@@ -564,7 +564,9 @@ export function registerConnectionIpc(options: ConnectionIpcOptions): void {
   );
   ipcMain.on('desktop-connection:open-manager', (event) => {
     if (!options.isAppSender(event)) return;
-    options.openManager();
+    void Promise.resolve(options.openManager()).catch((err) => {
+      process.stdout.write(`[desktop] 打开连接管理器失败：${(err as Error).message}\n`);
+    });
   });
 }
 

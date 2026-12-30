@@ -170,12 +170,18 @@ async def test_trace_switch_defaults_off_then_collects_when_enabled(client: http
     assert snapshot.owner_id == ctx["user"]["id"]
     assert snapshot.payload["user_message_id"]
     assert snapshot.payload["prompt"].find("second message") >= 0
-    # 系统提示词只留长度 + 哈希，正文绝不入库。
+    # 系统提示词保留长度、哈希与限长正文（密钥经统一脱敏）。
     assert snapshot.payload["system_prompt"]["chars"] == len(SYSTEM_PROMPT)
     assert snapshot.payload["system_prompt"]["sha256_prefix"] == hashlib.sha256(
         SYSTEM_PROMPT.encode()
     ).hexdigest()[:16]
-    assert SYSTEM_PROMPT not in json.dumps(snapshot.payload, ensure_ascii=False)
+    assert snapshot.payload["system_prompt"]["content"] == SYSTEM_PROMPT
+    assert snapshot.payload["assistant_message_id"]
+    assert snapshot.payload["agent_type_id"] == "custom-cli"
+    assert snapshot.payload["run_mode"]
+    assert "gateway" in snapshot.payload
+    assert "session_plan" in snapshot.payload
+    assert TRACE_SECRET not in json.dumps(snapshot.payload, ensure_ascii=False)
 
     request = next(row for row in rows if row.type == "request")
     assert request.payload["transport"] == "cli"
@@ -454,12 +460,12 @@ def test_raw_collector_keeps_head_and_tail():
     assert sum(len(line.encode("utf-8")) for line in lines) <= 300 + 21
 
 
-def test_context_snapshot_hides_system_prompt_and_clips_history():
+def test_context_snapshot_includes_system_prompt_content_and_clips_history():
     ctx = SimpleNamespace(
         system_prompt="S" * 100,
         prompt="本轮用户消息",
-        history=[{"role": "user", "content": "a" * 10_000}]
-        + [{"role": "assistant", "content": "b" * 4_000} for _ in range(12)],
+        history=[{"role": "user", "content": "a" * 20_000}]
+        + [{"role": "assistant", "content": "b" * 8_000} for _ in range(12)],
         model="fake-model",
         workspace_dir="/tmp/ws",
         session_id="kernel-sess",
@@ -467,23 +473,42 @@ def test_context_snapshot_hides_system_prompt_and_clips_history():
         skills=[SimpleNamespace(name="skill-a")],
         mcp_servers=[SimpleNamespace(name="mcp-a")],
     )
-    snapshot = build_context_snapshot(ctx, "user-message-1")
+    snapshot = build_context_snapshot(
+        ctx,
+        "user-message-1",
+        assistant_message_id="assistant-message-1",
+        metadata={"agent_type_id": "custom-cli", "run_mode": "chat"},
+    )
     assert snapshot["system_prompt"] == {
         "chars": 100,
         "sha256_prefix": hashlib.sha256(("S" * 100).encode()).hexdigest()[:16],
+        "content": "S" * 100,
     }
-    assert "S" * 100 not in json.dumps(snapshot, ensure_ascii=False)
     assert snapshot["truncated"] is True
     total = sum(len(entry.get("content", "").encode("utf-8")) for entry in snapshot["history"])
-    assert total <= 32 * 1024
+    assert total <= 64 * 1024
     assert all(
-        len(entry.get("content", "").encode("utf-8")) <= 8 * 1024
+        len(entry.get("content", "").encode("utf-8")) <= 16 * 1024
         for entry in snapshot["history"]
     )
     assert snapshot["history_count"] == 13
     assert snapshot["skills"] == ["skill-a"]
     assert snapshot["mcp_servers"] == ["mcp-a"]
     assert snapshot["user_message_id"] == "user-message-1"
+    assert snapshot["assistant_message_id"] == "assistant-message-1"
+    assert snapshot["agent_type_id"] == "custom-cli"
+    assert snapshot["run_mode"] == "chat"
+
+
+async def test_context_snapshot_scrubs_secret_in_system_prompt(client: httpx.AsyncClient):
+    ctx = await _setup(client, system_prompt=f"prefix {TRACE_SECRET} suffix")
+    await _set_trace_debug(client, ctx, True)
+    await _send(client, ctx, "hello")
+    rows = await _trace_rows(ctx["conversation"]["id"])
+    snapshot = next(row for row in rows if row.type == "context_snapshot")
+    assert TRACE_SECRET not in snapshot.payload["system_prompt"]["content"]
+    assert "***" in snapshot.payload["system_prompt"]["content"]
+    assert TRACE_SECRET not in json.dumps(snapshot.payload, ensure_ascii=False)
 
 
 # --- API 内核（openai-harness）的请求 / 响应采集 -----------------------------
@@ -578,3 +603,549 @@ async def test_openai_harness_traces_each_step_and_reads_finish_reason(monkeypat
     assert responses[0]["raw_sse"]
     assert responses[-1]["finish_reason"] == "stop"
     assert responses[-1]["usage"] == {"prompt_tokens": 7, "completion_tokens": 3}
+
+
+async def test_recorder_on_event_captures_all_event_types_and_merges_deltas(client: httpx.AsyncClient):
+    from app.agents.events import AgentEvent, EventType
+
+    ctx = await _setup(client)
+    conversation_id = ctx["conversation"]["id"]
+    recorder = TraceRecorder(
+        conversation_id=conversation_id,
+        owner_id=ctx["user"]["id"],
+        run_id="all-events-run",
+        turn_index=0,
+    )
+    await recorder.request({"transport": "http", "step": 2})
+
+    events = [
+        AgentEvent(type=EventType.RUN_STARTED, payload={"run_id": "all-events-run"}),
+        AgentEvent(type=EventType.THINKING_DELTA, text="先想"),
+        AgentEvent(type=EventType.THINKING_DELTA, text="一下"),
+        AgentEvent(type=EventType.MESSAGE_DELTA, text="你好"),
+        AgentEvent(type=EventType.MESSAGE_DELTA, text="世界"),
+        AgentEvent(
+            type=EventType.TOOL_CALL,
+            name="run_shell",
+            call_id="c1",
+            payload={"input": {"cmd": "ls"}},
+        ),
+        AgentEvent(
+            type=EventType.TOOL_RESULT,
+            call_id="c1",
+            payload={"output": "ok", "is_error": False},
+        ),
+        AgentEvent(type=EventType.USAGE, payload={"input_tokens": 10, "output_tokens": 5}),
+        AgentEvent(type=EventType.USAGE_RAW, payload={"raw": True}),
+        AgentEvent(type=EventType.CONTEXT_USAGE, payload={"used": 100}),
+        AgentEvent(type=EventType.CONTEXT_WINDOW, payload={"limit": 1000}),
+        AgentEvent(type=EventType.CONTEXT_COMPACTED, payload={"before": 900, "after": 200}),
+        AgentEvent(type=EventType.SESSION, payload={"session_id": "s1"}),
+        AgentEvent(type=EventType.LOG, text="日志内容", payload={"level": "debug"}),
+        AgentEvent(type=EventType.ERROR, text="出错了"),
+        AgentEvent(type=EventType.RUN_FINISHED, payload={"status": "done", "exit_code": 0}),
+    ]
+    for ev in events:
+        await recorder.on_event(ev)
+    await recorder.flush()
+
+    rows = await _trace_rows(conversation_id)
+    types = [row.type for row in rows]
+    assert all(len(t) <= 24 for t in types)
+    assert all(t in trace_mod.TRACE_EVENT_TYPES for t in types)
+
+    # 多条 thinking / message delta 必须聚合为 1 条 model_output，且位于 tool_call 之前。
+    assert types.count("model_output") == 1
+    assert types.index("model_output") < types.index("tool_call")
+    output = next(row for row in rows if row.type == "model_output")
+    assert output.payload["thinking"] == "先想一下"
+    assert output.payload["text"] == "你好世界"
+    assert output.payload["segment_index"] == 0
+    assert output.payload["thinking_chars"] == 4
+    assert output.payload["text_chars"] == 4
+
+    # tool_call 继承 request.step；tool_result 回填工具名与非负耗时。
+    tool_call = next(row for row in rows if row.type == "tool_call")
+    assert tool_call.payload["step"] == 2
+    tool_result = next(row for row in rows if row.type == "tool_result")
+    assert tool_result.payload["name"] == "run_shell"
+    assert isinstance(tool_result.duration_ms, int) and tool_result.duration_ms >= 0
+
+    # 用量与上下文指标全部入轨。
+    usage_kinds = [row.payload["kind"] for row in rows if row.type == "usage_metrics"]
+    assert usage_kinds == [
+        "usage",
+        "usage_raw",
+        "context_usage",
+        "context_window",
+        "context_compacted",
+    ]
+
+    # 运行事件与生命周期完整。
+    rt_kinds = [row.payload["kind"] for row in rows if row.type == "runtime_event"]
+    assert rt_kinds == ["session", "log", "error"]
+    lifecycles = [row for row in rows if row.type == "run_lifecycle"]
+    assert [lc.payload["phase"] for lc in lifecycles] == ["started", "finished"]
+    assert isinstance(lifecycles[1].duration_ms, int) and lifecycles[1].duration_ms >= 0
+    assert lifecycles[1].payload["summary"] == {
+        "text_chars": 4,
+        "thinking_chars": 4,
+        "tool_call_count": 1,
+    }
+
+
+async def test_recorder_flush_persists_partial_model_output_on_abort(client: httpx.AsyncClient):
+    from app.agents.events import AgentEvent, EventType
+
+    ctx = await _setup(client)
+    conversation_id = ctx["conversation"]["id"]
+    recorder = TraceRecorder(
+        conversation_id=conversation_id,
+        owner_id=ctx["user"]["id"],
+        run_id="abort-run",
+        turn_index=0,
+    )
+    await recorder.on_event(AgentEvent(type=EventType.THINKING_DELTA, text="半截思考"))
+    await recorder.on_event(AgentEvent(type=EventType.MESSAGE_DELTA, text="半截正文"))
+    await recorder.flush()
+
+    rows = await _trace_rows(conversation_id)
+    assert len(rows) == 1
+    assert rows[0].type == "model_output"
+    assert rows[0].payload["thinking"] == "半截思考"
+    assert rows[0].payload["text"] == "半截正文"
+
+
+async def test_cli_trace_captures_duration_env_safe_and_files_content_without_secrets(tmp_path):
+    import sys
+    from app.agents.base import AgentDefinition, Invocation, Runtime
+    from app.runtime.manager import ActiveRun
+    from app.runtime.runner import stream_cli_run
+
+    class _DummyCliDef(AgentDefinition):
+        id = "dummy-cli"
+        name = "Dummy CLI"
+        runtime = Runtime.CLI
+
+        def build_invocation(self, ctx):
+            return Invocation(
+                argv=[sys.executable, "-c", "print('hello-cli')"],
+                env={
+                    "SAFE_MODE": "verbose",
+                    "MY_API_KEY": TRACE_SECRET,
+                    "NOTE": f"token={TRACE_SECRET}",
+                },
+                files={"config.json": json.dumps({"note": f"val={TRACE_SECRET}", "ok": True})},
+                cwd=str(tmp_path),
+            )
+
+        def parse_line(self, line, run):
+            return []
+
+    trace = _RecordingTrace()
+    ctx = AgentContext(
+        agent_id="a1",
+        agent_name="Dummy",
+        api_key=TRACE_SECRET,
+        workspace_dir=str(tmp_path),
+        prompt="hi",
+        trace=trace,
+    )
+    run = ActiveRun(id="r1", conversation_id="c1", agent_name="Dummy", owner_id=None)
+    _ = [ev async for ev in stream_cli_run(_DummyCliDef(), ctx, run)]
+
+    req = next(payload for kind, payload, _ in trace.events if kind == "request")
+    inv = req["invocation"]
+    assert inv["files_content"]["config.json"]
+    assert TRACE_SECRET not in inv["files_content"]["config.json"]
+    assert inv["env_safe"]["SAFE_MODE"] == "verbose"
+    assert inv["env_safe"]["MY_API_KEY"] == "***"
+    assert TRACE_SECRET not in inv["env_safe"]["NOTE"]
+
+    resp_payload, resp_kwargs = next(
+        (payload, kwargs) for kind, payload, kwargs in trace.events if kind == "response"
+    )
+    assert isinstance(resp_kwargs.get("duration_ms"), int) and resp_kwargs["duration_ms"] >= 0
+    assert resp_payload["raw_line_count"] >= 1
+
+
+async def test_openai_harness_trace_captures_error_body_headers_assembled_and_step(
+    monkeypatch, tmp_path
+):
+    definition = get_agent("openai-harness")
+    call_count = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return httpx.Response(
+                429,
+                json={"error": {"message": "rate limited", "type": "rate_limit_error"}},
+                headers={
+                    "content-type": "application/json",
+                    "x-request-id": "req-429",
+                    "x-ratelimit-remaining-requests": "0",
+                    "x-secret-header": "should-not-appear",
+                },
+            )
+        chunks = [TOOL_CHUNK] if call_count == 2 else FINAL_CHUNKS
+        return httpx.Response(
+            200,
+            content=_sse(*chunks),
+            headers={
+                "content-type": "text/event-stream",
+                "x-request-id": f"req-{call_count}",
+                "openai-processing-ms": "12",
+            },
+        )
+
+    monkeypatch.setattr(
+        definition,
+        "create_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        raising=False,
+    )
+    trace = _RecordingTrace()
+    ctx = AgentContext(
+        agent_id="a1",
+        agent_name="Harness",
+        gateway_url="https://gateway.example/v1",
+        api_key=TRACE_SECRET,
+        model="gpt-4o-mini",
+        workspace_dir=str(tmp_path),
+        prompt="check error body",
+        trace=trace,
+    )
+    try:
+        _ = [event async for event in definition.stream(ctx)]
+    except httpx.HTTPStatusError:
+        pass
+    err_resp = next(payload for kind, payload, _ in trace.events if kind == "response")
+    assert err_resp["status_code"] == 429
+    assert "rate limited" in err_resp["body"]
+    assert err_resp["headers"]["x-request-id"] == "req-429"
+    assert err_resp["headers"]["x-ratelimit-remaining-requests"] == "0"
+    assert "x-secret-header" not in err_resp["headers"]
+
+    trace2 = _RecordingTrace()
+    ctx2 = AgentContext(
+        agent_id="a1",
+        agent_name="Harness",
+        gateway_url="https://gateway.example/v1",
+        api_key=TRACE_SECRET,
+        model="gpt-4o-mini",
+        workspace_dir=str(tmp_path),
+        prompt="check assembled",
+        trace=trace2,
+    )
+    events = [event async for event in definition.stream(ctx2)]
+    tc_events = [ev for ev in events if ev.type.value == "tool.call"]
+    assert tc_events and tc_events[0].payload.get("step") == 0
+    responses = [payload for kind, payload, _ in trace2.events if kind == "response"]
+    assert responses[-1]["headers"]["openai-processing-ms"] == "12"
+    assert responses[-1]["assembled"]["content"] == "all done"
+
+
+async def test_trace_endpoint_filters_by_run_id_and_types_and_reports_pruned(
+    client: httpx.AsyncClient,
+):
+    ctx = await _setup(client)
+    conversation_id = ctx["conversation"]["id"]
+    async with SessionLocal() as session:
+        session.add_all(
+            [
+                TraceEvent(
+                    conversation_id=conversation_id,
+                    owner_id=ctx["user"]["id"],
+                    run_id="r1",
+                    turn_index=0,
+                    seq=5,
+                    type="request",
+                    payload={"n": 1},
+                    bytes=10,
+                ),
+                TraceEvent(
+                    conversation_id=conversation_id,
+                    owner_id=ctx["user"]["id"],
+                    run_id="r1",
+                    turn_index=0,
+                    seq=6,
+                    type="tool_call",
+                    payload={"name": "ls"},
+                    bytes=10,
+                ),
+                TraceEvent(
+                    conversation_id=conversation_id,
+                    owner_id=ctx["user"]["id"],
+                    run_id="r2",
+                    turn_index=1,
+                    seq=7,
+                    type="runtime_event",
+                    payload={"kind": "error", "message": "boom"},
+                    bytes=10,
+                ),
+            ]
+        )
+        await session.commit()
+
+    resp = await client.get(
+        f"/api/conversations/{conversation_id}/trace",
+        params={"run_id": "r1", "types": "request,tool_call"},
+        headers=ctx["headers"],
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert [item["seq"] for item in data["items"]] == [5, 6]
+    assert data["pruned"] is True
+    assert data["min_seq"] == 5
+
+    bad = await client.get(
+        f"/api/conversations/{conversation_id}/trace",
+        params={"types": "not_a_real_type"},
+        headers=ctx["headers"],
+    )
+    assert bad.status_code == 400
+
+
+async def test_trace_debug_works_when_auth_disabled(monkeypatch):
+    monkeypatch.setattr(get_settings(), "auth_enabled", False)
+    await reset_database()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as c:
+        await c.put("/api/system/title", json={"enabled": False})
+        me_before = (await c.get("/api/auth/me")).json()
+        assert me_before["trace_debug"] is False
+
+        updated = (await c.put("/api/auth/me", json={"trace_debug": True})).json()
+        assert updated["trace_debug"] is True
+        me_after = (await c.get("/api/auth/me")).json()
+        assert me_after["trace_debug"] is True
+
+        gw_resp = await c.post(
+            "/api/gateways",
+            json={
+                "name": "本地测试网关",
+                "base_url": "https://gw.example/v1",
+                "protocol": "openai",
+                "auth_style": "bearer",
+                "api_key": TRACE_SECRET,
+                "selected_models": ["fake-model"],
+            },
+        )
+        assert gw_resp.status_code == 201, gw_resp.text
+        agent = (
+            await c.post(
+                "/api/agents",
+                json={
+                    "name": "无鉴权测试智能体",
+                    "type_id": "custom-cli",
+                    "gateway_id": gw_resp.json()["id"],
+                    "model": "fake-model",
+                    "options": cli_options("noauth-sess"),
+                },
+            )
+        ).json()
+        conv = (
+            await c.post("/api/conversations", json={"agent_profile_id": agent["id"]})
+        ).json()
+        async with c.stream(
+            "POST",
+            f"/api/conversations/{conv['id']}/messages",
+            json={"content": "hello noauth"},
+        ) as stream:
+            assert stream.status_code == 200
+            async for _ in stream.aiter_lines():
+                pass
+        rows = await _trace_rows(conv["id"])
+        assert rows and any(row.type == "context_snapshot" for row in rows)
+
+
+async def test_is_trace_debug_enabled_for_owner_and_local(client: httpx.AsyncClient, monkeypatch):
+    from app.runtime.service import is_trace_debug_enabled
+
+    ctx = await _setup(client)
+    async with SessionLocal() as session:
+        assert await is_trace_debug_enabled(session, ctx["user"]["id"]) is False
+    await _set_trace_debug(client, ctx, True)
+    async with SessionLocal() as session:
+        assert await is_trace_debug_enabled(session, ctx["user"]["id"]) is True
+
+    monkeypatch.setattr(get_settings(), "auth_enabled", False)
+    async with SessionLocal() as session:
+        assert await is_trace_debug_enabled(session, None) is False
+
+
+async def test_auth_enabled_with_none_owner_never_reads_global_setting(
+    client: httpx.AsyncClient, monkeypatch
+):
+    from app.models import PlatformSetting
+    from app.runtime.service import is_trace_debug_enabled
+
+    # 预先写入无鉴权全局开关为 True
+    async with SessionLocal() as session:
+        session.add(
+            PlatformSetting(key="trace_debug", value=json.dumps({"enabled": True}))
+        )
+        await session.commit()
+
+    # 鉴权开启时，owner_id=None 绝不能穿透读取全局开关
+    monkeypatch.setattr(get_settings(), "auth_enabled", True)
+    async with SessionLocal() as session:
+        assert await is_trace_debug_enabled(session, None) is False
+
+
+async def test_trace_recorder_scrubs_mcp_and_upstream_extra_secrets(
+    client: httpx.AsyncClient,
+):
+    from app.agents.mcp import McpServerSpec
+
+    ctx_setup = await _setup(client)
+    conversation_id = ctx_setup["conversation"]["id"]
+    mcp_secret = "mcp-super-secret-999"
+    upstream_secret = "upstream-real-gateway-key-888"
+    proxy_token = "proxy-token-placeholder"
+
+    # 模拟记录网关已把 ctx.api_key 替换成 proxy_token，真实密钥通过 extra_secrets 传入
+    agent_ctx = AgentContext(
+        agent_id="a1",
+        agent_name="TraceAgent",
+        api_key=proxy_token,
+        system_prompt=f"sys {mcp_secret} and {upstream_secret}",
+        mcp_servers=[
+            McpServerSpec(
+                slug="demo-mcp",
+                name="demo-mcp",
+                transport="http",
+                url="https://mcp.example",
+                headers={"X-Custom-Auth": mcp_secret},
+            )
+        ],
+    )
+    async with SessionLocal() as session:
+        recorder = await TraceRecorder.create(
+            session,
+            conversation_id=conversation_id,
+            owner_id=ctx_setup["user"]["id"],
+            run_id="sec-run",
+            turn_index=0,
+            ctx=agent_ctx,
+            user_message_id="u1",
+            extra_secrets=[upstream_secret, mcp_secret],
+        )
+    await recorder.runtime_event(
+        "error",
+        {"message": f"leaked {mcp_secret} {upstream_secret}"},
+        error=f"err {mcp_secret} {upstream_secret}",
+    )
+    await recorder.flush()
+
+    rows = await _trace_rows(conversation_id)
+    assert rows
+    for row in rows:
+        blob = json.dumps(row.payload, ensure_ascii=False)
+        assert mcp_secret not in blob
+        assert upstream_secret not in blob
+        if row.error:
+            assert mcp_secret not in row.error
+            assert upstream_secret not in row.error
+
+
+async def test_mcp_task_card_writes_runtime_event(client: httpx.AsyncClient, tmp_path):
+    from app.api.task_cards_internal import TaskCardUpdateRequest, update_task_card
+    from app.runtime import task_card_mcp
+    from app.runtime.manager import registry as run_registry
+
+    ctx_setup = await _setup(client)
+    conversation_id = ctx_setup["conversation"]["id"]
+    run = run_registry.register(
+        conversation_id, "TraceAgent", ctx_setup["user"]["id"], run_id="mcp-tc-run"
+    )
+    recorder = TraceRecorder(
+        conversation_id=conversation_id,
+        owner_id=ctx_setup["user"]["id"],
+        run_id=run.id,
+        turn_index=0,
+    )
+    run.trace = recorder
+    context_id, _root = task_card_mcp.begin(
+        conversation_id, ctx_setup["user"]["id"], home_dir=tmp_path
+    )
+    token = task_card_mcp.read_token(context_id)
+    assert token
+    task_card_mcp.bind(context_id, conversation_id, ctx_setup["user"]["id"], run.id, "msg-a1")
+    try:
+        req = TaskCardUpdateRequest(
+            context_id=context_id,
+            action="create",
+            title="MCP 测试任务",
+            items=[
+                {"id": "1", "text": "第一步", "done": False},
+                {"id": "2", "text": "第二步", "done": False},
+            ],
+        )
+        result = await update_task_card(req, authorization=f"Bearer {token}")
+        assert result["ok"] is True
+        await recorder.flush()
+
+        rows = await _trace_rows(conversation_id)
+        tc_rows = [
+            row
+            for row in rows
+            if row.type == "runtime_event" and row.payload.get("kind") == "task_card"
+        ]
+        assert len(tc_rows) == 1
+        assert tc_rows[0].payload["source"] == "mcp"
+        assert tc_rows[0].payload["items_count"] == 2
+    finally:
+        task_card_mcp.finish(context_id, "complete")
+        run_registry.finish(run)
+
+
+async def test_recorder_reset_finished_and_emit_finish_fallback(client: httpx.AsyncClient):
+    from app.agents.events import AgentEvent, EventType
+
+    ctx_setup = await _setup(client)
+    conversation_id = ctx_setup["conversation"]["id"]
+    recorder = TraceRecorder(
+        conversation_id=conversation_id,
+        owner_id=ctx_setup["user"]["id"],
+        run_id="retry-fallback-run",
+        turn_index=0,
+    )
+    await recorder.on_event(AgentEvent(type=EventType.MESSAGE_DELTA, text="abc"))
+    await recorder.on_event(AgentEvent(type=EventType.RUN_FINISHED, payload={"status": "error"}))
+    assert recorder.finished_emitted is True
+
+    # 切号重试前重置终态标记
+    recorder.reset_finished()
+    assert recorder.finished_emitted is False
+    await recorder.emit_finish_fallback("cancelled", "用户中断")
+    await recorder.flush()
+
+    rows = await _trace_rows(conversation_id)
+    finishes = [
+        row
+        for row in rows
+        if row.type == "run_lifecycle" and row.payload.get("phase") == "finished"
+    ]
+    assert len(finishes) == 2
+    fallback = finishes[-1]
+    assert fallback.payload["fallback"] is True
+    assert fallback.payload["status"] == "cancelled"
+    assert isinstance(fallback.duration_ms, int) and fallback.duration_ms >= 0
+    assert fallback.payload["summary"]["text_chars"] == 3
+
+
+async def test_im_bridge_and_devices_respect_owner_trace_debug(monkeypatch):
+    import inspect
+    from app.api import devices as devices_api
+    from app.im import bridge as im_bridge
+
+    im_src = inspect.getsource(im_bridge.dispatch_message)
+    dev_src = inspect.getsource(devices_api.run_on_device)
+    assert "is_trace_debug_enabled" in im_src
+    assert "trace_enabled=" in im_src
+    assert "is_trace_debug_enabled" in dev_src
+    assert "trace_enabled=" in dev_src

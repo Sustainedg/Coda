@@ -129,6 +129,22 @@ async def update_task_card(
             "payload": {"card": card_view},
         }
     )
+    recorder = getattr(run, "trace", None)
+    if recorder is not None:
+        try:
+            await recorder.runtime_event(
+                "task_card",
+                {
+                    "source": "mcp",
+                    "version": getattr(card, "version", None),
+                    "title": getattr(card, "title", None),
+                    "items_count": len(getattr(card, "items", None) or []),
+                },
+            )
+        except Exception:  # noqa: BLE001 - 旁路写轨迹不能影响 MCP 写卡响应
+            import logging
+
+            logging.getLogger("coda").warning("MCP 任务卡写入轨迹失败", exc_info=True)
     return {"ok": True, "card": card_view}
 
 

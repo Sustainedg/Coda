@@ -984,13 +984,17 @@ export interface ConversationModelOptions {
 
 /* ---------- 轨迹调试视图（`GET /api/conversations/{id}/trace`，只读）---------- */
 
-/** 轨迹事件的五类（后端权威定义见 `docs/功能文档/轨迹调试视图.md` §4.1）。 */
+/** 轨迹事件的九类（后端权威定义见 `docs/功能文档/轨迹调试视图.md` §1 / §4.1）。 */
 export type TraceEventType =
+  | 'context_snapshot'
   | 'request'
   | 'response'
   | 'tool_call'
   | 'tool_result'
-  | 'context_snapshot'
+  | 'run_lifecycle'
+  | 'model_output'
+  | 'usage_metrics'
+  | 'runtime_event'
 
 /**
  * 一条轨迹事件（只读响应，字段与方案 §4.1 / `TraceEventRead` 对齐）。
@@ -1018,10 +1022,12 @@ export interface TraceEvent {
   bytes: number
 }
 
-/** 轨迹分页响应：`next_after_seq` 为空表示没有下一页。 */
+/** 轨迹分页响应：`next_after_seq` 为空表示没有下一页；`pruned` 表示早期事件曾被裁剪。 */
 export interface TracePage {
   items: TraceEvent[]
   next_after_seq: number | null
+  pruned?: boolean
+  min_seq?: number | null
 }
 
 /** 一条对话里出现过的智能体（主场 + 被 @ 召唤过的），列表行画头像用。 */

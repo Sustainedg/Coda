@@ -60,10 +60,21 @@ MODE_ON = "on"
 VALID_MODES = (MODE_OFF, MODE_AUTO, MODE_ON)
 
 
+def recording_gateway_mode_source() -> tuple[str, bool]:
+    """返回 ``(mode, explicit)``：区分环境变量未设置回落 ``off`` 与显式设为 ``off``。"""
+    raw_env = os.environ.get("CODA_RECORDING_GATEWAY")
+    if raw_env is None or not raw_env.strip():
+        return MODE_OFF, False
+    raw = raw_env.strip().lower()
+    if raw in VALID_MODES:
+        return raw, True
+    return MODE_OFF, False
+
+
 def recording_gateway_mode() -> str:
     """当前记录网关模式；非法值一律回落 ``off``（安全默认）。"""
-    raw = (os.environ.get("CODA_RECORDING_GATEWAY") or "").strip().lower()
-    return raw if raw in VALID_MODES else MODE_OFF
+    mode, _ = recording_gateway_mode_source()
+    return mode
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +279,205 @@ _TRACE_HEADERS = (
     | {"authorization", "x-api-key", "cookie", "set-cookie"}
     | _PASSTHROUGH_IDENTITY_HEADERS
 )
+
+
+_TRACE_RESPONSE_HEADERS = {
+    "content-type",
+    "x-request-id",
+    "request-id",
+    "openai-request-id",
+    "anthropic-request-id",
+    "cf-ray",
+    "retry-after",
+}
+_TRACE_RESPONSE_PREFIXES = (
+    "x-ratelimit-",
+    "anthropic-ratelimit-",
+    "openai-",
+)
+_SENSITIVE_HEADER_PARTS = ("key", "token", "secret", "cookie", "auth")
+
+
+def trace_safe_response_headers(headers: Mapping[str, str] | Any) -> dict[str, str]:
+    """按白名单提取排障关键响应头（忽略大小写，排除任何疑似凭据头）。"""
+    out: dict[str, str] = {}
+    if headers is None:
+        return out
+    for key, value in headers.items():
+        name = str(key)
+        lower = name.lower()
+        if any(part in lower for part in _SENSITIVE_HEADER_PARTS):
+            continue
+        if lower in _TRACE_RESPONSE_HEADERS or lower.startswith(_TRACE_RESPONSE_PREFIXES):
+            out[name] = str(value)
+    return out
+
+
+def assemble_sse_response(events: list[Any]) -> dict[str, Any] | None:
+    """把 SSE JSON 事件列表拼装成可读摘要（支持 Chat / Anthropic / Responses）。"""
+    if not events:
+        return None
+    model: str | None = None
+    request_id: str | None = None
+    finish_reason: str | None = None
+    text_parts: list[str] = []
+    thinking_parts: list[str] = []
+    chat_tools: dict[int, dict[str, Any]] = {}
+    anthropic_tools: dict[int, dict[str, Any]] = {}
+    responses_tools: list[dict[str, Any]] = []
+    usage_data: dict[str, Any] = {}
+    recognized = False
+
+    try:
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("model") and not model:
+                model = str(ev["model"])
+                recognized = True
+            if ev.get("id") and not request_id:
+                request_id = str(ev["id"])
+
+            # OpenAI Chat Completions 形状
+            choices = ev.get("choices")
+            if isinstance(choices, list) and choices:
+                recognized = True
+                for choice in choices:
+                    if not isinstance(choice, dict):
+                        continue
+                    reason = choice.get("finish_reason")
+                    if reason:
+                        finish_reason = str(reason)
+                    delta = choice.get("delta")
+                    if isinstance(delta, dict):
+                        content = delta.get("content")
+                        if isinstance(content, str) and content:
+                            text_parts.append(content)
+                        reasoning = delta.get("reasoning_content")
+                        if isinstance(reasoning, str) and reasoning:
+                            thinking_parts.append(reasoning)
+                        for tc in delta.get("tool_calls") or []:
+                            if not isinstance(tc, dict):
+                                continue
+                            idx = int(tc.get("index") or 0)
+                            bucket = chat_tools.setdefault(
+                                idx, {"id": None, "name": "", "arguments": ""}
+                            )
+                            if tc.get("id"):
+                                bucket["id"] = str(tc["id"])
+                            fn = tc.get("function") or {}
+                            if isinstance(fn, dict):
+                                if fn.get("name"):
+                                    bucket["name"] += str(fn["name"])
+                                if fn.get("arguments"):
+                                    bucket["arguments"] += str(fn["arguments"])
+            if isinstance(ev.get("usage"), dict) and ev["usage"]:
+                _merge_counts(usage_data, ev["usage"])
+                recognized = True
+
+            # Anthropic Messages 形状
+            ev_type = ev.get("type")
+            if ev_type == "message_start":
+                msg = ev.get("message")
+                if isinstance(msg, dict):
+                    recognized = True
+                    if msg.get("model") and not model:
+                        model = str(msg["model"])
+                    if msg.get("id") and not request_id:
+                        request_id = str(msg["id"])
+                    if isinstance(msg.get("usage"), dict):
+                        _merge_counts(usage_data, msg["usage"])
+            elif ev_type == "content_block_start":
+                idx = int(ev.get("index") or 0)
+                block = ev.get("content_block")
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    recognized = True
+                    anthropic_tools[idx] = {
+                        "id": block.get("id"),
+                        "name": str(block.get("name") or ""),
+                        "arguments": "",
+                    }
+            elif ev_type == "content_block_delta":
+                idx = int(ev.get("index") or 0)
+                delta = ev.get("delta")
+                if isinstance(delta, dict):
+                    d_type = delta.get("type")
+                    if d_type == "text_delta" and isinstance(delta.get("text"), str):
+                        text_parts.append(delta["text"])
+                        recognized = True
+                    elif d_type == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                        thinking_parts.append(delta["thinking"])
+                        recognized = True
+                    elif d_type == "input_json_delta" and isinstance(delta.get("partial_json"), str):
+                        bucket = anthropic_tools.setdefault(
+                            idx, {"id": None, "name": "", "arguments": ""}
+                        )
+                        bucket["arguments"] += delta["partial_json"]
+                        recognized = True
+            elif ev_type == "message_delta":
+                delta = ev.get("delta")
+                if isinstance(delta, dict) and delta.get("stop_reason"):
+                    finish_reason = str(delta["stop_reason"])
+                    recognized = True
+                if isinstance(ev.get("usage"), dict):
+                    _merge_counts(usage_data, ev["usage"])
+                    recognized = True
+
+            # OpenAI Responses 形状
+            elif ev_type == "response.output_text.delta":
+                delta_text = ev.get("delta")
+                if isinstance(delta_text, str):
+                    text_parts.append(delta_text)
+                    recognized = True
+            elif ev_type == "response.reasoning_summary_text.delta":
+                delta_text = ev.get("delta")
+                if isinstance(delta_text, str):
+                    thinking_parts.append(delta_text)
+                    recognized = True
+            elif ev_type == "response.completed":
+                resp = ev.get("response")
+                if isinstance(resp, dict):
+                    recognized = True
+                    if resp.get("model") and not model:
+                        model = str(resp["model"])
+                    if resp.get("id") and not request_id:
+                        request_id = str(resp["id"])
+                    if resp.get("status"):
+                        finish_reason = str(resp["status"])
+                    if isinstance(resp.get("usage"), dict):
+                        _merge_counts(usage_data, resp["usage"])
+                    output_items = resp.get("output")
+                    if isinstance(output_items, list):
+                        for item in output_items:
+                            if isinstance(item, dict) and item.get("type") == "function_call":
+                                responses_tools.append(
+                                    {
+                                        "id": item.get("call_id") or item.get("id"),
+                                        "name": str(item.get("name") or ""),
+                                        "arguments": str(item.get("arguments") or ""),
+                                    }
+                                )
+    except Exception:  # noqa: BLE001 - 旁路拼装绝不抛异常
+        logger.warning("拼装 SSE 响应摘要失败", exc_info=True)
+        return None
+
+    if not recognized:
+        return None
+    tool_calls = [
+        *[chat_tools[idx] for idx in sorted(chat_tools)],
+        *[anthropic_tools[idx] for idx in sorted(anthropic_tools)],
+        *responses_tools,
+    ]
+    return {
+        "model": model,
+        "request_id": request_id,
+        "finish_reason": finish_reason,
+        "text": "".join(text_parts),
+        "thinking": "".join(thinking_parts),
+        "tool_calls": tool_calls,
+        "usage": usage_data or None,
+        "event_count": len(events),
+    }
 
 
 def trace_safe_headers(incoming: Mapping[str, str] | Any) -> dict[str, str]:
@@ -617,6 +827,7 @@ __all__ = [
     "MODE_ON",
     "VALID_MODES",
     "recording_gateway_mode",
+    "recording_gateway_mode_source",
     "ProxyTarget",
     "TokenRegistry",
     "registry",
@@ -625,6 +836,8 @@ __all__ = [
     "join_upstream_url",
     "build_forward_headers",
     "trace_safe_headers",
+    "trace_safe_response_headers",
+    "assemble_sse_response",
     "filter_response_headers",
     "with_query_key",
     "UsageAccumulator",

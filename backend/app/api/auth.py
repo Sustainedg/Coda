@@ -19,6 +19,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -41,7 +43,7 @@ from ..auth_deps import (
     require_user_token,
 )
 from ..db import SessionLocal
-from ..models import User
+from ..models import PlatformSetting, User
 from ..settings import get_settings
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -226,10 +228,29 @@ async def register(payload: RegisterRequest) -> LoginResponse:
     return LoginResponse(access_token=token, user=_to_read(user))
 
 
+logger = logging.getLogger("coda")
+
+
+async def _read_local_trace_debug() -> bool:
+    async with SessionLocal() as session:
+        row = await session.get(PlatformSetting, "trace_debug")
+        if row is None or not row.value:
+            return False
+        try:
+            parsed = json.loads(row.value) if isinstance(row.value, str) else row.value
+        except (ValueError, TypeError):
+            logger.warning("解析 platform_settings.trace_debug 失败，按关闭处理", exc_info=True)
+            return False
+        return bool(parsed.get("enabled", False)) if isinstance(parsed, dict) else False
+
+
 @router.get("/me")
 async def me(user: Annotated[User, Depends(current_user)]) -> UserRead:
     """取当前登录用户。"""
-    return _to_read(user)
+    view = _to_read(user)
+    if user.id == _SYSTEM_USER.id:
+        view.trace_debug = await _read_local_trace_debug()
+    return view
 
 
 @router.put("/me/password", dependencies=[Depends(require_user_token)])
@@ -269,9 +290,27 @@ async def change_password(
 async def update_me(
     payload: UpdateUserRequest, user: Annotated[User, Depends(current_user)]
 ) -> UserRead:
-    """修改自己的显示名 / 邮箱（不能改角色与启用状态，那是管理员的事）。"""
+    """修改自己的显示名 / 邮箱 / 轨迹调试开关（无鉴权模式允许切换全局轨迹开关）。"""
     if user.id == _SYSTEM_USER.id:
-        raise HTTPException(status_code=400, detail="鉴权已关闭，无个人资料可改")
+        if payload.trace_debug is None:
+            raise HTTPException(status_code=400, detail="鉴权已关闭，无个人资料可改")
+        async with SessionLocal() as session:
+            row = await session.get(PlatformSetting, "trace_debug")
+            raw_val = json.dumps({"enabled": bool(payload.trace_debug)})
+            if row is None:
+                row = PlatformSetting(
+                    key="trace_debug",
+                    value=raw_val,
+                    updated_at=datetime.now(timezone.utc),
+                )
+            else:
+                row.value = raw_val
+                row.updated_at = datetime.now(timezone.utc)
+            session.add(row)
+            await session.commit()
+        view = _to_read(user)
+        view.trace_debug = bool(payload.trace_debug)
+        return view
     async with SessionLocal() as session:
         row = await session.get(User, user.id)
         if row is None:

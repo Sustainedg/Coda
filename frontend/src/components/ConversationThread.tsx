@@ -39,7 +39,11 @@ export function ConversationThread({ items, empty, centered = false, className =
     <div className={classes} ref={threadRef}>
       {items.length === 0 && empty}
       {items.map((item) => (
-        <div key={item.id} className={['conversation-turn', item.className ?? ''].filter(Boolean).join(' ')}>
+        <div
+          key={item.id}
+          data-message-id={item.id}
+          className={['conversation-turn', item.className ?? ''].filter(Boolean).join(' ')}
+        >
           {item.meta && <div className="conversation-turn-meta">{item.meta}</div>}
           {item.custom ?? (item.message && (
             <MessageView

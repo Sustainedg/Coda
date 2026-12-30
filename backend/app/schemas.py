@@ -1006,6 +1006,8 @@ class TraceEventRead(BaseModel):
     turn_index: int
     seq: int
     timestamp: datetime
+    #: 轨迹事件类型：context_snapshot / request / response / tool_call / tool_result /
+    #: run_lifecycle / model_output / usage_metrics / runtime_event。
     type: str
     payload: dict[str, Any] = Field(default_factory=dict)
     duration_ms: int | None = None

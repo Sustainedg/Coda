@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from typing import Any, Iterable, Sequence
 
 from sqlalchemy import delete, event, func, select
@@ -29,7 +30,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ..agents.events import EventType
-from ..credentials import scrub
+from ..credentials import mcp_secret_values, scrub
 from ..models import TraceEvent, utcnow
 from ..settings import get_settings
 
@@ -83,9 +84,10 @@ _MESSAGE_KEYS = ("messages", "input", "contents")
 #: 消息数组可能挂在这些包装层下面（网关轨迹是 ``{"transport", "body"}``）。
 _MESSAGE_WRAPPERS = ("body", "request", "payload")
 
-#: 上下文快照里每条历史正文与历史正文总量的上限。
-_HISTORY_ENTRY_BYTES = 8 * 1024
-_HISTORY_TOTAL_BYTES = 32 * 1024
+#: 上下文快照里每条历史正文、历史正文总量及系统提示词正文的上限。
+_HISTORY_ENTRY_BYTES = 16 * 1024
+_HISTORY_TOTAL_BYTES = 64 * 1024
+_SYSTEM_PROMPT_SNAPSHOT_BYTES = 64 * 1024
 
 #: 批量提交策略：积攒 20 条或距第一条 200 ms 时落一次库。
 _BATCH_SIZE = 20
@@ -93,6 +95,19 @@ _FLUSH_INTERVAL = 0.2
 
 #: 分页接口单页上限（防止 ``limit`` 被无限放大）。
 MAX_PAGE_LIMIT = 500
+
+#: 合法轨迹事件类型（全部 ``<= 24`` 字符，兼容既有 ``trace_events.type`` 列）。
+TRACE_EVENT_TYPES = (
+    "context_snapshot",
+    "request",
+    "response",
+    "tool_call",
+    "tool_result",
+    "run_lifecycle",
+    "model_output",
+    "usage_metrics",
+    "runtime_event",
+)
 
 _DATA_URL = re.compile(r"^data:([^;,]+)?;base64,", re.IGNORECASE)
 _BASE64_BODY = re.compile(r"[A-Za-z0-9+/=\r\n]+")
@@ -487,7 +502,7 @@ def _sha256_prefix(text: str) -> str:
 
 
 def _history_snapshot(history: list[dict[str, str]]) -> tuple[list[dict[str, Any]], bool]:
-    """历史只存元数据 + 截断正文：单条 ≤8 KiB、总量 ≤32 KiB。"""
+    """历史存元数据 + 截断正文：单条 ≤16 KiB、总量 ≤64 KiB。"""
     entries: list[dict[str, Any]] = []
     budget = _HISTORY_TOTAL_BYTES
     truncated = False
@@ -508,16 +523,28 @@ def _history_snapshot(history: list[dict[str, str]]) -> tuple[list[dict[str, Any
     return entries, truncated
 
 
-def build_context_snapshot(ctx: Any, user_message_id: str | None) -> dict[str, Any]:
-    """按裁决 3 组装 ``context_snapshot``：系统提示词只留长度与哈希，不存正文。"""
+def build_context_snapshot(
+    ctx: Any,
+    user_message_id: str | None,
+    *,
+    assistant_message_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """组装 ``context_snapshot``：系统提示词保留长度、哈希与限长正文（入库前统一脱敏）。"""
     system_prompt = ctx.system_prompt or None
     history, truncated = _history_snapshot(list(ctx.history or []))
+    system_prompt_obj: dict[str, Any] | None = None
+    if system_prompt:
+        sp_content, sp_clipped = _clip_text(system_prompt, _SYSTEM_PROMPT_SNAPSHOT_BYTES)
+        system_prompt_obj = {
+            "chars": len(system_prompt),
+            "sha256_prefix": _sha256_prefix(system_prompt),
+            "content": sp_content,
+        }
+        if sp_clipped:
+            system_prompt_obj["truncated"] = True
     payload: dict[str, Any] = {
-        "system_prompt": (
-            {"chars": len(system_prompt), "sha256_prefix": _sha256_prefix(system_prompt)}
-            if system_prompt
-            else None
-        ),
+        "system_prompt": system_prompt_obj,
         "prompt": ctx.prompt,
         "history": history,
         "history_count": len(history),
@@ -525,20 +552,42 @@ def build_context_snapshot(ctx: Any, user_message_id: str | None) -> dict[str, A
         "workspace_dir": ctx.workspace_dir,
         "kernel_session_id": ctx.session_id,
         "agent_profile_id": ctx.agent_id,
+        "agent_name": getattr(ctx, "agent_name", None),
+        "options": dict(getattr(ctx, "options", None) or {}),
+        "use_kernel_login": bool(getattr(ctx, "use_kernel_login", False)),
+        "task_card_mcp": bool(getattr(ctx, "task_card_mcp", False)),
+        "network": {
+            "mode": getattr(ctx, "network_mode", None),
+            "proxy": getattr(ctx, "network_proxy", None),
+        },
         "skills": [getattr(skill, "name", None) or getattr(skill, "slug", "") for skill in ctx.skills or []],
         "mcp_servers": [getattr(server, "name", "") for server in ctx.mcp_servers or []],
         "user_message_id": user_message_id,
+        "assistant_message_id": assistant_message_id,
     }
+    if metadata:
+        for key, value in metadata.items():
+            payload[key] = value
     if truncated:
         payload["truncated"] = True
     return payload
 
 
-def _secrets_from_ctx(ctx: Any) -> list[str]:
-    secrets = list((getattr(ctx, "credentials", None) or {}).values())
+def _secrets_from_ctx(ctx: Any, extra_secrets: Sequence[str] = ()) -> list[str]:
+    values: list[str] = []
+    values.extend((getattr(ctx, "credentials", None) or {}).values())
     if getattr(ctx, "api_key", None):
-        secrets.append(ctx.api_key)
-    return [value for value in secrets if value]
+        values.append(ctx.api_key)
+    for server in getattr(ctx, "mcp_servers", None) or []:
+        values.extend(
+            mcp_secret_values(
+                getattr(server, "env", None),
+                getattr(server, "headers", None),
+                getattr(server, "url", None),
+            )
+        )
+    values.extend(extra_secrets)
+    return list(dict.fromkeys(str(value) for value in values if value))
 
 
 class TraceRecorder:
@@ -562,6 +611,17 @@ class TraceRecorder:
         self._seq = int(start_seq or 0)
         self._secrets = tuple(secrets)
         self._writer = TraceWriter()
+        # 运行内轻量聚合状态（仅内存，不落表）
+        self._started_monotonic: float = time.monotonic()
+        self._tool_starts: dict[str, tuple[str | None, float]] = {}
+        self._thinking_buf: list[str] = []
+        self._text_buf: list[str] = []
+        self._segment_index: int = 0
+        self._total_thinking_chars: int = 0
+        self._total_text_chars: int = 0
+        self._tool_call_count: int = 0
+        self._current_step: int | None = None
+        self._finished_emitted: bool = False
 
     @classmethod
     async def create(
@@ -574,6 +634,9 @@ class TraceRecorder:
         turn_index: int,
         ctx: Any,
         user_message_id: str | None,
+        assistant_message_id: str | None = None,
+        snapshot_metadata: dict[str, Any] | None = None,
+        extra_secrets: Sequence[str] = (),
     ) -> "TraceRecorder":
         """建采集器并**同步**写下本轮 ``context_snapshot``。"""
         max_seq = (
@@ -589,9 +652,16 @@ class TraceRecorder:
             run_id=run_id,
             turn_index=turn_index,
             start_seq=max_seq or 0,
-            secrets=_secrets_from_ctx(ctx),
+            secrets=_secrets_from_ctx(ctx, extra_secrets),
         )
-        await recorder.context(build_context_snapshot(ctx, user_message_id))
+        await recorder.context(
+            build_context_snapshot(
+                ctx,
+                user_message_id,
+                assistant_message_id=assistant_message_id,
+                metadata=snapshot_metadata,
+            )
+        )
         return recorder
 
     async def context(self, payload: dict[str, Any]) -> None:
@@ -606,6 +676,9 @@ class TraceRecorder:
         truncated: bool = False,
         immediate: bool = False,
     ) -> None:
+        step = payload.get("step") if isinstance(payload, dict) else None
+        if isinstance(step, int) and not isinstance(step, bool):
+            self._current_step = step
         await self._emit(
             "request", payload, duration_ms=duration_ms, error=error, truncated=truncated, immediate=immediate
         )
@@ -623,35 +696,206 @@ class TraceRecorder:
             "response", payload, duration_ms=duration_ms, error=error, truncated=truncated, immediate=immediate
         )
 
+    @property
+    def finished_emitted(self) -> bool:
+        """是否已写入过 ``run_lifecycle(phase="finished")``。"""
+        return self._finished_emitted
+
+    def reset_finished(self) -> None:
+        """账号池切号重试前重置终态标记，确保最终尝试中断时仍能补写兜底。"""
+        self._finished_emitted = False
+
+    async def emit_finish_fallback(
+        self, status: str, detail: str | None = None
+    ) -> None:
+        """若本轮未收到 ``RUN_FINISHED``，补写带耗时与统计的兜底终态事件。"""
+        if not self.enabled or self._finished_emitted:
+            return
+        await self.flush_model_output()
+        total_ms = max(0, int((time.monotonic() - self._started_monotonic) * 1000))
+        await self.lifecycle(
+            {
+                "phase": "finished",
+                "status": status,
+                "detail": detail,
+                "fallback": True,
+                "summary": {
+                    "text_chars": self._total_text_chars,
+                    "thinking_chars": self._total_thinking_chars,
+                    "tool_call_count": self._tool_call_count,
+                },
+            },
+            duration_ms=total_ms,
+            error=detail if status == "error" and detail else None,
+            immediate=False,
+        )
+
+    async def lifecycle(
+        self,
+        payload: dict[str, Any],
+        *,
+        duration_ms: int | None = None,
+        error: str | None = None,
+        immediate: bool = True,
+    ) -> None:
+        """记录运行生命周期事件（``started`` / ``finished``）。"""
+        if payload.get("phase") == "finished":
+            self._finished_emitted = True
+        await self._emit(
+            "run_lifecycle",
+            payload,
+            duration_ms=duration_ms,
+            error=error,
+            immediate=immediate,
+        )
+
+    async def usage_metric(self, kind: str, payload: dict[str, Any]) -> None:
+        """记录用量与上下文窗口相关指标事件。"""
+        await self._emit("usage_metrics", {"kind": kind, **payload})
+
+    async def runtime_event(
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        error: str | None = None,
+    ) -> None:
+        """记录运行期日志、错误、会话变更、任务卡更新与准备期告警。"""
+        await self._emit("runtime_event", {"kind": kind, **payload}, error=error)
+
+    async def flush_model_output(self) -> None:
+        """把当前缓冲中的连续思考/正文增量合并成 1 条 ``model_output`` 事件。"""
+        if not self.enabled or (not self._thinking_buf and not self._text_buf):
+            return
+        raw_thinking = "".join(self._thinking_buf)
+        raw_text = "".join(self._text_buf)
+        self._thinking_buf.clear()
+        self._text_buf.clear()
+        thinking, thinking_clipped = _clip_text(raw_thinking, _MESSAGE_ITEM_BYTES)
+        text, text_clipped = _clip_text(raw_text, _MESSAGE_ITEM_BYTES)
+        payload: dict[str, Any] = {
+            "segment_index": self._segment_index,
+            "thinking": thinking,
+            "text": text,
+            "thinking_chars": len(raw_thinking),
+            "text_chars": len(raw_text),
+        }
+        self._segment_index += 1
+        await self._emit(
+            "model_output",
+            payload,
+            truncated=(thinking_clipped or text_clipped),
+        )
+
     async def on_event(self, event: Any) -> None:
-        """把规范化的工具事件落成独立的 ``tool_call`` / ``tool_result`` 条目。"""
+        """把规范化事件落入轨迹：流式 delta 分段聚合，工具自动追踪耗时与名称。"""
         if not self.enabled:
             return
         event_type = getattr(event, "type", None)
         payload = getattr(event, "payload", None) or {}
-        if event_type is EventType.TOOL_CALL:
+        if event_type is EventType.RUN_STARTED:
+            await self.lifecycle(
+                {"phase": "started", "run_id": payload.get("run_id") or self.run_id},
+                immediate=False,
+            )
+        elif event_type is EventType.THINKING_DELTA:
+            delta = getattr(event, "text", None) or payload.get("text") or ""
+            if delta:
+                self._thinking_buf.append(delta)
+                self._total_thinking_chars += len(delta)
+        elif event_type is EventType.MESSAGE_DELTA:
+            delta = getattr(event, "text", None) or payload.get("text") or ""
+            if delta:
+                self._text_buf.append(delta)
+                self._total_text_chars += len(delta)
+        elif event_type is EventType.TOOL_CALL:
+            await self.flush_model_output()
+            name = getattr(event, "name", None)
+            call_id = getattr(event, "call_id", None)
+            self._tool_call_count += 1
+            if call_id is not None:
+                self._tool_starts[str(call_id)] = (name, time.monotonic())
+            step = payload.get("step") if payload.get("step") is not None else self._current_step
             await self._emit(
                 "tool_call",
                 {
-                    "name": getattr(event, "name", None),
-                    "call_id": getattr(event, "call_id", None),
+                    "name": name,
+                    "call_id": call_id,
                     "input": payload.get("input") or {},
-                    "step": payload.get("step"),
+                    "step": step,
                 },
             )
         elif event_type is EventType.TOOL_RESULT:
+            call_id = getattr(event, "call_id", None)
+            tool_name: str | None = None
+            duration_ms: int | None = None
+            if call_id is not None:
+                started = self._tool_starts.pop(str(call_id), None)
+                if started is not None:
+                    tool_name, started_at = started
+                    duration_ms = max(0, int((time.monotonic() - started_at) * 1000))
             await self._emit(
                 "tool_result",
                 {
-                    "call_id": getattr(event, "call_id", None),
+                    "call_id": call_id,
+                    "name": tool_name,
                     "output": payload.get("output"),
                     "is_error": payload.get("is_error", False),
                 },
+                duration_ms=duration_ms,
+            )
+        elif event_type is EventType.USAGE:
+            await self.usage_metric("usage", dict(payload))
+        elif event_type is EventType.USAGE_RAW:
+            await self.usage_metric("usage_raw", dict(payload))
+        elif event_type is EventType.CONTEXT_USAGE:
+            await self.usage_metric("context_usage", dict(payload))
+        elif event_type is EventType.CONTEXT_WINDOW:
+            await self.usage_metric("context_window", dict(payload))
+        elif event_type is EventType.CONTEXT_COMPACTED:
+            await self.usage_metric("context_compacted", dict(payload))
+        elif event_type is EventType.SESSION:
+            await self.runtime_event("session", dict(payload))
+        elif event_type is EventType.LOG:
+            await self.runtime_event(
+                "log",
+                {
+                    "level": payload.get("level") or "info",
+                    "message": getattr(event, "text", None) or payload.get("message") or "",
+                },
+            )
+        elif event_type is EventType.ERROR:
+            msg = getattr(event, "text", None) or payload.get("message") or "智能体返回了错误"
+            await self.runtime_event(
+                "error",
+                {"message": msg, **{k: v for k, v in payload.items() if k != "message"}},
+                error=msg,
+            )
+        elif event_type is EventType.RUN_FINISHED:
+            await self.flush_model_output()
+            total_ms = max(0, int((time.monotonic() - self._started_monotonic) * 1000))
+            status = payload.get("status")
+            detail = payload.get("detail")
+            await self.lifecycle(
+                {
+                    "phase": "finished",
+                    "status": status,
+                    "exit_code": payload.get("exit_code"),
+                    "detail": detail,
+                    "summary": {
+                        "text_chars": self._total_text_chars,
+                        "thinking_chars": self._total_thinking_chars,
+                        "tool_call_count": self._tool_call_count,
+                    },
+                },
+                duration_ms=total_ms,
+                error=str(detail) if status == "error" and detail else None,
             )
 
     async def flush(self) -> None:
         if not self.enabled:
             return
+        await self.flush_model_output()
         await self._writer.flush()
 
     async def _emit(
@@ -708,6 +952,7 @@ __all__ = [
     "MAX_EVENTS_PER_CONV",
     "MAX_EVENT_BYTES",
     "MAX_PAGE_LIMIT",
+    "TRACE_EVENT_TYPES",
     "RawCollector",
     "TraceRecorder",
     "TraceWriter",

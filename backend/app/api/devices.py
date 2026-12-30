@@ -40,7 +40,7 @@ from ..devices.tables import Device
 from ..models import AgentProfile, Conversation, User
 from ..runtime import registry
 from ..runtime.mcp_execution import McpScenario
-from ..runtime.service import abort_prepared, new_conversation, prepare_run, start_run
+from ..runtime.service import abort_prepared, is_trace_debug_enabled, new_conversation, prepare_run, start_run
 from ..schemas import SendMessage
 from ..settings import get_settings
 from ..transport.sse import sse_stream
@@ -655,6 +655,7 @@ async def run_on_device(
     conversation, profile = await _remote_conversation(
         session, payload, explicit_profile, owner_id
     )
+    trace_enabled = await is_trace_debug_enabled(session, owner_id)
     try:
         prepared = await prepare_run(
             session,
@@ -662,6 +663,7 @@ async def run_on_device(
             SendMessage(content=payload.prompt, workspace_dir=payload.workspace_dir),
             scenario=McpScenario.REMOTE,
             owner_id=owner_id,
+            trace_enabled=trace_enabled,
         )
     except Exception as exc:  # noqa: BLE001 - 运行层的配置错误要变成可读的 409
         raise HTTPException(status_code=409, detail=str(exc)) from None

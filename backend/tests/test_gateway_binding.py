@@ -215,3 +215,35 @@ def test_apply_recording_gateway_rewrites_context():
     assert ctx.gateway_url == binding.url
     assert ctx.api_key == binding.proxy_token
     assert ctx.auth_style == "x-api-key"  # 保留网关声明的鉴权方式
+
+
+def test_trace_enabled_auto_activates_recording_gateway_when_env_unset(monkeypatch):
+    monkeypatch.delenv("CODA_RECORDING_GATEWAY", raising=False)
+    binding, status = runtime_service._resolve_recording_gateway_binding(
+        get_agent("claude-code"),
+        _custom_gateway(),
+        _profile(),
+        _conversation(),
+        _run(),
+        "sonnet",
+        trace_enabled=True,
+    )
+    assert binding is not None
+    assert status["status"] == "active_inject"
+    assert status["auto_enabled_by_trace"] is True
+
+
+def test_trace_enabled_respects_explicit_env_off(monkeypatch):
+    monkeypatch.setenv("CODA_RECORDING_GATEWAY", "off")
+    binding, status = runtime_service._resolve_recording_gateway_binding(
+        get_agent("claude-code"),
+        _custom_gateway(),
+        _profile(),
+        _conversation(),
+        _run(),
+        "sonnet",
+        trace_enabled=True,
+    )
+    assert binding is None
+    assert status["status"] == "skipped_env_off"
+    assert "off" in status["reason"]

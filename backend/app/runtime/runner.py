@@ -8,8 +8,9 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, Sequence
 
 from ..agents import AgentContext, AgentDefinition, AgentRun, Runtime
 from ..agents.events import AgentEvent, error, log, run_finished, run_started
@@ -291,6 +292,62 @@ async def _stream_active(
         yield event
 
 
+#: 写入轨迹的环境变量键名敏感词：命中即掩码为 ``***``。
+_SENSITIVE_ENV_PARTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "COOKIE", "AUTH", "CREDENTIAL")
+_ENV_VALUE_LIMIT = 2048
+_TRACE_FILE_LIMIT = 32 * 1024
+_TRACE_FILES_TOTAL_LIMIT = 128 * 1024
+
+
+def _clip_utf8(text: str, limit: int) -> tuple[str, bool]:
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text, False
+    head = raw[:limit].decode("utf-8", "ignore")
+    return f"{head}\n…（已截断，原 {len(raw)} 字节）", True
+
+
+def _safe_invocation_env(
+    invocation_env: dict[str, str], secrets: Sequence[str]
+) -> dict[str, str]:
+    """脱敏适配器注入的环境变量（不含宿主机完整 ``os.environ``）。"""
+    out: dict[str, str] = {}
+    for key in sorted(invocation_env):
+        upper = key.upper()
+        if any(part in upper for part in _SENSITIVE_ENV_PARTS):
+            out[key] = "***"
+        else:
+            scrubbed = scrub(str(invocation_env[key]), secrets)
+            clipped, _ = _clip_utf8(scrubbed, _ENV_VALUE_LIMIT)
+            out[key] = clipped
+    return out
+
+
+def _safe_invocation_files(
+    files: dict[str, str],
+    secrets: Sequence[str],
+    *,
+    per_file_limit: int = _TRACE_FILE_LIMIT,
+    total_limit: int = _TRACE_FILES_TOTAL_LIMIT,
+) -> tuple[dict[str, str], bool]:
+    """脱敏并限长读取临时目录文件内容，供轨迹排障回看。"""
+    out: dict[str, str] = {}
+    remaining = total_limit
+    truncated = False
+    for path in sorted(files):
+        raw_content = scrub(str(files[path]), secrets)
+        if remaining <= 0:
+            out[path] = "…（已省略：超出总体积上限）"
+            truncated = True
+            continue
+        limit = min(per_file_limit, remaining)
+        clipped, file_truncated = _clip_utf8(raw_content, limit)
+        out[path] = clipped
+        remaining -= min(len(raw_content.encode("utf-8")), limit)
+        truncated = truncated or file_truncated
+    return out, truncated
+
+
 async def stream_cli_run(
     definition: AgentDefinition,
     ctx: AgentContext,
@@ -381,36 +438,51 @@ async def stream_cli_run(
         preview = preview[:400] + " …"
     yield log(preview, "command")
 
+    cli_started = time.monotonic()
+
     async def trace_response(exit_code: int | None, stderr_text: str = "", error_text: str | None = None) -> None:
         """把一次子进程运行的结果（原始 stdout 行 + 退出码）落成一条 response。"""
         if trace is None:
             return
+        duration_ms = max(0, int((time.monotonic() - cli_started) * 1000))
         payload: dict = {
             "transport": "cli",
             "granularity": "run",
             "raw_lines": raw_lines.lines(),
+            "raw_line_count": raw_lines.count,
             "exit_code": exit_code,
         }
         if stderr_text:
             payload["stderr_tail"] = stderr_text[-4000:]
         if error_text:
             payload["error"] = error_text
-        await trace.response(payload, error=error_text, truncated=raw_lines.truncated)
+        await trace.response(
+            payload, duration_ms=duration_ms, error=error_text, truncated=raw_lines.truncated
+        )
 
     # 启动前先记一条 request：即使子进程起不来，也能回看真实启动参数（不是模型 HTTP 请求体）。
     if trace is not None:
+        run_secret_values = _run_secrets(ctx)
+        files_content, files_truncated = _safe_invocation_files(
+            invocation.files or {}, run_secret_values
+        )
+        invocation_trace: dict[str, Any] = {
+            "argv": _redact(argv, env, *run_secret_values),
+            "stdin": invocation.stdin,
+            "env_keys": sorted(
+                {*invocation.env, *(ctx.credentials or {}), *ctx.credential_env}
+            ),
+            "env_safe": _safe_invocation_env(invocation.env or {}, run_secret_values),
+            "files": sorted((invocation.files or {}).keys()),
+            "files_content": files_content,
+            "cwd": str(cwd),
+        }
+        if files_truncated:
+            invocation_trace["files_truncated"] = True
         await trace.request(
             {
                 "transport": "cli",
-                "invocation": {
-                    "argv": _redact(argv, env, *_run_secrets(ctx)),
-                    "stdin": invocation.stdin,
-                    "env_keys": sorted(
-                        {*invocation.env, *(ctx.credentials or {}), *ctx.credential_env}
-                    ),
-                    "files": sorted((invocation.files or {}).keys()),
-                    "cwd": str(cwd),
-                },
+                "invocation": invocation_trace,
             },
             immediate=True,
         )
@@ -489,6 +561,7 @@ async def stream_cli_run(
         assert process.stdout is not None
         stdout_lines = _StreamLines(process.stdout)
         drain_deadline: float | None = None
+        outbound_seq = 0
         while True:
             if run.cancel_event.is_set():
                 cancelled = True
@@ -537,8 +610,9 @@ async def stream_cli_run(
             if outbound and trace is not None:
                 # 双向 JSON-RPC 的写回也属于本次运行的「请求」：如实记在 request.outbound，
                 # 不冒充模型 HTTP 请求体（方案 §10 偏差 1）。
+                outbound_seq += 1
                 await trace.request(
-                    {"transport": "cli", "outbound": outbound},
+                    {"transport": "cli", "outbound_seq": outbound_seq, "outbound": outbound},
                     immediate=True,
                 )
             if not alive or agent_run.done:

@@ -82,11 +82,36 @@ def _trace_headers(headers: dict[str, str]) -> dict[str, str]:
     }
 
 
-class _RawSse:
-    """SSE 原始行旁路累积：只留头 128 KiB + 尾 64 KiB，避免长响应撑爆内存。"""
+_TRACE_SAFE_RESPONSE_HEADERS = {
+    "content-type",
+    "x-request-id",
+    "request-id",
+    "openai-request-id",
+    "anthropic-request-id",
+    "cf-ray",
+    "retry-after",
+}
+_TRACE_RESPONSE_PREFIXES = ("x-ratelimit-", "anthropic-ratelimit-", "openai-")
+_SENSITIVE_HEADER_PARTS = ("key", "token", "secret", "cookie", "auth")
 
-    _HEAD_LIMIT = 128 * 1024
-    _TAIL_LIMIT = 64 * 1024
+
+def _trace_response_headers(headers: httpx.Headers) -> dict[str, str]:
+    """叶子层白名单安全响应头提取（不反向依赖 runtime）。"""
+    out: dict[str, str] = {}
+    for key, value in headers.items():
+        lower = key.lower()
+        if any(part in lower for part in _SENSITIVE_HEADER_PARTS):
+            continue
+        if lower in _TRACE_SAFE_RESPONSE_HEADERS or lower.startswith(_TRACE_RESPONSE_PREFIXES):
+            out[key] = value
+    return out
+
+
+class _RawSse:
+    """SSE 原始行旁路累积：只留头 256 KiB + 尾 128 KiB，避免长响应撑爆内存。"""
+
+    _HEAD_LIMIT = 256 * 1024
+    _TAIL_LIMIT = 128 * 1024
 
     def __init__(self) -> None:
         self._head: list[str] = []
@@ -439,6 +464,7 @@ class OpenAIHarnessBase(AgentDefinition):
                         skill_reader=skill_reader,
                         pool=pool,
                         secrets=secrets,
+                        step=step,
                     ):
                         yield event
         finally:
@@ -477,6 +503,8 @@ class OpenAIHarnessBase(AgentDefinition):
         finish_reason: str | None = None
         chunk_count = 0
         step_usage: dict[str, int] = {}
+        response_headers: dict[str, str] = {}
+        raw_error_body: str | None = None
 
         if trace is not None:
             await trace.request(
@@ -492,16 +520,29 @@ class OpenAIHarnessBase(AgentDefinition):
                 immediate=True,
             )
 
-        def payload_for_response(error_text: str | None = None) -> dict[str, Any]:
+        def payload_for_response(
+            error_text: str | None = None,
+            *,
+            error_body: str | None = None,
+        ) -> dict[str, Any]:
             data: dict[str, Any] = {
                 "transport": "http",
                 "status_code": status_code,
+                "headers": response_headers,
                 "finish_reason": finish_reason,
                 "usage": step_usage or None,
                 "raw_sse": raw.lines(),
                 "chunk_count": chunk_count,
                 "step": step,
             }
+            if error_body is not None:
+                data["body"] = error_body
+            elif error_text is None:
+                data["assembled"] = {
+                    "content": collected.get("content", ""),
+                    "reasoning": collected.get("reasoning", ""),
+                    "tool_calls": list(collected.get("tool_calls") or []),
+                }
             if error_text:
                 data["error"] = error_text
             return data
@@ -509,8 +550,9 @@ class OpenAIHarnessBase(AgentDefinition):
         try:
             async with client.stream("POST", url, json=payload, headers=headers) as response:
                 status_code = response.status_code
+                response_headers = _trace_response_headers(response.headers)
                 if response.status_code >= 400:
-                    await response.aread()
+                    raw_error_body = (await response.aread()).decode("utf-8", "replace")[:8192]
                 response.raise_for_status()
                 async for line in response.aiter_lines():
                     if not line:
@@ -554,7 +596,7 @@ class OpenAIHarnessBase(AgentDefinition):
         except (Exception, asyncio.CancelledError) as exc:
             if trace is not None:
                 await trace.response(
-                    payload_for_response(str(exc)),
+                    payload_for_response(str(exc), error_body=raw_error_body),
                     duration_ms=int((time.monotonic() - started) * 1000),
                     error=str(exc),
                     truncated=raw.truncated,
@@ -576,6 +618,7 @@ class OpenAIHarnessBase(AgentDefinition):
         skill_reader: SkillReader | None = None,
         pool: McpPool | None = None,
         secrets: Iterable[str] = (),
+        step: int | None = None,
     ) -> AsyncIterator[AgentEvent]:
         # 工具输出可能回显凭据值（如 printenv），回填给模型的 messages 前先擦掉，
         # 否则模型在后续推理的上下文里能看到明文（事件流已有 scrub_event，这里补 messages 侧）。
@@ -588,7 +631,10 @@ class OpenAIHarnessBase(AgentDefinition):
                 arguments = {}
             if not isinstance(arguments, dict):
                 arguments = {}
-            yield tool_call(name, call["id"], **arguments)
+            tc_event = tool_call(name, call["id"], **arguments)
+            if step is not None:
+                tc_event.payload["step"] = step
+            yield tc_event
             try:
                 if name == "read_skill" and skill_reader is not None:
                     output = skill_reader.call(**arguments)

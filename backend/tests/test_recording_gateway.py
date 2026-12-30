@@ -793,3 +793,191 @@ async def test_gateway_trace_error_column_scrubs_query_key(
         assert "QUERY-UPSTREAM-KEY" not in json.dumps(rows[0].payload, ensure_ascii=False)
     finally:
         run_registry.finish(run)
+
+
+def test_assemble_sse_response_supports_chat_anthropic_and_responses():
+    chat = gw.assemble_sse_response(
+        [
+            {"id": "c1", "model": "gpt-4o", "choices": [{"delta": {"reasoning_content": "想"}}]},
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "content": "答",
+                            "tool_calls": [
+                                {"index": 0, "id": "tc1", "function": {"name": "ls", "arguments": "{"}}
+                            ],
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "}"}}]},
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            },
+        ]
+    )
+    assert chat is not None
+    assert chat["model"] == "gpt-4o"
+    assert chat["thinking"] == "想"
+    assert chat["text"] == "答"
+    assert chat["finish_reason"] == "tool_calls"
+    assert chat["tool_calls"] == [{"id": "tc1", "name": "ls", "arguments": "{}"}]
+    assert chat["usage"] == {"prompt_tokens": 5, "completion_tokens": 2}
+
+    anthropic = gw.assemble_sse_response(
+        [
+            {
+                "type": "message_start",
+                "message": {"id": "m1", "model": "claude-x", "usage": {"input_tokens": 10}},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "思考"},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "text_delta", "text": "回复"},
+            },
+            {
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {"type": "tool_use", "id": "tu1", "name": "read"},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": {"type": "input_json_delta", "partial_json": '{"p":1}'},
+            },
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 4},
+            },
+        ]
+    )
+    assert anthropic is not None
+    assert anthropic["thinking"] == "思考"
+    assert anthropic["text"] == "回复"
+    assert anthropic["tool_calls"] == [{"id": "tu1", "name": "read", "arguments": '{"p":1}'}]
+    assert anthropic["finish_reason"] == "end_turn"
+    assert anthropic["usage"] == {"input_tokens": 10, "output_tokens": 4}
+
+    responses = gw.assemble_sse_response(
+        [
+            {"type": "response.output_text.delta", "delta": "hi "},
+            {"type": "response.output_text.delta", "delta": "there"},
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "r1",
+                    "model": "gpt-5",
+                    "status": "completed",
+                    "usage": {"input_tokens": 3, "output_tokens": 2},
+                },
+            },
+        ]
+    )
+    assert responses is not None
+    assert responses["text"] == "hi there"
+    assert responses["finish_reason"] == "completed"
+    assert responses["model"] == "gpt-5"
+
+    responses_tools = gw.assemble_sse_response(
+        [
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "r2",
+                    "model": "gpt-5",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "call_id": "call_r1",
+                            "name": "read_file",
+                            "arguments": '{"path":"README.md"}',
+                        }
+                    ],
+                    "usage": {"input_tokens": 12, "output_tokens": 7},
+                },
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                },
+            },
+        ]
+    )
+    assert responses_tools is not None
+    assert responses_tools["tool_calls"] == [
+        {"id": "call_r1", "name": "read_file", "arguments": '{"path":"README.md"}'}
+    ]
+    assert responses_tools["usage"] == {"input_tokens": 12, "output_tokens": 7}
+
+
+async def test_forward_trace_includes_response_headers_and_assembled_sse(
+    client: httpx.AsyncClient, monkeypatch
+):
+    run, recorder = await _cli_run_with_trace(conversation_id="trace-conv-sse")
+    try:
+        target = gw.registry.register(
+            run_id=run.id,
+            upstream_url="https://upstream.example/v1",
+            protocol="openai",
+            auth_style="bearer",
+            api_key="REAL-KEY",
+            conversation_id=run.conversation_id,
+            capture_trace=True,
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = (
+                'data: {"id":"c1","model":"gpt-4o","choices":[{"delta":{"content":"hello "}}]}\n\n'
+                'data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}],'
+                '"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\n'
+                'data: [DONE]\n\n'
+            )
+            return httpx.Response(
+                200,
+                content=body.encode(),
+                headers={
+                    "content-type": "text/event-stream",
+                    "x-request-id": "req-sse-1",
+                    "x-secret-token": "nope",
+                },
+            )
+
+        transport = httpx.MockTransport(handler)
+        monkeypatch.setattr(gw, "make_http_client", lambda: httpx.AsyncClient(transport=transport))
+
+        response = await client.post(
+            f"/api/internal/usage-gateway/{target.token}/v1/chat/completions",
+            json={"model": "gpt-4o", "stream": True, "messages": []},
+        )
+        assert response.status_code == 200
+        _ = response.text
+        await recorder.flush()
+
+        async with SessionLocal() as session:
+            row = (
+                await session.execute(
+                    select(TraceEvent).where(
+                        TraceEvent.run_id == run.id, TraceEvent.type == "response"
+                    )
+                )
+            ).scalar_one()
+        assert row.payload["headers"]["x-request-id"] == "req-sse-1"
+        assert "x-secret-token" not in row.payload["headers"]
+        assert row.payload["assembled"]["text"] == "hello world"
+        assert row.payload["assembled"]["finish_reason"] == "stop"
+    finally:
+        run_registry.finish(run)

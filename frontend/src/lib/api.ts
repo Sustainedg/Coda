@@ -26,6 +26,7 @@ import type {
   SkillDetail,  SkillRescanResult,
   SkillTransferResult, TestResult,
   TitleSettings,
+  TraceEventType,
   TracePage,
   UsageOverview,
   UsagePricingRow,
@@ -753,11 +754,23 @@ export const api = {
    * 只读轨迹分页：按 `seq` 升序取 `after_seq` 之后的至多 `limit` 条。
    * `next_after_seq` 为空表示没有下一页。**只有 GET**：打开轨迹不发任何写请求。
    */
-  fetchTrace: (conversationId: string, afterSeq = 0, limit = 100) =>
-    request<TracePage>(
+  fetchTrace: (
+    conversationId: string,
+    afterSeq = 0,
+    limit = 100,
+    options?: { runId?: string; types?: TraceEventType[] },
+  ) => {
+    let url =
       `/api/conversations/${conversationId}/trace?after_seq=${encodeURIComponent(String(afterSeq))}` +
-        `&limit=${encodeURIComponent(String(limit))}`,
-    ),
+      `&limit=${encodeURIComponent(String(limit))}`
+    if (options?.runId) {
+      url += `&run_id=${encodeURIComponent(options.runId)}`
+    }
+    if (options?.types && options.types.length > 0) {
+      url += `&types=${encodeURIComponent(options.types.join(','))}`
+    }
+    return request<TracePage>(url)
+  },
   resetSession: (conversationId: string) =>
     request<{ ok: boolean }>(`/api/conversations/${conversationId}/session/reset`, { method: 'POST' }),
   /** 输入框上方「上下文用量」：已用 / 上限 / 阈值 / 最近一次压缩状态（后端统一估算）。 */

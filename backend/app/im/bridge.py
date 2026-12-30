@@ -29,6 +29,7 @@ from ..runtime.task_cards import strip_task_card
 from ..runtime.service import (
     ConfigurationError,
     abort_prepared,
+    is_trace_debug_enabled,
     new_conversation,
     prepare_run,
     resolve_workspace,
@@ -157,12 +158,14 @@ async def dispatch_message(connection: ImConnection, message: InboundMessage) ->
             if not content and stored:
                 content = "（收到附件，请查看）"
             payload = SendMessage(content=content, attachments=stored)
+            trace_enabled = await is_trace_debug_enabled(session, row.owner_id)
             prepared = await prepare_run(
                 session,
                 conversation.id,
                 payload,
                 scenario=McpScenario.IM,
                 owner_id=row.owner_id,
+                trace_enabled=trace_enabled,
             )
             await session.commit()
         if prepared.title_pending:

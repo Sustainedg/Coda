@@ -65,6 +65,7 @@ class TraceSink(Protocol):
         duration_ms: int | None = None,
         error: str | None = None,
         truncated: bool = False,
+        immediate: bool = False,
     ) -> None: ...
 
     async def response(
@@ -74,6 +75,7 @@ class TraceSink(Protocol):
         duration_ms: int | None = None,
         error: str | None = None,
         truncated: bool = False,
+        immediate: bool = False,
     ) -> None: ...
 
     async def on_event(self, event: AgentEvent) -> None: ...

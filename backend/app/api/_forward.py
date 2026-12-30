@@ -260,6 +260,7 @@ async def forward_and_record(
                     "transport": "gateway",
                     "status_code": status_code,
                     "content_type": media_type,
+                    "headers": gateway.trace_safe_response_headers(upstream.headers),
                     "bytes": len(raw),
                     "body": _json_or_text(raw),
                 },
@@ -311,25 +312,39 @@ async def forward_and_record(
                 )
             if recorder is not None:
                 text = bytes(captured).decode("utf-8", "ignore")
+                is_sse = "text/event-stream" in media_type.lower()
+                sse_events = _sse_events(text) if is_sse else None
                 body: Any = (
-                    {"sse_events": _sse_events(text)}
-                    if "text/event-stream" in media_type.lower()
+                    {"sse_events": sse_events}
+                    if is_sse
                     else _json_or_text(bytes(captured))
                 )
+                resp_payload: dict[str, Any] = {
+                    "transport": "gateway",
+                    "status_code": status_code,
+                    "content_type": media_type,
+                    "headers": gateway.trace_safe_response_headers(upstream.headers),
+                    "bytes": total_bytes,
+                    "body": body,
+                }
+                if sse_events is not None:
+                    assembled = gateway.assemble_sse_response(sse_events)
+                    if assembled is not None:
+                        resp_payload["assembled"] = assembled
                 await _trace_event(
                     recorder,
                     "response",
-                    {
-                        "transport": "gateway",
-                        "status_code": status_code,
-                        "content_type": media_type,
-                        "bytes": total_bytes,
-                        "body": body,
-                    },
+                    resp_payload,
                     secrets=secrets,
                     duration_ms=gateway.elapsed_ms(started),
                     truncated=captured_truncated,
                 )
+                # 防止 CLI 已先退出、主流程 flush 完毕后，网关滞后收尾的 response 滞留在队列中丢失。
+                if run_registry.get(target.run_id) is None:
+                    try:
+                        await recorder.flush()
+                    except Exception:  # noqa: BLE001 - 旁路刷盘失败不影响响应结束
+                        logger.warning("记录网关收尾刷盘失败", exc_info=True)
 
     return StreamingResponse(
         stream_body(),

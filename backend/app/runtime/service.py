@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 import uuid
@@ -27,7 +28,7 @@ from ..devices import dispatch as device_dispatch
 from ..devices import service as device_service
 from ..devices.tables import Device
 from ..image_ingest import ingest_images
-from ..models import AgentProfile, Conversation, Gateway, Message, new_id
+from ..models import AgentProfile, Conversation, Gateway, Message, PlatformSetting, User, new_id
 from ..persona import compose_system_prompt
 from ..settings import get_settings
 from . import context as context_service
@@ -330,7 +331,7 @@ def _record_provider(prepared: PreparedRun) -> str:
 RECORDING_GATEWAY_URL_MARKER = "/api/internal/usage-gateway/"
 
 
-def _recording_gateway_binding(
+def _resolve_recording_gateway_binding(
     definition: AgentDefinition,
     gateway: Gateway | None,
     profile: AgentProfile,
@@ -339,25 +340,35 @@ def _recording_gateway_binding(
     model: str | None,
     run_started_at: datetime | None = None,
     credential_member_id: str | None = None,
-) -> GatewayBinding | None:
-    """按开关 / 能力 / 网关类型判断是否给本轮启用记录网关；不满足返回 ``None``。
-
-    判据是适配器声明的 ``Capabilities.recording_gateway``（「有没有注入缝」），
-    不再要求 ``base_url_env``——hermes 走命令行、CodeBuddy 走 ``models.json``，
-    它们的注入代码早就写好，只是过去被环境变量判据误杀。
-
-    * 自定义网关：平台持有密钥，``inject`` 模式；
-    * 官方网关 + API Key：同样 ``inject``（L2）；
-    * 官方网关 + 无密钥：**只在强制 ``on``** 时启用 passthrough（L3，实验性，
-      由内核用自己的 OAuth 登录态直通）；``auto`` 不碰，避免默认行为改变。
-    """
-    mode = recording_gateway.recording_gateway_mode()
+    *,
+    trace_enabled: bool = False,
+) -> tuple[GatewayBinding | None, dict[str, Any]]:
+    """判定是否给本轮启用记录网关，同时返回结构化状态说明供 ``context_snapshot`` 记录。"""
+    mode, explicit = recording_gateway.recording_gateway_mode_source()
+    auto_enabled_by_trace = False
     if mode == recording_gateway.MODE_OFF:
-        return None
+        if not trace_enabled:
+            return None, {"status": "disabled", "reason": "未开启记录网关"}
+        if explicit:
+            return None, {
+                "status": "skipped_env_off",
+                "reason": "环境变量 CODA_RECORDING_GATEWAY 显式设为 off",
+            }
+        if definition.runtime is Runtime.CLI and definition.capabilities.recording_gateway:
+            mode = recording_gateway.MODE_AUTO
+            auto_enabled_by_trace = True
+        else:
+            return None, {
+                "status": "skipped_unsupported_kernel",
+                "reason": "该内核未声明可注入的 base_url 通道",
+            }
     if not definition.capabilities.recording_gateway:
-        return None
+        return None, {
+            "status": "skipped_unsupported_kernel",
+            "reason": "该内核未声明可注入的 base_url 通道",
+        }
     if gateway is None:
-        return None
+        return None, {"status": "skipped_no_gateway", "reason": "本轮未绑定网关"}
     if gateway.kind == "custom":
         inject_key = True
     elif gateway.api_key_encrypted:
@@ -368,9 +379,12 @@ def _recording_gateway_binding(
         # 只对 CLI 内核有意义（账号登录态在那）；API 内核没有「自带登录」这回事。
         inject_key = False
     else:
-        return None
+        return None, {
+            "status": "skipped_oauth_requires_on",
+            "reason": "官方账号登录直通需设置 CODA_RECORDING_GATEWAY=on",
+        }
     try:
-        return bind_recording(
+        binding = bind_recording(
             definition,
             gateway,
             run_id=run.id,
@@ -387,9 +401,44 @@ def _recording_gateway_binding(
             usage_protocol=definition.usage_protocol,
             credential_member_id=credential_member_id,
         )
+        return binding, {
+            "status": "active_inject" if inject_key else "active_passthrough",
+            "auto_enabled_by_trace": auto_enabled_by_trace,
+        }
     except Exception:  # noqa: BLE001 - 代理注册失败必须回退直连，不能把整轮跑挂
         logger.warning("记录网关注册失败，本轮回退直连（原生解析兜底）", exc_info=True)
-        return None
+        return None, {"status": "error_fallback", "reason": "记录网关注册失败，已回退直连"}
+
+
+def _recording_gateway_binding(
+    definition: AgentDefinition,
+    gateway: Gateway | None,
+    profile: AgentProfile,
+    conversation: Conversation,
+    run: ActiveRun,
+    model: str | None,
+    run_started_at: datetime | None = None,
+    credential_member_id: str | None = None,
+    *,
+    trace_enabled: bool = False,
+) -> GatewayBinding | None:
+    """按开关 / 能力 / 网关类型判断是否给本轮启用记录网关；不满足返回 ``None``。
+
+    判据是适配器声明的 ``Capabilities.recording_gateway``（「有没有注入缝」），
+    不再要求 ``base_url_env``。
+    """
+    binding, _ = _resolve_recording_gateway_binding(
+        definition,
+        gateway,
+        profile,
+        conversation,
+        run,
+        model,
+        run_started_at=run_started_at,
+        credential_member_id=credential_member_id,
+        trace_enabled=trace_enabled,
+    )
+    return binding
 
 
 def _apply_recording_gateway(ctx: AgentContext, binding: GatewayBinding | None) -> None:
@@ -1458,11 +1507,12 @@ async def _prepare_reserved(
                 run.id,
                 assistant_message.id,
             )
-        # 记录网关（P1，默认 off）：满足条件时把 base_url 指向本机代理、密钥换成一次性 token。
-        gateway_binding = _recording_gateway_binding(
+        # 记录网关：满足条件或开启调试模式时把 base_url 指向本机代理、密钥换成一次性 token。
+        gateway_binding, recording_gateway_status = _resolve_recording_gateway_binding(
             definition, gateway, profile, conversation, run, ctx.model,
             run_started_at=assistant_message.created_at,
             credential_member_id=credential_lease.member_id if credential_lease else None,
+            trace_enabled=trace_enabled,
         )
         _apply_recording_gateway(ctx, gateway_binding)
         recording_target = (
@@ -1470,6 +1520,53 @@ async def _prepare_reserved(
             if gateway_binding is not None and gateway_binding.proxy_token
             else None
         )
+        raw_attachments = getattr(payload, "attachments", None) or []
+        attachment_meta = [
+            {
+                "name": getattr(item, "name", None) or (item.get("name") if isinstance(item, dict) else None),
+                "path": getattr(item, "path", None) or (item.get("path") if isinstance(item, dict) else None),
+                "mime": getattr(item, "mime", None) or (item.get("mime") if isinstance(item, dict) else None),
+                "size": getattr(item, "size", None) or (item.get("size") if isinstance(item, dict) else None),
+            }
+            if not isinstance(item, str)
+            else {"path": item}
+            for item in raw_attachments
+        ]
+        gateway_meta = (
+            {
+                "id": gateway.id,
+                "name": gateway.name,
+                "kind": gateway.kind,
+                "protocol": gateway.protocol,
+                "base_url": gateway.base_url,
+                "passthrough": bool(ctx.gateway_passthrough),
+                "recording_gateway": recording_gateway_status,
+            }
+            if gateway is not None
+            else {"recording_gateway": recording_gateway_status}
+        )
+        run_mode = (
+            "summon"
+            if summon_profile_id
+            else ("regenerate" if regenerate else scope_scenario.value)
+        )
+        snapshot_metadata: dict[str, Any] = {
+            "agent_type_id": definition.id,
+            "runtime": definition.runtime.value,
+            "run_mode": run_mode,
+            "gateway": gateway_meta,
+            "attachments": attachment_meta,
+            "session_plan": {
+                "persisted_id": persisted_session_id,
+                "resumed_id": ctx.session_id,
+                "force_new": bool(plan.force_new),
+                "invalidated": bool(plan.invalidated),
+                "compaction_cleared": bool(compaction_cleared),
+            },
+            "skill_warnings": list(skill_warnings),
+            "mcp_warnings": list(mcp_warnings),
+            "context_notices": list(context_notices),
+        }
         trace = await _start_trace(
             session,
             conversation=conversation,
@@ -1477,6 +1574,8 @@ async def _prepare_reserved(
             ctx=ctx,
             turn_index=turn_index,
             user_message_id=user_message.id,
+            assistant_message_id=assistant_message.id,
+            snapshot_metadata=snapshot_metadata,
             trace_enabled=trace_enabled,
         )
         resources.trace = trace
@@ -1632,6 +1731,13 @@ async def prepare_remote_run(
         ctx=ctx,
         turn_index=turn_index,
         user_message_id=user_message.id,
+        assistant_message_id=assistant_message.id,
+        snapshot_metadata={
+            "agent_type_id": definition.id,
+            "runtime": definition.runtime.value,
+            "run_mode": "remote",
+            "remote_device": {"id": device.id, "name": device.name},
+        },
         trace_enabled=trace_enabled,
     )
     resources.trace = trace
@@ -1652,6 +1758,31 @@ async def prepare_remote_run(
     )
 
 
+async def is_trace_debug_enabled(
+    session: AsyncSession, owner_id: str | None
+) -> bool:
+    """读取轨迹调试开关（单一权威入口）。
+
+    * 鉴权开启且有 ``owner_id``：读 ``users.trace_debug``；
+    * 无鉴权部署（``CODA_AUTH_ENABLED=false``）：读 ``platform_settings`` 中
+      ``key="trace_debug"``（JSON 字符串 ``{"enabled": true}``）。
+    """
+    if get_settings().auth_enabled:
+        if not owner_id:
+            return False
+        user = await session.get(User, owner_id)
+        return bool(user and user.trace_debug)
+    row = await session.get(PlatformSetting, "trace_debug")
+    if row is None or not row.value:
+        return False
+    try:
+        parsed = json.loads(row.value) if isinstance(row.value, str) else row.value
+    except (ValueError, TypeError):
+        logger.warning("解析 platform_settings.trace_debug 失败，按关闭处理", exc_info=True)
+        return False
+    return bool(parsed.get("enabled", False)) if isinstance(parsed, dict) else False
+
+
 async def _start_trace(
     session: AsyncSession,
     *,
@@ -1660,6 +1791,8 @@ async def _start_trace(
     ctx: AgentContext,
     turn_index: int,
     user_message_id: str | None,
+    assistant_message_id: str | None = None,
+    snapshot_metadata: dict[str, Any] | None = None,
     trace_enabled: bool,
 ) -> TraceRecorder | None:
     """开关打开时建采集器并同步写一条 ``context_snapshot``。
@@ -1678,6 +1811,9 @@ async def _start_trace(
             turn_index=turn_index,
             ctx=ctx,
             user_message_id=user_message_id,
+            assistant_message_id=assistant_message_id,
+            snapshot_metadata=snapshot_metadata,
+            extra_secrets=run.secrets,
         )
     except Exception:  # noqa: BLE001 - 采集失败不能影响本轮正常启动
         logger.warning("初始化轨迹采集失败", exc_info=True)
@@ -2066,16 +2202,22 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         # 框架自产告警同样要过脱敏：它们不经过适配器事件通道的 scrub_event。
         text = _framework_event_text(prepared, raw)
         _append_log_part(text, "warn")
+        if prepared.trace is not None:
+            await prepared.trace.runtime_event("prepare_warning", {"source": "skill", "message": text})
         yield log(text, "warn")
     for warning in prepared.mcp_warnings:
         raw = f"MCP：{warning}"
         text = _framework_event_text(prepared, raw)
         _append_log_part(text, "warn")
+        if prepared.trace is not None:
+            await prepared.trace.runtime_event("prepare_warning", {"source": "mcp", "message": text})
         yield log(text, "warn")
     for notice in prepared.context_notices:
         # 上下文自动压缩的说明：成功 / 失败都要让用户看得到（按钮与详情面板也会展示）。
         text = _framework_event_text(prepared, f"{notice}")
         _append_log_part(text, "info")
+        if prepared.trace is not None:
+            await prepared.trace.runtime_event("prepare_warning", {"source": "context", "message": text})
         yield log(text, "info")
 
     # —— 账号池：首响应前失败自动切号重试（无副作用红线）——
@@ -2321,6 +2463,12 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                 status = "error"
                 attempt_errors.append(error_text)
                 _append_error_part(error_text)
+                if prepared.trace is not None:
+                    await prepared.trace.runtime_event(
+                        "error",
+                        {"message": error_text, "exception_type": type(exc).__name__},
+                        error=error_text,
+                    )
                 terminal_buffer.extend(
                     [error(error_text), run_finished("error", detail=error_text)]
                 )
@@ -2414,12 +2562,16 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                             _restore_attempt(attempt_snapshot)
                             status = "complete"
                             error_text = None
+                            if prepared.trace is not None and hasattr(
+                                prepared.trace, "reset_finished"
+                            ):
+                                prepared.trace.reset_finished()
                             _rebuild_prompt_for_retry()
                             # 刷新记录网关绑定前先吊销旧令牌，避免旧代理目标残留
                             old_target = prepared.recording_target
                             if old_target is not None and getattr(old_target, "token", None):
                                 recording_gateway.registry.revoke(old_target.token)
-                            # 刷新记录网关绑定，使其指向新账号成员
+                            # 刷新记录网关绑定，使其指向新账号成员（调试模式同样保持自动联动）
                             new_binding = _recording_gateway_binding(
                                 prepared.definition,
                                 prepared.gateway,
@@ -2429,6 +2581,7 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                                 prepared.ctx.model,
                                 run_started_at=prepared.assistant_message.created_at,
                                 credential_member_id=next_lease.member_id,
+                                trace_enabled=prepared.trace is not None,
                             )
                             _apply_recording_gateway(prepared.ctx, new_binding)
                             prepared.recording_target = (
@@ -2653,6 +2806,16 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                     source="fence",
                 )
                 _publish_task_card(prepared, card)
+                if prepared.trace is not None and card is not None:
+                    await prepared.trace.runtime_event(
+                        "task_card",
+                        {
+                            "source": "fence",
+                            "version": getattr(card, "version", None),
+                            "title": getattr(card, "title", None),
+                            "items_count": len(getattr(card, "items", None) or []),
+                        },
+                    )
             elif prepared.run.task_card_block:
                 # 围栏没写 / 写坏：用适配器从内核任务工具归一的快照兜底。
                 if parse_error:
@@ -2674,6 +2837,16 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                         source="kernel",
                     )
                     _publish_task_card(prepared, card)
+                    if prepared.trace is not None and card is not None:
+                        await prepared.trace.runtime_event(
+                            "task_card",
+                            {
+                                "source": "kernel",
+                                "version": getattr(card, "version", None),
+                                "title": getattr(card, "title", None),
+                                "items_count": len(getattr(card, "items", None) or []),
+                            },
+                        )
                 else:
                     logger.warning("内核任务卡快照不合法，已忽略：%s", kernel_error)
             elif parse_error:
@@ -2694,6 +2867,8 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         # 消息 commit 之后再 flush 轨迹：保证「消息已可见 → 轨迹也可读」。
         if prepared.trace is not None:
             try:
+                if hasattr(prepared.trace, "emit_finish_fallback"):
+                    await prepared.trace.emit_finish_fallback(status, error_text)
                 await prepared.trace.flush()
             except Exception:  # noqa: BLE001 - 轨迹落盘失败不能影响运行收尾
                 logger.warning("轨迹落盘失败", exc_info=True)

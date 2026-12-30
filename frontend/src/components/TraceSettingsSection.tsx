@@ -19,8 +19,8 @@ export function TraceSettingsSection() {
   const [saved, setSaved] = useState<string | null>(null)
 
   const enabled = user?.trace_debug === true
-  // 鉴权关闭的部署里当前用户是虚拟管理员（`__system__`），后端没有个人设置可写。
-  const readOnly = !user || user.id === '__system__'
+  const isLocalNoAuth = user?.id === '__system__'
+  const readOnly = !user
 
   const toggle = async (next: boolean) => {
     setBusy(true)
@@ -43,8 +43,7 @@ export function TraceSettingsSection() {
       <div className="card-title">调试模式</div>
       <p className="dim small">
         开启后，对话页新建图标旁会出现调试按钮，可查看每一轮的模型请求 / 响应、上下文快照与工具调用
-        时间线（只读）。开关存在后端（<span className="mono-sm">users.trace_debug</span>），
-        关闭时后端同样不采集，不是只把按钮藏起来。
+        时间线（只读）。开关存在后端，关闭时后端同样不采集，不是只把按钮藏起来。
       </p>
       {error && <div className="banner err">{error}</div>}
       {saved && <div className="banner ok">{saved}</div>}
@@ -57,10 +56,10 @@ export function TraceSettingsSection() {
         />
         <span>开启调试模式（轨迹调试视图）</span>
       </label>
-      {readOnly ? (
+      {isLocalNoAuth ? (
         <p className="field-help">
-          当前部署关闭了鉴权（<span className="mono-sm">CODA_AUTH_ENABLED=false</span>），
-          没有用户级设置可改，调试模式不可用。
+          当前为本地无鉴权模式（<span className="mono-sm">CODA_AUTH_ENABLED=false</span>），
+          开关按本机全局生效；打开后从下一轮开始采集，刷新 / 重启后仍可回看。
         </p>
       ) : (
         <p className="field-help">

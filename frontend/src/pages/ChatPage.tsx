@@ -1534,7 +1534,27 @@ export function ChatPage() {
 
       {/* 轨迹抽屉是覆盖层的只读旁路：不卸载 ChatPage，正在跑的 SSE 与滚动位置都不丢。 */}
       {traceOpen && active && user?.trace_debug === true && (
-        <TraceDrawer conversation={active} onClose={() => setTraceOpen(false)} />
+        <TraceDrawer
+          conversation={active}
+          isRunning={live?.status === 'running'}
+          onJumpToMessage={(messageId) => {
+            const target = document.querySelector<HTMLElement>(
+              `[data-message-id="${CSS.escape(messageId)}"]`,
+            )
+            if (!target) return false
+            // 先关闭模态抽屉，避免全屏遮罩挡住目标消息与高亮动画。
+            setTraceOpen(false)
+            window.requestAnimationFrame(() => {
+              target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+              target.classList.remove('trace-msg-flash')
+              void target.offsetWidth
+              target.classList.add('trace-msg-flash')
+              window.setTimeout(() => target.classList.remove('trace-msg-flash'), 1800)
+            })
+            return true
+          }}
+          onClose={() => setTraceOpen(false)}
+        />
       )}
 
       {scopePanel === 'workspace' && active && (

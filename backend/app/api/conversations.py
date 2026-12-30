@@ -8,7 +8,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import delete
+from sqlalchemy import delete, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -18,6 +18,7 @@ from ..db import get_session
 from ..devices import service as device_service
 from ..devices.service import DeviceError
 from ..models import AgentProfile, Conversation, Gateway, Message, TraceEvent, User
+from ..settings import get_settings
 from ..persona import compose_system_prompt
 from ..runtime import context as context_service
 from ..runtime import mcp_execution
@@ -26,7 +27,7 @@ from ..runtime import skills as skill_service
 from ..runtime import task_cards as task_card_service
 from ..runtime import titles
 from ..runtime import usage_ledger
-from ..runtime.trace import MAX_PAGE_LIMIT
+from ..runtime.trace import MAX_PAGE_LIMIT, TRACE_EVENT_TYPES
 from ..runtime.conversations import (
     is_unread,
     latest_messages_by_conversation,
@@ -41,6 +42,7 @@ from ..runtime.service import (
     DEFAULT_TITLE,
     ConfigurationError,
     abort_prepared,
+    is_trace_debug_enabled,
     new_conversation,
     pick_default_profile,
     prepare_run,
@@ -391,6 +393,8 @@ async def list_trace_events(
     conversation_id: str,
     after_seq: int = 0,
     limit: int = 100,
+    run_id: str | None = None,
+    types: str | None = None,
     session: AsyncSession = Depends(get_session),
     user: Annotated[User, Depends(current_user)] = None,
 ) -> dict:
@@ -400,10 +404,26 @@ async def list_trace_events(
     """
     await _owned_conversation(conversation_id, session, user)
     limit = max(1, min(limit, MAX_PAGE_LIMIT))
+    conditions = [
+        TraceEvent.conversation_id == conversation_id,
+        TraceEvent.seq > after_seq,
+    ]
+    if run_id:
+        conditions.append(TraceEvent.run_id == run_id)
+    if types:
+        requested = [item.strip() for item in types.split(",") if item.strip()]
+        invalid = [item for item in requested if item not in TRACE_EVENT_TYPES]
+        if invalid:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的轨迹事件类型：{', '.join(invalid)}",
+            )
+        if requested:
+            conditions.append(TraceEvent.type.in_(requested))
     rows = (
         await session.execute(
             select(TraceEvent)
-            .where(TraceEvent.conversation_id == conversation_id, TraceEvent.seq > after_seq)
+            .where(*conditions)
             .order_by(TraceEvent.seq)
             # 多取一条用来判断是否还有下一页，不额外打一次 count。
             .limit(limit + 1)
@@ -411,6 +431,13 @@ async def list_trace_events(
     ).scalars().all()
     has_more = len(rows) > limit
     rows = rows[:limit]
+    min_seq = (
+        await session.execute(
+            select(func.min(TraceEvent.seq)).where(
+                TraceEvent.conversation_id == conversation_id
+            )
+        )
+    ).scalar()
     items = [
         TraceEventRead(
             id=row.id,
@@ -432,6 +459,8 @@ async def list_trace_events(
     return {
         "items": items,
         "next_after_seq": rows[-1].seq if has_more and rows else None,
+        "pruned": bool(min_seq is not None and min_seq > 1),
+        "min_seq": min_seq,
     }
 
 
@@ -770,9 +799,12 @@ async def send_message(
             raise HTTPException(status_code=422, detail="指定的智能体已停用")
         require_owned(summon, user)
     try:
-        # 采集开关只认后端权威值（当前登录用户的设置），不读请求体任何字段。
+        # 采集开关只认后端权威值（鉴权模式下为当前用户设置，无鉴权模式下为本机全局设置）。
+        trace_enabled = await is_trace_debug_enabled(
+            session, user.id if get_settings().auth_enabled else None
+        )
         prepared = await prepare_run(
-            session, conversation_id, payload, trace_enabled=bool(user.trace_debug)
+            session, conversation_id, payload, trace_enabled=trace_enabled
         )
     except ConfigurationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -798,8 +830,11 @@ async def regenerate(
 ) -> StreamingResponse:
     await _owned_conversation(conversation_id, session, user)
     try:
+        trace_enabled = await is_trace_debug_enabled(
+            session, user.id if get_settings().auth_enabled else None
+        )
         prepared = await regenerate_last(
-            session, conversation_id, trace_enabled=bool(user.trace_debug)
+            session, conversation_id, trace_enabled=trace_enabled
         )
     except ConfigurationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None

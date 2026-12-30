@@ -1,0 +1,10 @@
+{"type":"step_start","sessionID":"ses_demo_001","messageID":"msg_1","part":{"agent":"coda","model":"coda/gpt-test"}}
+{"type":"reasoning","sessionID":"ses_demo_001","part":{"id":"prt_r1","text":"先读"}}
+{"type":"reasoning","sessionID":"ses_demo_001","part":{"id":"prt_r1","text":"先读文件再总结"}}
+{"type":"tool_use","sessionID":"ses_demo_001","part":{"id":"prt_t1","tool":"read","state":{"status":"completed","input":{"path":"README.md"},"output":"hello world"}}}
+{"type":"step_finish","sessionID":"ses_demo_001","part":{"reason":"tool_calls","cost":0.0012,"tokens":{"input":60,"output":3,"reasoning":7,"cache":{"read":40,"write":0}}}}
+{"type":"step_start","sessionID":"ses_demo_001","messageID":"msg_2","part":{"agent":"coda","model":"coda/gpt-test"}}
+{"type":"tool_use","sessionID":"ses_demo_001","part":{"id":"prt_t2","tool":"shell","state":{"status":"error","input":{"command":"false"},"error":"exit code 1"}}}
+{"type":"text","sessionID":"ses_demo_001","part":{"id":"prt_x1","text":"总结："}}
+{"type":"text","sessionID":"ses_demo_001","part":{"id":"prt_x1","text":"总结：已完成。"}}
+{"type":"step_finish","sessionID":"ses_demo_001","part":{"reason":"stop","cost":0.0023,"tokens":{"input":80,"output":10,"reasoning":5,"cache":{"read":20,"write":4}}}}

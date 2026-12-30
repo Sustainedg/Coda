@@ -22,6 +22,7 @@
 | [`qwen-code-cli.md`](qwen-code-cli.md) | `qwen-cli` | CLI `qwen` | HOME / USERPROFILE 双键隔离、设备码登录、Auto-Memory、技能与 MCP；自定义网关写 `settings.json` |
 | [`pi.md`](pi.md) | `pi` | CLI `pi` | JSON 事件流、`--session-id` 续接；隔离家收口 `models.json` / 技能 / MCP；原生压缩 |
 | [`openclaw.md`](openclaw.md) | `openclaw` | CLI `openclaw`（agent --local） | 一轮一进程、`--session-id` 续接、`--json` 收尾；`openclaw.json` 每轮重建，密钥只走 `${VAR}`（真实冒烟待做，见 `docs/计划任务/openclaw-接入方案.md`） |
+| [`opencode.md`](opencode.md) | `opencode` | CLI `opencode`（run --standalone） | V2 一轮一进程、NDJSON、`--session` 续接；`XDG_*` + `OPENCODE_CONFIG_CONTENT` 零明文网关与策略收口（真机冒烟待做） |
 | [`minimax-code-cli-plan.md`](minimax-code-cli-plan.md) | — | 方案（未落地） | mcode、数据目录、技能串味与 MCP 缺口 |
 
 ---
@@ -41,6 +42,7 @@
 | 豆包 CLI | `--resume` | 折进 stdin | `HOME`（+ 平台维护 `XDG_DATA_HOME`） |
 | Qwen Code | `--resume` | `--append-system-prompt` / `--system-prompt` | `HOME`（Windows 同时设 `USERPROFILE`） |
 | Pi Agent | `--session-id` | `APPEND_SYSTEM.md` / `SYSTEM.md` | `PI_CODING_AGENT_DIR` |
+| OpenCode V2 | `--session`（只认 `ses_` 前缀） | `persona.md`（`{file:...}` 正斜杠） | `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_STATE_HOME` / `XDG_CACHE_HOME` |
 | OpenClaw | `--session-id`（首轮由隔离家路径派生） | `SOUL.md` / `AGENTS.md` / `IDENTITY.md`（平台写托管区） | `OPENCLAW_HOME` / `OPENCLAW_STATE_DIR` / `OPENCLAW_CONFIG_PATH` + `HOME` |
 | Hermes | `--resume` | `SOUL.md` 或 `-q` 前置 | `HERMES_HOME` |
 | Custom CLI | 仅 `{session}` 占位符 | 仅不可续接时框架折进 prompt | 无 |
@@ -58,6 +60,7 @@
 | 豆包 CLI | ✅ | 无（`AGENTS.md` 会改用户项目，不写） | ❌ | ✅ | ❌ | ❌ | ❌ |
 | Qwen Code | ✅ | Auto-Memory（`memories/`，按对话隔离） | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Pi Agent | ✅ | 无（会话 JSONL 随隔离家） | ✅ | ✅ | ✅ | ✅ | ✅ |
+| OpenCode V2 | ✅ | 无（SQLite 会话随 `XDG_DATA_HOME`） | ⚠️ 待真机验 `{env:VAR}` | ✅ | ✅（无 SSE） | ✅（单步 `step_finish`） | ⚠️ 仅配置下发（无 `compact` 事件） |
 | OpenClaw | ✅ | 无（`SOUL.md` 每轮按配置重建，不积累） | ✅ | ✅ | ✅ | ❌（P0 无 context 事件） | ❌ |
 | Hermes | ✅ | `SOUL.md`（平台写） | ✅ | ✅ | ✅ | ❌ | ❌ |
 | Custom CLI | ⚠️ 仅不可续接时 | 取决于外部 CLI | ❌ | ❌ | ❌ | ❌ | ❌ |
@@ -230,6 +233,7 @@ class SomeAgent(AgentDefinition):
 | Codex | `home/config.toml` 的 `[mcp_servers.*]` | 先剥掉本机表，再追加分配到的 |
 | DeepSeek Harness | `home/coda-mcp.patch.yml` | `dsh-mcp-client` 覆盖层；旧 SSE 明确不支持 |
 | Pi | `home/mcp.json` | `exposure=direct`；旧 SSE 明确不支持 |
+| OpenCode V2 | `home/config/opencode/opencode.json` | `codemode: false` + `policies.mcp.use` 白名单；旧 SSE 明确不支持；必需 HTTP 用 `{env:VAR}` 零明文 |
 | Qwen Code | `home/mcp.json` | `--allowed-mcp-server-names` 白名单；仅配置证据标未验证 |
 | Hermes | `home/config.yaml` 的 `mcp_servers` | 整文件覆盖写 |
 | OpenClaw | `home/openclaw.json` 的 `mcp.servers` + `mcp.json` 审计副本 | 整文件每轮重建 |

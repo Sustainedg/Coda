@@ -258,6 +258,7 @@ def test_registry_exposes_first_party_adapters():
         "doubao-cli",
         "qwen-cli",
         "pi",
+        "opencode",
     ):
         assert expected in known_ids()
 

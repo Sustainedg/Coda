@@ -51,19 +51,20 @@ normalize_usage(
 | `gemini` | Gemini / Antigravity | 缓存**包含**在 `promptTokenCount` |
 | `deepseek_camel` | DeepSeek Harness | 暂按**分离**，仅显式协议启用 |
 | `pi_camel` | Pi Coding Agent | 输入与缓存**分离**（`input` / `cacheRead` / `cacheWrite`） |
+| `opencode` | OpenCode V2 | 输入与缓存**分离**（`input` / `cache.{read,write}`）；原始 `output` 不含 `reasoning`，归一化并回 `output_tokens` |
 | `unknown` / `None` | 历史数据、自定义 CLI | 走字段兜底 |
 
 ### 2.1 各协议取数规则
 
-| 标准字段 | `anthropic_messages` | `openai_chat` | `openai_responses` | `openai_compat_camel` | `gemini` | `deepseek_camel` | `pi_camel` |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `input_tokens` | `input_tokens` | `prompt_tokens - cache_read` | `input_tokens - cache_read` | `inputTokens - cachedInputTokens` | `promptTokenCount - cachedContentTokenCount` | `inputTokens` | `input` |
-| `cache_read_tokens` | `cache_read_input_tokens` | `prompt_tokens_details.cached_tokens` / `cached_tokens` | `input_tokens_details.cached_tokens` / `cached_input_tokens` / `cachedInputTokens` | `cachedInputTokens` / `cachedTokens` | `cachedContentTokenCount` | `cacheReadTokens` | `cacheRead` |
-| `cache_creation_tokens` | `cache_creation_input_tokens`；为空则 `cache_creation.ephemeral_1h + ephemeral_5m` | `0` | `0` | `0` | `0` | `cacheWriteTokens` | `cacheWrite` |
-| `output_tokens` | `output_tokens` | `completion_tokens` | `output_tokens` | `outputTokens` | `candidatesTokenCount` | `outputTokens` | `output` |
-| `reasoning_tokens` | `output_tokens_details.thinking_tokens` | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` / `reasoning_output_tokens` | `reasoningOutputTokens` / `reasoningTokens` | `thoughtsTokenCount` | `reasoningTokens` | `reasoning` |
-| `context_tokens` | `input + cache_read + cache_creation` | `prompt_tokens` | `input_tokens` | `inputTokens` | `promptTokenCount` | `input + cache_read + cache_creation` | `input + cacheRead + cacheWrite` |
-| `total_tokens`（派生） | `context + output` | `prompt_tokens + completion_tokens` | `input_tokens + output_tokens` | `inputTokens + outputTokens` | `promptTokenCount + candidatesTokenCount` | `context + output` | `context + output` |
+| 标准字段 | `anthropic_messages` | `openai_chat` | `openai_responses` | `openai_compat_camel` | `gemini` | `deepseek_camel` | `pi_camel` | `opencode` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `input_tokens` | `input_tokens` | `prompt_tokens - cache_read` | `input_tokens - cache_read` | `inputTokens - cachedInputTokens` | `promptTokenCount - cachedContentTokenCount` | `inputTokens` | `input` | `input` |
+| `cache_read_tokens` | `cache_read_input_tokens` | `prompt_tokens_details.cached_tokens` / `cached_tokens` | `input_tokens_details.cached_tokens` / `cached_input_tokens` / `cachedInputTokens` | `cachedInputTokens` / `cachedTokens` | `cachedContentTokenCount` | `cacheReadTokens` | `cacheRead` | `cache.read` |
+| `cache_creation_tokens` | `cache_creation_input_tokens`；为空则 `cache_creation.ephemeral_1h + ephemeral_5m` | `0` | `0` | `0` | `0` | `cacheWriteTokens` | `cacheWrite` | `cache.write` |
+| `output_tokens` | `output_tokens` | `completion_tokens` | `output_tokens` | `outputTokens` | `candidatesTokenCount` | `outputTokens` | `output` | `output + reasoning` |
+| `reasoning_tokens` | `output_tokens_details.thinking_tokens` | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` / `reasoning_output_tokens` | `reasoningOutputTokens` / `reasoningTokens` | `thoughtsTokenCount` | `reasoningTokens` | `reasoning` | `reasoning` |
+| `context_tokens` | `input + cache_read + cache_creation` | `prompt_tokens` | `input_tokens` | `inputTokens` | `promptTokenCount` | `input + cache_read + cache_creation` | `input + cacheRead + cacheWrite` | `input + cache.read + cache.write` |
+| `total_tokens`（派生） | `context + output` | `prompt_tokens + completion_tokens` | `input_tokens + output_tokens` | `inputTokens + outputTokens` | `promptTokenCount + candidatesTokenCount` | `context + output` | `context + output` | `context + output_tokens` |
 
 ### 2.2 硬规则
 
@@ -94,6 +95,7 @@ normalize_usage(
 | `deepseek-harness` | `deepseek_camel` |
 | `openai-harness` | `openai_chat`（当前只走 Chat Completions；Responses 形态归 Codex 适配器） |
 | `pi` | `pi_camel` |
+| `opencode` | `opencode` |
 | `hermes` | `unknown` |
 | `antigravity-cli` | `unknown` |
 | `custom-cli` | 用户配置，默认 `auto` |
@@ -108,7 +110,9 @@ normalize_usage(
 4. 出现 `input_tokens`（裸的也认）→ `openai_responses`，按包含式扣缓存；
 5. 有驼峰 `inputTokens` / `outputTokens` / `cachedInputTokens` / `cachedTokens` /
    `cacheReadTokens` / `cacheWriteTokens` / `reasoningOutputTokens` → `openai_compat_camel`；
-6. 一个都认不出 → `None`。
+6. 有精确键 `cacheRead` / `cacheWrite` → `pi_camel`；
+7. 有嵌套对象 `cache` 且含 `read` 或 `write` → `opencode`；
+8. 一个都认不出 → `None`。
 
 > 第 4 条默认包含式：Anthropic 的分离式一定伴随 `cache_*_input_tokens` 标记；
 > 裸 `input_tokens` 更像 OpenAI Responses / Codex，默认包含可避免缓存加两遍。

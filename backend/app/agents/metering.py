@@ -56,6 +56,10 @@ PROTOCOL_DEEPSEEK = "deepseek_camel"
 #: Pi Coding Agent 的 Usage：``input`` / ``output`` / ``cacheRead`` / ``cacheWrite``
 #: 驼峰且输入与缓存**分离**（见 ``docs/架构/usage-normalization.md``）。
 PROTOCOL_PI = "pi_camel"
+#: OpenCode V2 的 Usage（``step_finish.part.tokens``）：``input`` / ``output`` /
+#: ``reasoning`` / ``cache.{read,write}``。``input`` 不含缓存，``output`` 不含
+#: ``reasoning``，归一化时把 ``reasoning`` 并回 ``output_tokens``。
+PROTOCOL_OPENCODE = "opencode"
 #: 哨兵：协议未知 / 未采到真实样本。显式传入时**硬阻塞**，不得被字段探测“救活”。
 PROTOCOL_UNKNOWN = "unknown"
 
@@ -67,6 +71,7 @@ PROTOCOLS = (
     PROTOCOL_GEMINI,
     PROTOCOL_DEEPSEEK,
     PROTOCOL_PI,
+    PROTOCOL_OPENCODE,
 )
 
 #: 旧调用点 / 网关配置里的粗粒度名字 → 本模块协议。
@@ -87,6 +92,7 @@ _PROTOCOL_ALIASES: dict[str, str | None] = {
     "deepseek": PROTOCOL_DEEPSEEK,
     PROTOCOL_PI: PROTOCOL_PI,
     "pi": PROTOCOL_PI,
+    PROTOCOL_OPENCODE: PROTOCOL_OPENCODE,
     "openai": None,
 }
 
@@ -145,6 +151,8 @@ RAW_USAGE_KEY_FIELDS = (
     "cacheRead",
     "cacheWrite",
     "reasoning",
+    # OpenCode V2（嵌套缓存字典）
+    "cache",
     "total_tokens",
     "totalTokens",
     "input_tokens_details",
@@ -241,6 +249,15 @@ _RULES: dict[str, ProtocolRules] = {
         reasoning_in_output=True,
         verified=False,
     ),
+    # OpenCode V2（@opencode/cli 2.4.4 mock 样本核对）：input 不含缓存；
+    # 原始 output 不含 reasoning，归一化时已合并进 output_tokens，
+    # 故 reasoning_in_output=True 以免计费重复。
+    PROTOCOL_OPENCODE: ProtocolRules(
+        protocol=PROTOCOL_OPENCODE,
+        cache_in_input=False,
+        reasoning_in_output=True,
+        verified=False,
+    ),
 }
 
 
@@ -259,6 +276,7 @@ _SHAPE_BY_PROTOCOL = {
     PROTOCOL_OPENAI_RESPONSES: RESPONSE_SHAPE_RESPONSES,
     PROTOCOL_OPENAI_COMPAT_CAMEL: RESPONSE_SHAPE_CHAT,
     PROTOCOL_PI: RESPONSE_SHAPE_CHAT,
+    PROTOCOL_OPENCODE: RESPONSE_SHAPE_CHAT,
     PROTOCOL_GEMINI: RESPONSE_SHAPE_GEMINI,
     # DeepSeek 的 usage 沿 Anthropic Messages 的响应形状（input / output 分开）。
     PROTOCOL_DEEPSEEK: RESPONSE_SHAPE_ANTHROPIC,
@@ -345,6 +363,10 @@ def detect_protocol(raw: Any) -> str | None:
     # Pi Coding Agent 的 Usage 用 ``cacheRead`` / ``cacheWrite`` 这两个精确键。
     if "cacheRead" in raw or "cacheWrite" in raw:
         return PROTOCOL_PI
+    # OpenCode V2 的 Usage 用嵌套 ``cache.{read,write}`` 字典。
+    cache = raw.get("cache")
+    if isinstance(cache, Mapping) and ("read" in cache or "write" in cache):
+        return PROTOCOL_OPENCODE
     return None
 
 
@@ -578,6 +600,32 @@ def _normalize_pi(raw: Mapping[str, Any]) -> dict[str, int | None]:
     )
 
 
+def _normalize_opencode(raw: Mapping[str, Any]) -> dict[str, int | None]:
+    """OpenCode V2：``input`` / ``output`` / ``reasoning`` / ``cache.{read,write}``。
+
+    2.4.4 mock 实测：上游 ``prompt_tokens=100, cached_tokens=40, completion_tokens=10,
+    reasoning_tokens=7`` 时，OpenCode 输出 ``input=60, output=3, reasoning=7,
+    cache={read:40, write:0}``。``output`` 不含 ``reasoning``，这里合并回
+    ``output_tokens``，并与 ``reasoning_in_output=True`` 口径自洽。
+    """
+    input_tokens = _num0(raw, "input")
+    reasoning = _num(raw, "reasoning")
+    base_output = _num0(raw, "output")
+    output = base_output + (reasoning or 0)
+    cache = raw.get("cache")
+    cache_map = cache if isinstance(cache, Mapping) else {}
+    cache_read = _num0(cache_map, "read")
+    cache_creation = _num0(cache_map, "write")
+    return _finish(
+        input_tokens=input_tokens,
+        output_tokens=output,
+        cache_read=cache_read,
+        cache_creation=cache_creation,
+        reasoning=reasoning,
+        context=input_tokens + cache_read + cache_creation,
+    )
+
+
 _NORMALIZERS = {
     PROTOCOL_ANTHROPIC: _normalize_anthropic,
     PROTOCOL_OPENAI_CHAT: _normalize_openai_chat,
@@ -586,6 +634,7 @@ _NORMALIZERS = {
     PROTOCOL_GEMINI: _normalize_gemini,
     PROTOCOL_DEEPSEEK: _normalize_deepseek,
     PROTOCOL_PI: _normalize_pi,
+    PROTOCOL_OPENCODE: _normalize_opencode,
 }
 
 
@@ -748,6 +797,7 @@ __all__ = [
     "PROTOCOL_OPENAI_CHAT",
     "PROTOCOL_OPENAI_COMPAT_CAMEL",
     "PROTOCOL_OPENAI_RESPONSES",
+    "PROTOCOL_OPENCODE",
     "PROTOCOL_PI",
     "PROTOCOL_UNKNOWN",
     "PROTOCOLS",

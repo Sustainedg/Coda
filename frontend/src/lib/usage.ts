@@ -171,6 +171,26 @@ function normalizePi(usage: Record<string, unknown>): NormalizedUsage {
   return finish(input, output, cacheRead, cacheCreation, input + cacheRead + cacheCreation)
 }
 
+/**
+ * OpenCode V2：``input`` / ``output`` / ``reasoning`` / ``cache.{read,write}``。
+ * ``input`` 不含缓存；原始 ``output`` 不含 ``reasoning``，归一化时合并回输出。
+ */
+function normalizeOpenCode(usage: Record<string, unknown>): NormalizedUsage {
+  const input = pick(usage, ['input'])
+  const baseOutput = pick(usage, ['output'])
+  const reasoning = pick(usage, ['reasoning'])
+  const cache = asRecord(usage.cache)
+  const cacheRead = cache ? num(cache.read) : 0
+  const cacheCreation = cache ? num(cache.write) : 0
+  return finish(
+    input,
+    baseOutput + reasoning,
+    cacheRead,
+    cacheCreation,
+    input + cacheRead + cacheCreation,
+  )
+}
+
 /** 没有协议提示时的字段兜底（与后端 `detect_protocol` 同一顺序）。 */
 function autoNormalize(usage: Record<string, unknown>): NormalizedUsage {
   if ('prompt_tokens' in usage) return normalizeOpenAIChat(usage)
@@ -186,6 +206,9 @@ function autoNormalize(usage: Record<string, unknown>): NormalizedUsage {
   if ('inputTokens' in usage) return normalizeOpenAICamel(usage, false)
   // Pi：精确的 cacheRead / cacheWrite 键（后端 detect_protocol 顺序一致）。
   if ('cacheRead' in usage || 'cacheWrite' in usage) return normalizePi(usage)
+  // OpenCode V2：嵌套 cache.{read,write} 对象。
+  const cache = asRecord(usage.cache)
+  if (cache && ('read' in cache || 'write' in cache)) return normalizeOpenCode(usage)
   if ('input' in usage || 'cache_read' in usage || 'cache_write' in usage) {
     return normalizeHermes(usage)
   }
@@ -219,6 +242,7 @@ export function normalizeUsage(
     return normalizeOpenAICamel(usage, true)
   }
   if (name === 'pi_camel' || name === 'pi') return normalizePi(usage)
+  if (name === 'opencode') return normalizeOpenCode(usage)
   // unknown = 未验证、别猜：与后端账本保持一致返回空，避免「气泡有数、账本是空」的割裂。
   if (name === 'unknown') return ZERO_USAGE
   if (name === 'gemini') return normalizeGemini(usage)

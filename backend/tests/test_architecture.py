@@ -61,6 +61,7 @@ BUILTIN_IDS = {
     "doubao-cli",
     "qwen-cli",
     "pi",
+    "opencode",
 }
 
 CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -261,6 +262,8 @@ KERNEL_SKILL_MARKERS = (
     "QWEN_HOME",
     ".pi/skills",
     "PI_CODING_AGENT_DIR",
+    ".opencode/skills",
+    "OPENCODE_CONFIG_CONTENT",
 )
 
 
@@ -285,6 +288,7 @@ KERNEL_MCP_MARKERS = (
     "--strict-mcp-config",
     "--allowed-mcp-server-names",
     "[mcp_servers",
+    "opencode.jsonc",
 )
 
 

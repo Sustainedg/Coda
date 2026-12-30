@@ -28,6 +28,7 @@ REASONING_SUBSET_PROTOCOLS = {
     m.PROTOCOL_OPENAI_COMPAT_CAMEL,
     m.PROTOCOL_GEMINI,
     m.PROTOCOL_PI,
+    m.PROTOCOL_OPENCODE,
 }
 
 
@@ -101,6 +102,43 @@ def test_message_start_all_zero_is_not_a_snapshot():
         "output_tokens": 0,
     }
     assert _all_none(m.normalize_usage(raw, protocol=m.PROTOCOL_ANTHROPIC))
+
+
+def test_opencode_normalizes_nested_cache_and_merges_reasoning():
+    """OpenCode V2：input 不含缓存，output 不含 reasoning，归一化后自洽。"""
+    raw = {"input": 60, "output": 3, "reasoning": 7, "cache": {"read": 40, "write": 0}}
+    got = m.normalize_usage(raw, protocol=m.PROTOCOL_OPENCODE)
+    assert got == {
+        "input_tokens": 60,
+        "output_tokens": 10,
+        "cache_read_tokens": 40,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 7,
+        "context_tokens": 100,
+        "total_tokens": 110,
+    }
+    # protocol=None 时也能通过嵌套 cache.{read,write} 兜底识别。
+    assert m.detect_protocol(raw) == m.PROTOCOL_OPENCODE
+    assert m.normalize_usage(raw) == got
+
+
+def test_opencode_handles_missing_reasoning_and_all_zero():
+    """缺少 reasoning 时保留 None；全 0 样本返回全 None。"""
+    raw = {"input": 12, "output": 5, "cache": {"read": 0, "write": 3}}
+    got = m.normalize_usage(raw, protocol=m.PROTOCOL_OPENCODE)
+    assert got["input_tokens"] == 12
+    assert got["output_tokens"] == 5
+    assert got["cache_creation_tokens"] == 3
+    assert got["reasoning_tokens"] is None
+    assert got["context_tokens"] == 15
+    assert got["total_tokens"] == 20
+    assert _all_none(
+        m.normalize_usage(
+            {"input": 0, "output": 0, "cache": {"read": 0, "write": 0}},
+            protocol=m.PROTOCOL_OPENCODE,
+        )
+    )
+    assert "cache" in m.RAW_USAGE_KEY_FIELDS
 
 
 def test_conflicting_markers_prefer_prompt_tokens():

@@ -6,6 +6,7 @@
 数据库确实落在临时目录内。
 """
 import os
+import pathlib
 import re
 import secrets
 import sys
@@ -67,6 +68,26 @@ os.environ["CODA_DATA_DIR"] = str(_DATA_DIR)
 os.environ["CODA_DATABASE_URL"] = f"sqlite+aiosqlite:///{_DATABASE_PATH}"
 os.environ["CODA_WORKSPACE_DIR"] = str(_DATA_DIR / "workspaces")
 os.environ["CODA_SECRET_KEY"] = "test-secret-key"
+#: 把用户家目录也指向隔离临时目录：POSIX 的 ``Path.home()`` 读 ``HOME``，
+#: Windows 读 ``USERPROFILE`` —— 两者都要覆盖，否则只设 ``HOME`` 的用例在
+#: Windows 上会落到真实用户目录（把内核登录态 / 配置写坏）。
+_ISOLATED_HOME = _DATA_DIR / "home"
+_ISOLATED_HOME.mkdir(parents=True, exist_ok=True)
+os.environ["HOME"] = str(_ISOLATED_HOME)
+os.environ["USERPROFILE"] = str(_ISOLATED_HOME)
+#: Windows 的 ``Path.home()`` 默认只认 ``USERPROFILE``，而既有用例按 POSIX 约定用
+#: ``monkeypatch.setenv("HOME", tmp_path)`` 隔离家目录。测试进程内统一让 ``HOME`` 优先，
+#: 既对齐 POSIX 语义，也避免用例误写到真实用户目录。
+if not getattr(pathlib.Path, "_coda_home_patched", False):
+    _original_path_home = pathlib.Path.home
+
+    @classmethod
+    def _home(cls):  # type: ignore[no-untyped-def]
+        value = os.environ.get("HOME") or os.environ.get("USERPROFILE")
+        return pathlib.Path(value) if value else _original_path_home()
+
+    pathlib.Path.home = _home  # type: ignore[method-assign]
+    pathlib.Path._coda_home_patched = True
 #: 给测试夹具的「清库」动作留一个可信标记：``tests/db_reset.py`` 只认这个根目录。
 #: 没有它（例如某次调用没加载本文件）就拒绝 ``drop_all``，绝不让测试碰正式库。
 os.environ["CODA_TEST_ROOT"] = str(_DATA_DIR)

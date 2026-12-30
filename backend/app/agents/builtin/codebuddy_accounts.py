@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -30,6 +31,18 @@ from typing import Any
 
 #: 账号登录态的落盘位置（相对各平台的共享数据根）：``Data/Public/auth/<hash>.info``。
 _AUTH_SUBDIR = Path("Data") / "Public" / "auth"
+
+#: CodeBuddy CLI 的默认认证文件名（来自内核 ``product.json`` 的 ``authentication.id``）。
+#: ``Data/Public/auth/`` 由多款腾讯产品共用（如 WorkBuddy Desktop 的 ``workbuddy-desktop.info``），
+#: 优先锁定本内核自己的文件，避免把其他产品的 session 或登出标记误判成 CodeBuddy CLI 的状态。
+DEFAULT_LIVE_FILE = "Tencent-Cloud.coding-copilot.info"
+
+#: 内核登出时会把原 ``<stem>.info`` 改名为 ``<stem>.<ISO时间>.<pid>.<uuid>.info`` 备份；
+#: 这些备份文件不能被当成活跃 session。
+_BACKUP_INFO_RE = re.compile(r"\.\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}.*\.info$")
+
+#: 同目录共存但明确属于其他产品的认证文件前缀（例如 WorkBuddy Desktop）。
+_OTHER_PRODUCT_PREFIXES = ("workbuddy-",)
 
 #: 平台自己的槽位目录名（放在真实 ``HOME/.codebuddy`` 下）。
 _ACCOUNTS_DIRNAME = "platform-accounts"
@@ -69,11 +82,24 @@ def _index_path() -> Path:
     return accounts_root() / _INDEX_FILE
 
 
-def _logout_markers() -> list[Path]:
+def _logout_markers(target: Path | None = None) -> list[Path]:
+    """当前内核对应的登出标记（``<auth_file>.logged-out``）。
+
+    CodeBuddy 的 ``FileAuthenticationStorage`` 只认与自身 session 文件同名的
+    ``${authPath}.logged-out``。共享目录 ``Data/Public/auth/`` 里可能同时存在
+    其他产品的登出标记（如 ``workbuddy-desktop.info.logged-out``）或遗留目录，
+    不能用 ``*.logged-out`` 通配把它们误判成 CodeBuddy CLI 已登出。
+    """
+    auth_file = target or live_auth_target()
+    if auth_file is None:
+        auth_file = auth_store_dir() / DEFAULT_LIVE_FILE
+    marker = auth_file.with_name(f"{auth_file.name}.logged-out")
     try:
-        return list(auth_store_dir().glob("*.logged-out"))
+        if marker.exists() or marker.is_symlink():
+            return [marker]
     except OSError:
         return []
+    return []
 
 
 def is_logged_out() -> bool:
@@ -88,6 +114,11 @@ def _info_files() -> list[Path]:
         return []
     files: list[Path] = []
     for path in candidates:
+        name = path.name
+        if _BACKUP_INFO_RE.search(name):
+            continue
+        if name.lower().startswith(_OTHER_PRODUCT_PREFIXES):
+            continue
         try:
             if path.is_file() and path.stat().st_size > 0:
                 files.append(path)
@@ -97,11 +128,14 @@ def _info_files() -> list[Path]:
 
 
 def read_live_auth() -> Path | None:
-    """当前内核 session 文件（存在且非空）；登出后可能只剩备份，仍返回最新的一份。"""
+    """当前内核 session 文件（存在且非空）；未登录或仅剩备份 / 其他产品文件时返回 ``None``。"""
+    store = auth_store_dir()
     index = load_index()
     recorded = str(index.get("live_file") or "").strip()
-    if recorded:
-        candidate = auth_store_dir() / recorded
+    for name in (recorded, DEFAULT_LIVE_FILE):
+        if not name:
+            continue
+        candidate = store / name
         try:
             if candidate.is_file() and candidate.stat().st_size > 0:
                 return candidate
@@ -309,7 +343,7 @@ def activate(account_id: str) -> str:
         raise RuntimeError(f"无法写入登录态（{exc}），账号切换未生效") from exc
     # 登出标记会让内核忽略刚写回的 session，切换时必须清掉；清不掉就等于没切换成功，
     # 不能吞掉（否则界面显示已切换，内核仍按登出处理）。
-    for marker in _logout_markers():
+    for marker in _logout_markers(target):
         try:
             marker.unlink()
         except FileNotFoundError:

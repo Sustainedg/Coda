@@ -126,6 +126,7 @@ class _FakeProcess:
 
 def test_login_method_precedence(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.delenv("CODEBUDDY_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CODEBUDDY_LOGIN_METHOD", raising=False)
     monkeypatch.delenv("CODEBUDDY_INTERNET_ENVIRONMENT", raising=False)
@@ -163,6 +164,7 @@ def test_render_qr_writes_png(tmp_path, monkeypatch):
 def _prepare(monkeypatch, tmp_path, fake_serve) -> None:
     """把助手切换到「假服务 + 隔离 HOME + 不真起进程」的模式。"""
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     for key in (
         "CODEBUDDY_CONFIG_DIR",
         "CODEBUDDY_LOGIN_METHOD",

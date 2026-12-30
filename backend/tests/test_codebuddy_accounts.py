@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -17,6 +18,8 @@ LIVE_NAME = "Tencent-Cloud.coding-copilot.info"
 
 def _isolate(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Windows 的 Path.home() 读 USERPROFILE：一并隔离，避免测试写到真实用户目录。
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     for key in (
         "CODEBUDDY_CONFIG_DIR",
         "CODEBUDDY_API_KEY",
@@ -147,7 +150,8 @@ def test_index_is_private_and_tolerates_corruption(monkeypatch, tmp_path):
     accounts.snapshot_live(ACCOUNT_A)
 
     index = accounts.accounts_root() / "index.json"
-    assert index.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert index.stat().st_mode & 0o777 == 0o600
     json.loads(index.read_text(encoding="utf-8"))
 
     index.write_text("{not json", encoding="utf-8")
@@ -178,8 +182,52 @@ def test_activate_fails_loudly_when_logout_marker_cannot_be_cleared(monkeypatch,
     _write_live(b"session-B")
     accounts.snapshot_live(ACCOUNT_B)
 
-    marker = accounts.auth_store_dir() / "blocking.logged-out"
+    marker = accounts.auth_store_dir() / f"{LIVE_NAME}.logged-out"
     marker.mkdir()  # 目录无法 unlink
 
     with pytest.raises(RuntimeError):
         accounts.activate(slot_a)
+
+
+def test_unrelated_logout_markers_do_not_block_login_or_status(monkeypatch, tmp_path):
+    """共享 auth 目录里的其他产品登出标记或遗留 *.logged-out 目录不得干扰 CodeBuddy CLI。"""
+    _isolate(monkeypatch, tmp_path)
+    definition = get_agent("codebuddy-cli")
+    _write_live(b"session-A")
+
+    other_marker = accounts.auth_store_dir() / "workbuddy-desktop.info.logged-out"
+    other_marker.write_text("2026-12-30T00:00:00Z", encoding="utf-8")
+    stray_dir = accounts.auth_store_dir() / "blocking.logged-out"
+    stray_dir.mkdir()
+
+    assert accounts.is_logged_out() is False
+    slot_a = accounts.snapshot_live(ACCOUNT_A)
+    assert slot_a is not None
+    status = definition.auth_status()
+    assert status.logged_in is True
+    assert status.account == "Alice · Tencent"
+
+    # 切号只清自己的登出标记，不动其他产品的文件或遗留目录
+    accounts.activate(slot_a)
+    assert other_marker.is_file()
+    assert stray_dir.is_dir()
+
+
+def test_read_live_auth_ignores_other_products_and_logout_backups(monkeypatch, tmp_path):
+    """WorkBuddy Desktop 的 session 与登出备份文件不得被当成 CodeBuddy CLI 登录态。"""
+    _isolate(monkeypatch, tmp_path)
+    store = accounts.auth_store_dir()
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "workbuddy-desktop.info").write_bytes(b"workbuddy-session")
+    (
+        store / "Tencent-Cloud.coding-copilot.2026-09-08T02-23-38-023Z.53252.ac2f60e4.info"
+    ).write_bytes(b"backup-session")
+
+    assert accounts.read_live_auth() is None
+    assert get_agent("codebuddy-cli").auth_status().logged_in is False
+
+    # 写入 CodeBuddy CLI 自己的 session 后立即命中，且优先于其他 .info 文件
+    (store / "custom.info").write_bytes(b"other")
+    _write_live(b"cli-session")
+    assert accounts.read_live_auth() == store / LIVE_NAME
+    assert get_agent("codebuddy-cli").auth_status().logged_in is True

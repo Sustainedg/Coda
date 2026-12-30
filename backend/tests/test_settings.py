@@ -37,6 +37,29 @@ def test_explicit_run_timeout_is_kept(monkeypatch: pytest.MonkeyPatch):
     assert Settings().run_timeout_seconds == 7200
 
 
+# ---- OpenAPI 开关 -------------------------------------------------------
+
+
+def test_openapi_switch_defaults_and_explicit_override(monkeypatch: pytest.MonkeyPatch):
+    """桌面本机默认关闭文档端点；显式 CODA_ENABLE_OPENAPI 时服从显式值。"""
+    from app.main import _openapi_disabled_for
+
+    monkeypatch.delenv("CODA_ENABLE_OPENAPI", raising=False)
+    assert _openapi_disabled_for(Settings(desktop_local=False)) is False
+    assert _openapi_disabled_for(Settings(desktop_local=True)) is True
+    assert _openapi_disabled_for(Settings(desktop_local=True, enable_openapi=True)) is False
+    assert _openapi_disabled_for(Settings(desktop_local=False, enable_openapi=False)) is True
+
+
+def test_enable_openapi_env_overrides_default(monkeypatch: pytest.MonkeyPatch):
+    from app.settings import Settings
+
+    monkeypatch.setenv("CODA_ENABLE_OPENAPI", "false")
+    assert Settings(desktop_local=False).enable_openapi is False
+    monkeypatch.setenv("CODA_ENABLE_OPENAPI", "true")
+    assert Settings(desktop_local=True).enable_openapi is True
+
+
 # ---- 数据目录初始化 -------------------------------------------------------
 
 

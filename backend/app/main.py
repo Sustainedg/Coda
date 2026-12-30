@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -355,15 +356,31 @@ class McpErrorMiddleware:
             await response(scope, receive, send)
 
 
+_settings = get_settings()
+
+
+def _openapi_disabled_for(settings) -> bool:
+    """是否关闭 OpenAPI 文档端点：显式开关优先，否则桌面本机模式关闭。
+
+    桌面模式减少无谓的路由注册与暴露面；网页 / Docker / 开发模式保持默认开启。
+    """
+    if settings.enable_openapi is not None:
+        return not settings.enable_openapi
+    return settings.desktop_local
+
+
+_openapi_disabled = _openapi_disabled_for(_settings)
 app = FastAPI(
     title="Coda 多智能体控制台",
     version=__version__,
     description="多智能体对话控制台：把 Claude Code、Codex、Antigravity CLI 等 "
                 "内核配成智能体，给它们挑选网关、模型与人格后进行对话。",
     lifespan=lifespan,
+    docs_url=None if _openapi_disabled else "/docs",
+    redoc_url=None if _openapi_disabled else "/redoc",
+    openapi_url=None if _openapi_disabled else "/openapi.json",
 )
 
-_settings = get_settings()
 # gzip 放在 CORS 内侧：先压缩再补 CORS 头，浏览器才能正确解压跨域响应。
 # 压缩只对普通响应生效：大 JSON（协作详情等）从几十 MB 裸传降到约 1/3。
 # SSE（text/event-stream）由 SSEExemptGZipMiddleware 显式豁免：starlette 的
@@ -386,6 +403,23 @@ app.add_middleware(
 )
 
 app.include_router(api_router)
+
+
+def _log_module_loaded_elapsed() -> None:
+    """记录「spawn → 模块加载完成」耗时；桌面壳注入 CODA_SPAWN_TS_MS 时才有意义。"""
+    raw = (os.environ.get("CODA_SPAWN_TS_MS") or "").strip()
+    if not raw:
+        return
+    try:
+        spawned_ms = float(raw)
+    except ValueError:
+        logger.warning("CODA_SPAWN_TS_MS 不是合法毫秒时间戳：%s", raw)
+        return
+    elapsed = max(0.0, time.time() - spawned_ms / 1000.0)
+    logger.info("后端模块加载完成（距 spawn %.2fs）", elapsed)
+
+
+_log_module_loaded_elapsed()
 
 
 @app.exception_handler(Exception)
@@ -439,6 +473,10 @@ if FRONTEND_DIST.exists():
         明确回一个 JSON 404，客户端就能直接告诉你「接口不存在」。
         """
         if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail=f"接口不存在：/{full_path}")
+        # 桌面本机模式关闭 OpenAPI 文档后，前端 SPA 兜底路由不该把这些路径回成 index.html：
+        # 明确返回 404，与「文档端点已关闭」的语义一致。
+        if _openapi_disabled and full_path.rstrip("/") in {"docs", "redoc", "openapi.json"}:
             raise HTTPException(status_code=404, detail=f"接口不存在：/{full_path}")
         # 外壳（入口 HTML / sw.js / manifest）每次都回源校验：PWA 装到主屏后不会手动刷新，
         # 让浏览器或中间代理直接命中旧外壳，新构建就永远「看起来没生效」。

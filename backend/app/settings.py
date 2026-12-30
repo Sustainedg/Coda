@@ -89,6 +89,9 @@ class Settings(BaseSettings):
     #: 该端点自身强制校验 ``cmcp_`` 令牌（回环亦不豁免）；如需仅开放设备配对、关闭局域网 MCP，
     #: 可显式设为 false。管理接口 ``/api/mcp-tokens`` 永远不随局域网放行。
     desktop_lan_mcp_enabled: bool = True
+    #: 是否开启 OpenAPI 文档端点（``/docs``、``/redoc``、``/openapi.json``）。
+    #: 不显式设置时跟随模式：桌面本机模式默认关闭，网页 / Docker / 开发模式默认开启。
+    enable_openapi: bool | None = None
     # ---- 多用户系统 -------------------------------------------------------
     #: 是否开启鉴权。默认开启（多用户形态）；空库首启可用 CODA_ADMIN_* 建管理员，
     #: 不配置时第一个注册的账号自动成为管理员。想要单用户开箱即用可显式设为 false。

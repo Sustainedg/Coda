@@ -52,6 +52,7 @@ from ..events import (
     AgentEvent,
     context_compacted,
     context_usage,
+    context_window,
     error,
     log,
     session,
@@ -144,6 +145,12 @@ _LOGIN_HELPER = Path(__file__).resolve().with_name("codebuddy_login.py")
 
 #: 让凭据只留进程内存的开关（内核支持，适合一次性沙箱）。
 _CREDENTIALS_IN_MEMORY_ENV = "CODEBUDDY_CREDENTIALS_IN_MEMORY"
+
+#: 让 ``stream-json`` 的 ``result._meta`` 附带本会话实际生效的上下文窗口
+#: （``codebuddy.ai/contextWindow``，已按多档位模型的默认档位与 ``--context-window``
+#: 覆盖夹取）。在 ``-p`` 非交互模式下只影响 ``enrichResultWithUsage``，无其他副作用。
+_SESSION_CONFIG_SYNC_ENV = "CBC_SESSION_CONFIG_SYNC"
+_META_CONTEXT_WINDOW_KEY = "codebuddy.ai/contextWindow"
 
 #: 官方链路的站点选择。国际站不设；中国版 / iOA / 专享 / 私有化各有取值。
 _NETWORK_ENV = "CODEBUDDY_INTERNET_ENVIRONMENT"
@@ -921,6 +928,9 @@ class CodeBuddyCliAgent(AgentDefinition):
         env.setdefault("DISABLE_ERROR_REPORTING", "1")
         env.setdefault("DISABLE_AUTOUPDATER", "1")
         env.setdefault("CI", "1")
+        # 开启 result._meta["codebuddy.ai/contextWindow"]，让平台「跟随内核」拿到
+        # 本会话实际生效的上下文窗口（多档位模型 / --context-window 均准确反映）。
+        env.setdefault(_SESSION_CONFIG_SYNC_ENV, "1")
 
         if ctx.home_dir:
             # 严格仅分配：内核只从隔离配置目录里读技能与 MCP。
@@ -1212,6 +1222,9 @@ class CodeBuddyCliAgent(AgentDefinition):
             yield thinking_delta(delta["thinking"])
 
     def _from_assistant(self, message: dict[str, Any], run: AgentRun) -> Iterable[AgentEvent]:
+        model = message.get("model")
+        if isinstance(model, str) and model and model != "unknown":
+            run.state["assistant_model"] = model
         tokens = context_tokens(
             message.get("usage") or {}, protocol=PROTOCOL_ANTHROPIC
         )
@@ -1246,6 +1259,78 @@ class CodeBuddyCliAgent(AgentDefinition):
                     is_error,
                 )
 
+    @staticmethod
+    def _positive_window(value: Any) -> int | None:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 1:
+            return int(value)
+        return None
+
+    @classmethod
+    def _extract_context_window(
+        cls, payload: dict[str, Any], run: AgentRun
+    ) -> int | None:
+        """从 ``result`` 帧提取内核实际生效的上下文窗口（tokens）。
+
+        优先级：
+        1. ``_meta["codebuddy.ai/contextWindow"]``（由 ``CBC_SESSION_CONFIG_SYNC=1``
+           开启）：内核 ``resolveSessionContextSize`` 算出的有效窗口预算，已按多档位
+           模型的默认档位与 ``--context-window`` / ``CODEBUDDY_CONTEXT_WINDOW`` 覆盖
+           夹取，比物理上限 ``maxInputTokens`` 更贴近本会话真正生效的上限；
+        2. ``modelUsage.<model>.contextWindow``（无条件随 ``result`` 帧下发）：优先匹配
+           本轮实际模型（``assistant.message.model`` → ``system/init.model`` →
+           ``ctx.model``），未命中则取输入侧 token 最多且窗口为正值的条目，兼容旧版
+           本或用户显式关闭 ``CBC_SESSION_CONFIG_SYNC`` 的情况。
+        """
+        meta = payload.get("_meta")
+        if isinstance(meta, dict):
+            window = cls._positive_window(meta.get(_META_CONTEXT_WINDOW_KEY))
+            if window is not None:
+                return window
+
+        model_usage = payload.get("modelUsage")
+        if not isinstance(model_usage, dict) or not model_usage:
+            return None
+
+        preferred: list[str] = []
+        for candidate in (
+            run.state.get("assistant_model"),
+            run.state.get("model"),
+            run.ctx.model,
+        ):
+            if isinstance(candidate, str) and candidate and candidate not in preferred:
+                preferred.append(candidate)
+
+        for name in preferred:
+            entry = model_usage.get(name)
+            if isinstance(entry, dict):
+                window = cls._positive_window(entry.get("contextWindow"))
+                if window is not None:
+                    return window
+
+        best_window: int | None = None
+        best_tokens = -1
+        for entry in model_usage.values():
+            if not isinstance(entry, dict):
+                continue
+            window = cls._positive_window(entry.get("contextWindow"))
+            if window is None:
+                continue
+            input_side = sum(
+                int(entry[key])
+                for key in (
+                    "inputTokens",
+                    "cacheReadInputTokens",
+                    "cacheCreationInputTokens",
+                )
+                if isinstance(entry.get(key), (int, float))
+                and not isinstance(entry.get(key), bool)
+                and entry[key] > 0
+            )
+            if input_side > best_tokens:
+                best_tokens = input_side
+                best_window = window
+        return best_window
+
     def _from_result(self, payload: dict[str, Any], run: AgentRun) -> Iterable[AgentEvent]:
         # 收尾前再同步一次：本轮的 Task* 调用可能已经构成完整快照。
         self._task_sync(run)
@@ -1253,6 +1338,9 @@ class CodeBuddyCliAgent(AgentDefinition):
         if isinstance(raw_usage, dict) and raw_usage:
             # 与 Claude Code 同构：原样上报，嵌套字段由运行层统一归一化。
             yield usage_raw(raw_usage)
+        window = self._extract_context_window(payload, run)
+        if window is not None:
+            yield context_window(window)
         for src, dst in (
             ("total_cost_usd", "cost_usd"),
             ("duration_ms", "duration_ms"),

@@ -490,7 +490,7 @@ runner / skills / mcp 物化层、Docker 镜像（npm 内核走 provisioner；�
 | --- | --- |
 | 窗口快照 | ✅ 与 Claude Code 同构，取 `message_delta.usage`（主）、`message_start` / `assistant` 的 usage |
 | `system/usage_update` | **不**当窗口占用：它是整轮累计（`scope: "turn"`），拿来做快照会高估窗口 |
-| 真实窗口 | ❌ 协议里没有，`context.window` 不上报，上限走平台配置 / 兜底值 |
+| 真实窗口 | ✅ `result._meta["codebuddy.ai/contextWindow"]`（默认注入 `CBC_SESSION_CONFIG_SYNC=1`，反映多档位模型与 `--context-window` 实际生效窗口）→ 回退 `result.modelUsage.<model>.contextWindow` → 上报 `context.window`；首轮完成前或自定义网关未声明窗口时走平台兜底值 |
 | 原生压缩事件 | ✅ `system/compact_boundary`（`-p` 会话手动 `/compact` 时发出，只带 `trigger` / `pre_tokens`） |
 | 原生压缩参数 | ✅ `--autocompact <值>`；用户显式填写时平台不覆盖 |
 | 平台压缩 | 达到阈值时折叠早期消息、清 `session_id`，下一轮以摘要重开会话 |

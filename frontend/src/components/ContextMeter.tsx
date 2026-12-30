@@ -87,7 +87,7 @@ export function ContextMeter({
     const ratio = usage?.threshold_ratio ?? settings?.threshold_ratio
     setLimitText(limit ? String(limit) : '')
     setThresholdText(ratio !== undefined ? String(Math.round(ratio * 100)) : '')
-    setMode(settings?.limit_mode ?? usage?.limit_mode ?? 'manual')
+    setMode(usage?.limit_mode ?? settings?.limit_mode ?? 'manual')
     formSeeded.current = Boolean(limit && ratio !== undefined)
     setFormError(null)
     setOpen(true)
@@ -99,7 +99,7 @@ export function ContextMeter({
     if (!open || !usage || formSeeded.current) return
     setLimitText(String(usage.limit_tokens))
     setThresholdText(String(Math.round(usage.threshold_ratio * 100)))
-    setMode(settings?.limit_mode ?? usage.limit_mode ?? 'manual')
+    setMode(usage.limit_mode ?? settings?.limit_mode ?? 'manual')
     formSeeded.current = true
   }, [open, usage, settings])
 
@@ -108,7 +108,8 @@ export function ContextMeter({
     setMode(next)
     setFormError(null)
     if (next === 'auto') {
-      const effective = usage?.limit_tokens ?? settings?.limit_tokens
+      const effective =
+        usage?.kernel_window_tokens ?? usage?.limit_tokens ?? settings?.limit_tokens
       if (effective) setLimitText(String(effective))
     } else {
       // 手动模式回到用户自己填过的值（没有就用当前生效值当起点）。

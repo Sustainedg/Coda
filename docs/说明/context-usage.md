@@ -173,11 +173,13 @@ Claude Code 自带 auto-compact（`--autocompact <auto|tokens>`）：上下文�
 「上限对齐」现在有两种模式（`context_settings` 的 `limit_mode`）：
 
 * `auto`（默认，新用户）：上限**跟随内核上报的真实窗口**——Codex 的
-  `tokenUsage.modelContextWindow`（官方 schema 里的稳定字段），经新增的 `context.window`
+  `tokenUsage.modelContextWindow`（官方 schema 里的稳定字段）、CodeBuddy CLI 的
+  `result._meta["codebuddy.ai/contextWindow"]`（默认注入 `CBC_SESSION_CONFIG_SYNC=1`）
+  及 `result.modelUsage.<model>.contextWindow` 均经 `context.window`
   事件落到 `conversations.context_kernel_window_tokens`。
   Claude Code 的解析器也实现了（顶层 `autocompact_state` 帧的 `value.effective_window`），
   但 2.1.327 的 `-p` print 模式**实测不下发该帧**，所以实际走兜底值。
-  内核没报过就退回用户配置值（默认 128k）。老配置行没有这个键 = 读作 `manual`，
+  内核没报过（包括新建对话尚未完成首轮回复前）就退回用户配置值（默认 128k）。老配置行没有这个键 = 读作 `manual`，
   升级不会悄悄改掉谁的上限。
 * `manual`：上限永远以用户设定为准，**自动对齐不会覆盖人的选择**。
 

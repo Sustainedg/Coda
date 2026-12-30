@@ -1287,6 +1287,13 @@ def test_codebuddy_invocation_uses_stream_json_and_bypass():
     assert "CODEBUDDY_BASE_URL" not in invocation.env
     assert invocation.env["DISABLE_TELEMETRY"] == "1"
     assert invocation.env["CI"] == "1"
+    assert invocation.env["CBC_SESSION_CONFIG_SYNC"] == "1"
+
+    # 用户显式配置同名环境变量时优先保留用户值
+    custom_sync = definition.build_invocation(
+        ctx(options={"env": {"CBC_SESSION_CONFIG_SYNC": "0"}})
+    )
+    assert custom_sync.env["CBC_SESSION_CONFIG_SYNC"] == "0"
 
 
 def test_codebuddy_permission_mode_and_system_prompt_variants():
@@ -1618,6 +1625,136 @@ def test_codebuddy_autocompact_flag_passthrough():
 
     plain = definition.build_invocation(ctx()).argv
     assert "--autocompact" not in plain, "未配置时不得注入，否则会覆盖内核默认"
+
+
+def test_codebuddy_reports_kernel_window_from_result_meta_and_model_usage():
+    """CodeBuddy 的 result 帧优先上报 _meta['codebuddy.ai/contextWindow']，回退 modelUsage。"""
+    definition = get_agent("codebuddy-cli")
+
+    # 1. 多档位模型：_meta["codebuddy.ai/contextWindow"] 是本会话实际生效档位（300k），
+    #    modelUsage 里的 contextWindow 是物理上限（1M）——优先取 _meta。
+    run_meta = definition.create_run(ctx(model="glm-5.3"))
+    events_meta = list(
+        run_meta.feed(
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "usage": {"input_tokens": 120, "output_tokens": 30},
+                    "modelUsage": {
+                        "glm-5.3": {
+                            "inputTokens": 120,
+                            "outputTokens": 30,
+                            "cacheReadInputTokens": 0,
+                            "cacheCreationInputTokens": 0,
+                            "contextWindow": 1_000_000,
+                            "maxOutputTokens": 48_000,
+                        }
+                    },
+                    "_meta": {
+                        "codebuddy.ai/contextUsed": 120,
+                        "codebuddy.ai/contextWindow": 300_000,
+                    },
+                }
+            )
+        )
+    )
+    windows_meta = [e for e in events_meta if e.type.value == "context.window"]
+    assert len(windows_meta) == 1
+    assert windows_meta[0].payload["tokens"] == 300_000
+
+    # 2. 没有 _meta 时回退 modelUsage：优先匹配本轮实际模型（assistant.message.model）。
+    run_fallback = definition.create_run(ctx(model="default-model"))
+    list(
+        run_fallback.feed(
+            json.dumps(
+                {
+                    "type": "system",
+                    "subtype": "init",
+                    "session_id": "cb-win",
+                    "model": "default-model",
+                }
+            )
+        )
+    )
+    list(
+        run_fallback.feed(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "model": "glm-4.7",
+                        "content": [{"type": "text", "text": "ok"}],
+                    },
+                }
+            )
+        )
+    )
+    events_fallback = list(
+        run_fallback.feed(
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "usage": {"input_tokens": 200, "output_tokens": 20},
+                    "modelUsage": {
+                        "fast-helper": {
+                            "inputTokens": 50,
+                            "outputTokens": 10,
+                            "contextWindow": 128_000,
+                        },
+                        "glm-4.7": {
+                            "inputTokens": 200,
+                            "outputTokens": 20,
+                            "contextWindow": 200_000,
+                        },
+                    },
+                }
+            )
+        )
+    )
+    windows_fallback = [e for e in events_fallback if e.type.value == "context.window"]
+    assert len(windows_fallback) == 1
+    assert windows_fallback[0].payload["tokens"] == 200_000
+
+    # 3. 模型名均未命中时，按输入侧 token 最多选主模型。
+    run_largest = definition.create_run(ctx(model="default-model"))
+    events_largest = list(
+        run_largest.feed(
+            json.dumps(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "modelUsage": {
+                        "small-helper": {
+                            "inputTokens": 100,
+                            "cacheReadInputTokens": 0,
+                            "contextWindow": 64_000,
+                        },
+                        "main-routed": {
+                            "inputTokens": 50,
+                            "cacheReadInputTokens": 15_000,
+                            "contextWindow": 256_000,
+                        },
+                    },
+                }
+            )
+        )
+    )
+    windows_largest = [e for e in events_largest if e.type.value == "context.window"]
+    assert len(windows_largest) == 1
+    assert windows_largest[0].payload["tokens"] == 256_000
+
+    # 4. 自定义网关或旧版本没有正值窗口（0 / 非法 / 缺失）时不上报，避免污染上限。
+    for bad in (
+        {"modelUsage": {"custom": {"contextWindow": 0}}},
+        {"modelUsage": {"custom": {"contextWindow": True}}, "_meta": {"codebuddy.ai/contextWindow": False}},
+        {"_meta": {"codebuddy.ai/contextWindow": -1}},
+        {},
+    ):
+        run_bad = definition.create_run(ctx())
+        events_bad = list(run_bad.feed(json.dumps({"type": "result", "subtype": "success", **bad})))
+        assert [e for e in events_bad if e.type.value == "context.window"] == []
 
 
 def test_codex_thread_compacted_notification():

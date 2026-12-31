@@ -77,6 +77,7 @@ class CredentialLease:
     freeze_seconds: int
     auto_retry_on_quota: bool
     max_retries: int
+    auth_revision: int = 0
     ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS
 
 
@@ -386,16 +387,50 @@ async def disable_member(
     *,
     reason: str | None = None,
     secrets: Sequence[str] = (),
+    expected_auth_revision: int | None = None,
 ) -> KernelCredentialMember:
-    """标记成员为登录失效（401/403），不参与选号。"""
+    """标记成员为登录失效（401/403），不参与选号。
+
+    传入 ``expected_auth_revision`` 时执行原子条件更新：若该成员已被重新授权
+    （``auth_revision`` 已递增），则忽略这次来自旧凭据运行的迟到认证错误。
+    """
     row = await _locate_member(session, type_id, account_id_or_member_id)
     safe_reason = (scrub(reason or "登录态失效", secrets) or "登录态失效")[:200]
-    row.state = "disabled"
-    row.last_error = safe_reason
-    row.failure_count = int(row.failure_count or 0) + 1
-    row.updated_at = utcnow()
+    now = utcnow()
+    if expected_auth_revision is None:
+        row.state = "disabled"
+        row.last_error = safe_reason
+        row.failure_count = int(row.failure_count or 0) + 1
+        row.updated_at = now
+        await session.commit()
+        await session.refresh(row)
+        return row
+
+    from sqlalchemy import update
+
+    stmt = (
+        update(KernelCredentialMember)
+        .where(
+            KernelCredentialMember.id == row.id,
+            KernelCredentialMember.auth_revision == int(expected_auth_revision),
+        )
+        .values(
+            state="disabled",
+            last_error=safe_reason,
+            failure_count=KernelCredentialMember.failure_count + 1,
+            updated_at=now,
+        )
+    )
+    res = await session.execute(stmt)
     await session.commit()
     await session.refresh(row)
+    if res.rowcount == 0:
+        logger.info(
+            "忽略账号成员 %s 的迟到认证失效（预期版本 %s，当前版本 %s）",
+            row.slot_ref[:8],
+            expected_auth_revision,
+            row.auth_revision,
+        )
     return row
 
 
@@ -411,6 +446,37 @@ async def set_member_enabled(
     await session.commit()
     await session.refresh(row)
     return row
+
+
+async def recover_auth_disabled_member(
+    session: AsyncSession, type_id: str, slot_ref: str
+) -> bool:
+    """重新授权成功后递增认证版本，并仅恢复「因登录失效停用」的账号池成员。
+
+    * 无论当前处于什么状态，均原子递增 ``auth_revision``（使并发旧任务迟到的
+      认证错误无法停用刚重新授权的新凭据）；
+    * 认证失效（``state == "disabled"`` 且 ``enabled is True``）：恢复为 ``ready``；
+    * 管理员主动停用（``enabled is False``）：保持停用；
+    * 额度耗尽冻结（``state == "frozen"``）：保持原冻结状态与期限。
+    """
+    result = await session.execute(
+        select(KernelCredentialMember).where(
+            KernelCredentialMember.type_id == type_id,
+            KernelCredentialMember.slot_ref == slot_ref,
+        )
+    )
+    row = result.scalars().first()
+    if row is None:
+        return False
+    row.auth_revision = int(row.auth_revision or 0) + 1
+    recovered = False
+    if row.enabled and row.state == "disabled":
+        row.state = "ready"
+        row.last_error = None
+        recovered = True
+    row.updated_at = utcnow()
+    await session.commit()
+    return recovered
 
 
 async def ensure_slot_not_leased(session: AsyncSession, type_id: str, slot_ref: str) -> None:
@@ -626,6 +692,7 @@ def _build_lease(
         freeze_seconds=int(pool_dict["freeze_seconds"]),
         auto_retry_on_quota=bool(pool_dict["auto_retry_on_quota"]),
         max_retries=int(pool_dict["max_retries"]),
+        auth_revision=int(member.auth_revision or 0),
         ttl_seconds=ttl_seconds,
     )
 

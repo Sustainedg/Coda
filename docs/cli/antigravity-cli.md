@@ -1,12 +1,13 @@
 # Antigravity CLI 接入说明
 
 > 适配器：`backend/app/agents/builtin/antigravity_cli.py`
+> 账号槽位：`backend/app/agents/builtin/antigravity_accounts.py`
 > 登录助手：`backend/app/agents/builtin/antigravity_login.py`
 > 可执行文件：`agy`；内核 id：`antigravity-cli`（旧 id `gemini-cli` 会自动迁移）。
 
 Antigravity CLI 是 Google 的终端智能体。平台把它当**账号型 CLI 内核**接入：不注入 API Key，
-不接管模型网关，靠本机 Google OAuth 登录态工作；会话通过 `--conversation` 续接，
-人格由平台拼进提示词，技能与 MCP 暂未接入。
+不接管模型网关，靠本机 Google OAuth 登录态工作；支持多账号槽位存档/切换与账号池并发轮询；
+会话通过 `--conversation` 续接，人格由平台拼进提示词，技能与 MCP 暂未接入。
 
 ---
 
@@ -77,33 +78,43 @@ class AntigravityCliAgent(AgentDefinition):
 | 查最新版 | **没有**「查最新版」子命令，`latest_argv=[]`，界面不显示「检查更新」 |
 | 登录 | `python3 antigravity_login.py` |
 
-### 3.2 OAuth 登录链路
+### 3.2 OAuth 登录链路与多账号槽位
 
-内核没有 `login` 子命令。平台通过设置 `ANTIGRAVITY_REMOTE_OOB_AUTH=1` 后跑一次 `agy -p`，
-走 Google 的 OOB（out-of-band）授权码流程：
+`agy` v1.6+ 原生提供 `agy login --no-browser`，配合 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`
+绕开系统密钥环（Keychain / Credential Manager / Secret Service），纯文件落盘。平台登录助手
+在**全新的隔离临时主目录**里执行登录（避免被本机已有账号拦截）：
 
 1. 助手先 POST `https://oauth2.googleapis.com/token` 探一次链路（HTTP 4xx/5xx 也算可达，
    避免浪费一次性授权码）；
-2. 内核打印授权链接，助手渲染二维码，并输出平台通用登录协议 `QR_IMAGE=<png路径>`
-   （通用约定含 `QR_IMAGE=` / `AUTH_LINK=` / `DEVICE_CODE=` / `INPUT_PROMPT=`；本内核只用二维码与输入提示）；
-3. 浏览器授权后把授权码贴回，助手打印 `INPUT_PROMPT=<提示文本>`；
-4. 平台把用户提交的文本经 stdin 写回登录子进程；
-5. 助手等待凭据落盘，成功后退出 0。
+2. 在隔离临时 `HOME` 下启动 `agy login --no-browser`（跨平台，Windows / Linux / macOS
+   均无需伪终端；若旧版本不支持该子命令，POSIX 自动回落到 `ANTIGRAVITY_REMOTE_OOB_AUTH=1` + 伪终端）；
+3. 抓到授权链接后同时输出 `AUTH_LINK=<url>` 与 `QR_IMAGE=<png路径>`；
+4. 检测到输入提示后打印 `INPUT_PROMPT=<提示文本>`（支持无换行交互式提示），平台把用户提交的授权码或完整回调 URL 经 stdin 写回；
+5. 登录成功后把临时主目录里的凭据原样存档到 `~/.gemini/antigravity-cli/platform-accounts/`
+   （**不直接改写本机当前实时登录态**，切号统一经过框架的账号占用保护机制）。
 
 约束：
 
-- **授权码窗口约 60 秒**，一次有效；网络类失败最多自动重跑 2 轮，`invalid_grant` 不重跑。
-- 必须使用伪终端（TTY），因此登录助手**只支持 POSIX**；Windows 上不能登录。
-  `antigravity_login.py` 顶层不 import `pty/termios`，避免后端在 Windows 启动失败。
+- 授权码一次有效；网络类失败最多自动重跑 2 轮，`invalid_grant` 不重跑。
 - 国内访问 Google 域名需要代理；安装、登录、运行三处都受影响。
-- 二维码依赖 `segno`；缺失时只打印授权链接，登录流程不中断。
+- 二维码依赖 `segno`；缺失时只输出授权链接，登录流程不中断。
 
-### 3.3 登录态探测
+### 3.3 登录态探测、多账号切换与账号池隔离
 
-`auth_status()` **同步、不联网、不启内核**：扫描 `~/.gemini/antigravity-cli` 下小于 512 KB 的
-JSON（跳过 `log/crashes/conversations/brain/cache/updater/builtin`），找含
-`access_token` / `refresh_token` 的那一层；账号优先取 `email` / `account` / `user_email`，
-兜底解析 `id_token` 的 JWT payload。
+`auth_status()` **同步、不联网、不启内核**：优先检查精确文件型凭据
+`~/.gemini/antigravity-cli/antigravity-oauth-token-unified`（配合标记文件
+`antigravity-oauth-token-unified-session`）与 `antigravity-oauth-token`，兼容旧式
+小 `*.json` 兜底扫描；账号优先取 `id_token_email` / `email`，兜底解析 `id_token` JWT。
+
+- **多账号槽位（`antigravity_accounts.py`）**：存档在 `~/.gemini/antigravity-cli/platform-accounts/`
+  （`index.json` 仅存元数据，不含 token），支持 `activate_account()` / `remove_account()`，
+  切换时同步维护 `antigravity-oauth-token-unified-session` 标记；共享索引读写受跨进程文件锁保护。
+- **账号池并发（`AntigravityAccountProvider`）**：`materialize()` 为每次运行构造独立
+  `fake-home`，写入目标槽位凭据并注入 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`、
+  `AGY_UNIFIED_LOGIN=1/0`、`AGY_CLI_DISABLE_AUTO_UPDATE=1`；同时 `build_invocation()`
+  自动附加 `--no-server`，避免不同账号误连同一个共享 local CLI server。账号池模式下
+  `resume_supported(ctx)` 返回 `False`（走平台历史回放，避免临时目录删除后 `--conversation` 找不到会话）。
+  运行结束后 `capture()` 在锁内重新校验磁盘当前槽位摘要与账号身份，按真 CAS 规则回写刷新后的 token。
 
 ---
 
@@ -166,8 +177,11 @@ agy
 
 ### 4.3 会话与历史
 
-- 首次看到 `session_id` / `conversation_id` 即发 `session` 事件，运行层把它写回对话。
-- 下一轮带 `--conversation <id>`，平台**不重放历史**。
+- 普通模式（非账号池）：首次看到 `session_id` / `conversation_id` 即发 `session` 事件，
+  运行层把它写回对话；下一轮带 `--conversation <id>`，平台**不重放历史**。
+- 账号池模式：每轮使用独立临时 `fake-home` 且不保留本地会话库，`resume_supported(ctx)`
+  返回 `False`，框架不持久化临时会话 id、改用平台历史回放（切回普通模式时也不会误续接
+  已被清理的临时会话）。
 - 如果 `session_id` 为空（新对话、隔离目录首次创建等），框架把最近几轮**最终回复**
   拼进 `prompt`，建立新会话后下一轮恢复原生续接。
 
@@ -240,11 +254,11 @@ agy
 ## 10. 已知限制
 
 1. **没有 API Key 链路**：官方 OAuth 是唯一路径，不能绑自定义网关。
-2. **没有隔离 HOME**：登录态与内核会话全局共享；多用户部署会共用同一份登录。
+2. **账号池暂不做原生会话持久化**：账号池并发模式使用 per-run 隔离 `fake-home`，多轮靠平台历史回放；普通模式仍使用宿主机 `~/.gemini/antigravity-cli` 下的登录态与会话。
 3. **技能 / MCP 空白**：不要声明能力，否则架构守卫会要求不存在的 mount。
 4. **上下文计量不可靠**：只有终态累计用量，且驼峰字段会被过滤；面板只能估算。
-5. **Windows 不能登录**：OOB 登录依赖 TTY；`agy` 本身在 Windows 上的可用性也需单独确认。
-6. **授权码 60 秒过期**：网络慢 / 代理不稳时容易失败，需要重试。
+5. **跨平台登录与真机验证**：`agy` v1.6+ 支持 `agy login --no-browser`（Windows / Linux / macOS 均无需伪终端）；旧版本回落 OOB 流程仍仅限 POSIX。真实 Google OAuth 多账号与会话落盘行为待真机进一步确认。
+6. **授权码有效期限制**：网络慢 / 代理不稳时容易失败，需要重试（旧版 OOB 窗口约 60 秒）。
 7. **人格折进提示词**：人格越长，用户提示可用的窗口越小；与用户正文混在同一段 stdin 里。
 8. **未知事件静默**：`system` 非 init 和非 JSON 输出只进 debug 日志，排障要看轨迹。
 
@@ -254,8 +268,11 @@ agy
 
 | 文件 | 作用 |
 | --- | --- |
-| `backend/app/agents/builtin/antigravity_cli.py` | 适配器 |
-| `backend/app/agents/builtin/antigravity_login.py` | OAuth OOB 登录助手 |
+| `backend/app/agents/builtin/antigravity_cli.py` | 适配器与 `AntigravityAccountProvider` |
+| `backend/app/agents/builtin/antigravity_accounts.py` | 多账号槽位：存档 / 切换 / 删除 / CAS 回写 |
+| `backend/app/agents/builtin/antigravity_login.py` | OAuth 跨平台登录助手（隔离临时 HOME + 自动存槽位） |
+| `backend/tests/test_antigravity_accounts.py` | 账号槽位：存档、统一标记同步、切换、删除、索引容错 |
+| `backend/tests/test_antigravity_account_provider.py` | 账号池隔离物化、并发槽位、CAS 回写、报错分类与 `--no-server` |
 | `backend/tests/test_adapters.py` | argv、`--conversation`、stdin 人格、事件解析 |
 | `backend/tests/test_provisioning_login_input.py` | 登录助手、凭据扫描、代理与重试 |
 | `backend/tests/test_runtimes.py` | 官方脚本安装、无「查最新版」、登录脚本存在 |

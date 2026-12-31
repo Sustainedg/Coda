@@ -31,6 +31,8 @@ from ..db import SessionLocal
 from ..models import RuntimeStatus
 from ..settings import get_settings
 from . import availability as availability_service
+from . import credential_broker
+from .accounts import AccountBusyError, AccountError, use_account
 from . import kernel_network
 from .processes import kill_tree_async
 from .runner import _StreamLines, _redact, _spawn_argv
@@ -65,6 +67,10 @@ _LINK_LINE = re.compile(r"^AUTH_LINK\s*=\s*(.+)$")
 #: 登录命令输出配对码的约定：``DEVICE_CODE=<code>``。
 #: 与授权链接配套：界面把配对码显示给用户填进授权页面。等号两侧允许空白。
 _DEVICE_CODE_LINE = re.compile(r"^DEVICE_CODE\s*=\s*(.+)$")
+
+#: 登录命令声明「本次已归档的账号槽位 id」的约定：``SAVED_ACCOUNT=<id>``。
+#: 框架据此安全处理首次登录自动激活与同一账号重新授权刷新（不会覆盖其他正在激活的账号）。
+_SAVED_ACCOUNT_LINE = re.compile(r"^SAVED_ACCOUNT\s*=\s*([0-9A-Za-z][0-9A-Za-z_-]{0,63})$")
 
 #: 授权链接的长度上限（字节）与配对码的长度上限（字符）。
 _LINK_MAX_BYTES = 4096
@@ -313,6 +319,8 @@ class _CommandOutcome:
     timed_out: bool = False
     #: 命令根本没启动起来时的现成文案（已含动作名，面向用户）；正常启动则为 None
     error: str | None = None
+    #: 登录助手声明的本次已归档账号槽位 id（SAVED_ACCOUNT=<id>）
+    saved_account_id: str | None = None
 
 
 async def _terminate(process: asyncio.subprocess.Process) -> None:
@@ -447,6 +455,10 @@ async def _run_command(
                         text="登录命令输出了不合规的配对码，已忽略",
                         level="warn",
                     )
+                continue
+            saved_match = _SAVED_ACCOUNT_LINE.match(text.strip()) if qr else None
+            if saved_match:
+                outcome.saved_account_id = saved_match.group(1)
                 continue
             # 双向登录：登录助手声明要读输入时，把提示推给界面，等用户提交。
             prompt_match = _INPUT_PROMPT_LINE.match(text.strip()) if login_input is not None else None
@@ -600,10 +612,93 @@ async def stream_provision(
             await asyncio.sleep(1)
             auth = await asyncio.to_thread(definition.auth_status)
         ok = outcome.returncode == 0 and not outcome.timed_out
-        if ok and auth is not None and auth.logged_in is False:
+        activation_error: str | None = None
+        busy_deferred = False
+        saved_id = outcome.saved_account_id
+        # 登录助手只归档槽位（避免绕过账号占用保护）。这里在以下两种情形下
+        # 统一通过框架的 use_account(..., manual=True) 独占安全激活：
+        # 1. 首次登录 / 当前无激活登录态（auth.logged_in is False）；
+        # 2. 同一账号重新授权（saved_account_id 与当前 active 槽位一致）。
+        # 登录的是另一个新账号时保持只归档，不切换当前正在使用的账号。
+        if ok and definition.supports_accounts() and auth is not None:
+            accounts_list = auth.accounts or []
+            if saved_id and not any(a.id == saved_id for a in accounts_list):
+                ok = False
+                activation_error = (
+                    f"登录助手报告的账号槽位（{saved_id}）不存在，请在「内核管理」确认后重试"
+                )
+            elif accounts_list:
+                active_slot = next((a for a in accounts_list if a.active), None)
+                should_activate = False
+                target_account = None
+                if auth.logged_in is False and saved_id:
+                    should_activate = True
+                    target_account = next((a for a in accounts_list if a.id == saved_id), None)
+                elif saved_id and active_slot is not None and active_slot.id == saved_id:
+                    should_activate = True
+                    target_account = active_slot
+
+                if should_activate and target_account is not None:
+                    try:
+                        # manual=True 强制独占语义：即便同一指定账号正在运行也不跳过写入，
+                        # 而是直接抛 AccountBusyError 提示稍后切换。
+                        async with use_account(definition, target_account.id, manual=True):
+                            pass
+                    except AccountBusyError as exc:
+                        # 仅占用冲突允许保留槽位并返回成功，明确提示用户稍后手动切换。
+                        busy_deferred = True
+                        yield _event(
+                            "output",
+                            runtime_id=definition.id,
+                            text=f"账号槽位已保存，但暂无法自动激活：{exc}。请在空闲时前往「内核管理」手动切换。",
+                            level="warn",
+                        )
+                    except KeyError:
+                        ok = False
+                        activation_error = "账号槽位不存在，无法自动激活"
+                    except AccountError as exc:
+                        ok = False
+                        activation_error = f"账号槽位已保存，但激活失败：{exc}"
+                    else:
+                        auth = await asyncio.to_thread(definition.auth_status)
+                        verified_active = (
+                            auth is not None
+                            and auth.logged_in is True
+                            and (
+                                not auth.accounts
+                                or any(a.id == target_account.id and a.active for a in auth.accounts)
+                            )
+                        )
+                        if verified_active:
+                            yield _event(
+                                "output",
+                                runtime_id=definition.id,
+                                text=f"已自动激活账号槽位：{target_account.label}",
+                                level="info",
+                            )
+                        else:
+                            ok = False
+                            activation_error = "账号槽位已保存，但激活校验未通过，请在「内核管理」手动切换并检查凭据权限"
+
+        # 账号池联动：确认本次归档槽位后，恢复因登录失效被置为 disabled 的成员
+        # （不影响管理员主动停用的 enabled=False 与额度冻结的 frozen）。
+        if ok and saved_id and definition.supports_account_pool():
+            async with SessionLocal() as pool_session:
+                recovered = await credential_broker.recover_auth_disabled_member(
+                    pool_session, definition.id, saved_id
+                )
+            if recovered:
+                yield _event(
+                    "output",
+                    runtime_id=definition.id,
+                    text="已自动恢复账号池中因登录失效停用的该账号。",
+                    level="info",
+                )
+
+        if ok and auth is not None and auth.logged_in is False and not busy_deferred:
             ok = False
-        error = None
-        if not ok:
+        error = activation_error
+        if not ok and not error:
             if outcome.timed_out:
                 error = f"已超过 {int(timeout)} 秒上限，被强制终止"
             elif auth is not None and auth.logged_in is False:

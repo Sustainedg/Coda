@@ -113,6 +113,8 @@ class PreparedRun:
     raw_prompt: str = ""
     #: 账号池：本轮用于历史回放的基础历史（首响前换号重试时重建提示用）。
     base_history: list[dict[str, str]] = field(default_factory=list)
+    #: 账号池：本轮原始有效系统提示词（换号重试重建 transcript_prompt 时复用，避免被首轮清空）。
+    base_system_prompt: str | None = None
     #: 记录网关的代理目标（读最近一次上游错误状态 / 摘要供失败分类）。
     recording_target: "recording_gateway.ProxyTarget | None" = None
 
@@ -1431,7 +1433,12 @@ async def _prepare_reserved(
             ctx.session_id = None
         if summon_profile_id:
             ctx.prompt = prior_context_prompt(history, ctx.prompt)
+        session_invalidated_by_pool = False
         if not summon_profile_id and not supports_sessions(definition, ctx):
+            # 进入不支持原生续接的账号池模式时，把进入前保存的旧原生会话标记为失效，
+            # 避免切回普通模式后跳到旧会话而遗漏账号池期间的中间历史。
+            if ctx.credential_member_id and conversation.session_id is not None:
+                session_invalidated_by_pool = True
             ctx.session_id = None
             if not definition.capabilities.native_system_prompt:
                 ctx.prompt = transcript_prompt(ctx.system_prompt, history, prompt_text)
@@ -1442,10 +1449,10 @@ async def _prepare_reserved(
             # 一旦本轮建立新的内核会话，下一轮自动恢复原生续接。
             ctx.prompt = prior_context_prompt(history, ctx.prompt)
 
-        # 主事务需要持久化会话清空的情况（主动重置/重生成、物理失效、压缩）：
+        # 主事务需要持久化会话清空的情况（主动重置/重生成、物理失效、压缩、进入无续接账号池）：
         # 到提交前才标脏，避免提前 autoflush 与独立失效写事务抢 SQLite 写锁（R4d）。
         if not summon_profile_id and persist_session and (
-            plan.force_new or plan.invalidated or compaction_cleared
+            plan.force_new or plan.invalidated or compaction_cleared or session_invalidated_by_pool
         ):
             set_committed_value(conversation, "session_id", None)
             flag_modified(conversation, "session_id")
@@ -1602,6 +1609,7 @@ async def _prepare_reserved(
             credential_lease=credential_lease,
             raw_prompt=prompt_text,
             base_history=history,
+            base_system_prompt=effective_system_prompt,
             recording_target=recording_target,
         )
     except BaseException:
@@ -2271,11 +2279,12 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
         prepared.conversation.session_id = snap["conversation_session_id"]
 
     def _rebuild_prompt_for_retry() -> None:
-        """换号重试：清空旧会话 id，按准备阶段的规则用历史回放重建提示。"""
+        """换号重试：清空旧会话 id，恢复原始系统提示词后按准备阶段规则用历史回放重建提示。"""
         ctx = prepared.ctx
         history = prepared.base_history
         raw = prepared.raw_prompt
         ctx.session_id = None
+        ctx.system_prompt = prepared.base_system_prompt
         if not supports_sessions(prepared.definition, ctx):
             if not prepared.definition.capabilities.native_system_prompt:
                 ctx.prompt = transcript_prompt(ctx.system_prompt, history, raw)
@@ -2511,6 +2520,7 @@ async def consume_run(session: AsyncSession, prepared: PreparedRun) -> AsyncIter
                                     active_lease.member_id,
                                     reason=failure.reason,
                                     secrets=prepared.run.secrets,
+                                    expected_auth_revision=active_lease.auth_revision,
                                 )
                     except Exception:  # noqa: BLE001 - 标记失败不改变本轮错误透传
                         logger.warning("记录账号失败状态失败", exc_info=True)

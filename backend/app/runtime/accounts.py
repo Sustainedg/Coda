@@ -13,6 +13,10 @@ class AccountError(RuntimeError):
     """当前运行无法使用指定登录态。"""
 
 
+class AccountBusyError(AccountError):
+    """当前内核正在使用或切换其他账号（占用冲突）。"""
+
+
 @dataclass(slots=True)
 class _Use:
     account_id: str | None
@@ -32,7 +36,7 @@ async def use_account(
     state = _active.get(key)
     if state is not None:
         if manual or state.switching or state.account_id != account_id:
-            raise AccountError("该内核正在切换或使用其他账号，请等运行结束后重试")
+            raise AccountBusyError("该内核正在切换或使用其他账号，请等运行结束后重试")
     else:
         state = _Use(account_id)
         _active[key] = state

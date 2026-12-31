@@ -497,6 +497,9 @@ from ..models import AgentProfile   # in agents/builtin/foo.py
    `DEVICE_CODE=<配对码>`：框架校验后分别产出 `provision.link` / `provision.code` 事件，界面用共享
    `LoginDeviceCode` 显示授权链接与配对码。两条协议行只在登录动作里识别、不落日志；链接 / 配对码
    只留在管理员可见的内存任务队列（重连时重放、收尾清除，任务列表快照不含它们）。
+   多账号登录助手可在存档完成后额外打印 `SAVED_ACCOUNT=<槽位id>`：框架据此在「首次登录 / 当前无激活态」
+   或「与当前 active 槽位同号重新授权」时以 `use_account(..., manual=True)` 独占激活（占用冲突时仅归档并提示），
+   并在账号池中自动恢复因认证失效停用（`state="disabled"` 且 `enabled=True`）的成员。
 3. 多账号：内核若只维护「当前这一个」登录态，适配器可以把每次登录的凭据存档成平台侧槽位，
    在 `auth_status()` 的 `accounts` 里列出（`RuntimeAccount`），并覆盖
    `activate_account()` / `remove_account()`（参考 `builtin/codebuddy_accounts.py`、Codex 的

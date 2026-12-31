@@ -760,6 +760,7 @@ async def stream_step(prepared: PreparedStep, handle: ActiveRun) -> AsyncIterato
                                     active_lease.type_id,
                                     active_lease.member_id,
                                     reason=failure.reason,
+                                    expected_auth_revision=active_lease.auth_revision,
                                 )
                     except Exception:  # noqa: BLE001
                         logger.warning("记录协作账号失败状态失败", exc_info=True)

@@ -1,11 +1,54 @@
 from __future__ import annotations
 
-__version__ = "V0.1.22"
+__version__ = "V0.1.23"
 
 #: 版本记录（最新在前）。版本号只在公开发版时递增，日常提交不动版本号。
 #: 版本号采用「V主.次.修订」三段式：V0.1 是首个公开版本，后续修订顺延。
 #: 此前的 V0.01–V0.43 为内部迭代编号，不再逐条单列。
 VERSION_HISTORY: tuple[dict[str, object], ...] = (
+    {
+        "version": "V0.1.23",
+        "date": "2026-12-31",
+        "title": "OpenCode V2 内核接入 · Antigravity 多账号与账号池轮询 · 轨迹调试视图完整度（T01–T09）· CodeBuddy 上下文窗口修复",
+        "highlights": (
+            "【功能】接入 OpenCode V2 内核适配器（opencode，面向 @opencode/cli 2.x）：一轮一进程 "
+            "`run --standalone --format json`、stdin 传提示词、单行 `--title` 与 `--session ses_` "
+            "续接；`XDG_*` + `OPENCODE_CONFIG_CONTENT` 零明文注入自定义网关与策略，密钥仅经 "
+            "`CODA_GATEWAY_API_KEY` 环境变量交付；人格写 `persona.md` 以 `{file:...}` 引用，"
+            "技能与 MCP 严格仅分配、HTTP 独立身份经 `{env:CODA_MCP_BEARER_*}` 实现磁盘零明文；"
+            "新增 `PROTOCOL_OPENCODE` 用量归一化与 `step_finish.part.tokens` 单步上下文快照；"
+            "识别 V1（opencode-ai 1.x）与无 AVX2 宿主机崩溃，附 Windows 真机冒烟记录与接入文档",
+            "【功能】Antigravity CLI 多账号槽位与账号池轮询：新增 `antigravity_accounts.py` "
+            "存档 / 切换 / 删除与跨进程文件锁保护，索引只存元数据不含 token；登录助手改用 "
+            "`agy login --no-browser` + 隔离临时 HOME（Windows / Linux / macOS 均无需伪终端，"
+            "旧版回落 POSIX OOB），存档后凭 `SAVED_ACCOUNT` 激活并自动恢复认证失效停用槽位；"
+            "`AntigravityAccountProvider` 为并发运行构造独立 fake-home、附加 `--no-server` "
+            "避免多账号误连同一本地 server、运行结束按真 CAS 校验回写刷新 token，账号池模式"
+            "关闭临时会话续接改走平台历史回放",
+            "【功能】轨迹调试视图完整度（T01–T09）：事件从五类扩到九类（新增 `run_lifecycle` / "
+            "`model_output` / `usage_metrics` / `runtime_event`），记录网关在开启调试且内核声明"
+            "能力时按 `auto` 自动联动（DeepSeek Harness 纳入网关转发）并如实记录跳过原因；"
+            "`context_snapshot` 补齐系统提示词长度 / 哈希 / 限长脱敏正文、生效配置、网关状态、"
+            "准备期告警与消息 ID；接口新增 `run_id` / `types` 过滤及 `pruned` / `min_seq` "
+            "裁剪提示；前端运行期 1500ms 增量轮询、按 `turn_index` → `run_id` 分组并标注重生成、"
+            "多维筛选与关键词搜索、工具调用与结果配对跳转、回跳原消息高亮、结构化 / 原始 JSON "
+            "双视图与脱敏导出；无鉴权部署的调试开关改落 `platform_settings`",
+            "【修复】CodeBuddy CLI 未上报内核上下文窗口导致「跟随内核」上限长期停在 128K："
+            "默认注入 `CBC_SESSION_CONFIG_SYNC=1` 让 `result._meta[\"codebuddy.ai/contextWindow\"]` "
+            "上报本会话实际生效窗口，并兼容 `modelUsage.<model>.contextWindow` 回退（按本轮实际"
+            "模型优先匹配）；经 `context.window` 事件落库，前端 ContextMeter 改为优先采用运行期"
+            "窗口口径",
+            "【文档】同步 AGENTS 多账号登录协议、CLI 索引、OpenCode / Antigravity 接入说明、"
+            "上下文计量与轨迹调试视图功能文档",
+            "【验证】后端定向回归 207 passed（OpenCode / Antigravity 账号槽位与账号池 / 轨迹 / "
+            "记录网关 / 适配器；另 3 例本机 Windows 符号链接权限与宿主 Hermes / Qwen 目录相关的"
+            "既有用例失败，与本次变动无关）；前端 `tsc --noEmit` 通过；桌面端由 CI 完成双平台"
+            "构建与打包版冒烟",
+            "【其他】桌面端与网页 / 后端同版本 0.1.23（desktop/package.json 与 package-lock "
+            "同步）；安装包由桌面 CI 追加到同一个 v0.1.23 Release（Win x64 与 macOS arm64 / "
+            "x64），并刷新滚动 Release desktop-latest；服务端与桌面端产物同步至 Cloudflare R2",
+        ),
+    },
     {
         "version": "V0.1.22",
         "date": "2026-12-30",
